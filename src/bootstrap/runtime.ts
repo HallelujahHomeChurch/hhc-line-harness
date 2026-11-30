@@ -1,3 +1,6 @@
+import { bookingInterpreter } from "../agent/booking.ts";
+import { BookingClient } from "../providers/booking.ts";
+import { Bookings, type BookingGroups } from "../domain/booking.ts";
 import { GroupTurns } from "../domain/group-turns.ts";
 import type { AssetCredential } from "../providers/asset-auth.ts";
 import { AuditClient, AuditDispatcher } from "../audit/outbox.ts";
@@ -28,6 +31,7 @@ import { AssetClient } from "../providers/asset.ts";
 import { LineClient } from "../providers/line.ts";
 import type { LineEvent } from "../domain/events.ts";
 export interface RuntimeConfig {
+  booking?: { groups: BookingGroups; origin: string; token: string };
   groupTurnsGroups?: string[];
   runtimeGeneration?: string;
   audit?: { origin: string; token: string };
@@ -61,6 +65,8 @@ export function createRuntime(
     pool,
     new ReplyTokenCipher(config.replyEncryptionKey),
     config.channelId,
+    undefined,
+    Object.keys(config.booking?.groups ?? {}),
   );
   const account = new AccountClient(
     config.accountOrigin,
@@ -118,7 +124,21 @@ export function createRuntime(
   const adminQueries = agent
     ? new AdminQueries(store, management, agent)
     : undefined;
+  if (config.booking && !models) throw Error("booking_model_required");
+  const bookings =
+    config.booking && models
+      ? new Bookings(store, config.booking.groups, {
+          member: (group, user) => line.member(group, user),
+          interpret: bookingInterpreter(store, models),
+          client: new BookingClient(
+            config.booking.origin,
+            config.booking.token,
+            fetcher,
+          ),
+        })
+      : undefined;
   const interactions = new Interactions(store, registration, {
+    bookings,
     management,
     adminQueries,
     conversations,

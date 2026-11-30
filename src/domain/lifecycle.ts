@@ -111,6 +111,9 @@ export async function applyLifecycle(
       ],
     );
     if (group) {
+      await c.query("DELETE FROM booking_drafts WHERE source_key=$1", [
+        sourceKey(channel, event.scopeId, event.unsentMessageId),
+      ]);
       await c.query(
         "UPDATE group_turns SET question_ciphertext=NULL,answer_ciphertext=NULL,follow_up='closed',version=version+1 WHERE group_id=$1 AND $2=ANY(line_message_ids)",
         [group.id, event.unsentMessageId],

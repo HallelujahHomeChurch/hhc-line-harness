@@ -1,3 +1,4 @@
+import { parseBookingGroups } from "../domain/booking.ts";
 import {
   managedAssetToken,
   type AssetCredential,
@@ -110,7 +111,17 @@ export function loadConfig(env: NodeJS.ProcessEnv) {
       };
       new AuditClient(runtime.audit.origin, runtime.audit.token);
     }
+    const groups = parseBookingGroups(env.BOOKING_GROUP_RESOURCES);
+    if (Object.keys(groups).length) {
+      if (!runtime.agent) throw Error("booking_model_required");
+      runtime.booking = {
+        groups,
+        origin: required(env, "OPERATIONS_API_ORIGIN"),
+        token: required(env, "OPERATIONS_BOOKING_TOKEN"),
+      };
+    }
     const secrets = [
+      ...(runtime.booking ? [runtime.booking.token] : []),
       ...(runtime.audit ? [runtime.audit.token] : []),
       runtime.replyEncryptionKey,
       runtime.sourceAccessToken,

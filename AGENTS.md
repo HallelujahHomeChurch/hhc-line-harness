@@ -12,3 +12,5 @@
 - No Push, OCR, transcription, URL fetching, generic workflow engine or credential proxy. No raw payload, token, filename or user content in diagnostics.
 - Add critical boundary tests before implementation. Use pnpm test, pnpm typecheck, pnpm format:check and pnpm build. Report skipped integration/CI/live acceptance explicitly.
 - Keep all five source plan copies byte-identical; corrections and implementation evidence go in separate files. Original plan SHA-256: 1fe4acb8d94f2a6571577d03ff77edb1e966affc1eb61e5bcd565474af47267b.
+
+- Preserve the designated booking-only group boundary. These groups use scoped Operations resource booking, explicit requester confirmation and group membership checks. Route them before group context/search and exclude their messages and attachments from collection. Operations owns eligibility, reservation status and conflict checks.

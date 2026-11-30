@@ -78,6 +78,8 @@ export class Search {
     this.member = member;
   }
   async scope(groupId: string, actor: string) {
+    if (this.store.bookingOnlyGroups.has(groupId))
+      throw Error("search_forbidden");
     if (!/^[0-9a-f-]{36}$/.test(groupId) || !/^U[0-9a-f]{32}$/.test(actor))
       throw new Error("search_forbidden");
     const row = (

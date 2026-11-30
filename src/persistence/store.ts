@@ -20,6 +20,7 @@ export interface IntakeGroup {
 const DAY = 86_400_000;
 export class Store {
   readonly pool: Pool;
+  readonly bookingOnlyGroups: ReadonlySet<string>;
   private readonly replyCipher: ReplyTokenCipher | undefined;
   get cipher(): ReplyTokenCipher {
     if (!this.replyCipher) throw new Error("reply_not_available_in_worker");
@@ -32,7 +33,9 @@ export class Store {
     cipher: ReplyTokenCipher | undefined,
     channelId: string,
     now = () => new Date(),
+    bookingOnlyGroups: readonly string[] = [],
   ) {
+    this.bookingOnlyGroups = new Set(bookingOnlyGroups);
     this.pool = pool;
     this.replyCipher = cipher;
     this.channelId = channelId;
@@ -143,6 +146,7 @@ export class Store {
         )
       ).rows[0];
       await recordInteraction?.(client, event, group);
+      if (group && this.bookingOnlyGroups.has(group.id)) return;
       if (
         !group ||
         group.state !== "active" ||

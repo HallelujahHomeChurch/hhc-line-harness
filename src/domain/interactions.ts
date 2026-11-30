@@ -1,3 +1,4 @@
+import { bookingInteraction, type Bookings } from "./booking.ts";
 import type {
   GroupTurns,
   TurnRequest,
@@ -15,6 +16,7 @@ import { Registration } from "./registration.ts";
 import type { ReplyReceipt, ReplyAction } from "../providers/line.ts";
 import { Deliveries } from "../reply/deliveries.ts";
 interface Ports {
+  bookings?: Bookings;
   groupTurns?: GroupTurns;
   adminQueries?: AdminQueries;
   conversations?: Conversations;
@@ -46,6 +48,7 @@ interface Interaction {
   delivery_id: string | null;
   fence: string;
   search_result_id: string | null;
+  group_id: string | null;
   published_at: Date;
 }
 export class Interactions {
@@ -68,13 +71,26 @@ export class Interactions {
     group?: IntakeGroup,
   ): Promise<void> {
     if (!event.actorId || event.scope === "room") return;
+    const bookingOnly = group && this.ports.bookings?.groups[group.id];
     const turnRequest =
-      group && event.type === "message"
+      !bookingOnly && group && event.type === "message"
         ? await this.ports.groupTurns?.candidate(c, event, group)
         : undefined;
     let kind: string | undefined;
     let payload: unknown = {};
-    if (event.type === "accountLink" && event.accountLink) {
+    if (bookingOnly) {
+      if (
+        group?.state !== "active" ||
+        !group.active_from ||
+        event.publishedAt < group.active_from ||
+        !event.replyToken
+      )
+        return;
+      const action = bookingInteraction(event);
+      if (!action) return;
+      kind = action.kind;
+      payload = action.payload;
+    } else if (event.type === "accountLink" && event.accountLink) {
       kind = "binding";
       payload = event.accountLink;
     } else if (
@@ -253,7 +269,7 @@ export class Interactions {
       );
       const row = (
         await c.query<Interaction>(
-          `SELECT i.*,d.search_result_id FROM interactions i JOIN runtime_state r ON r.mode='open' AND r.generation=i.runtime_generation
+          `SELECT i.*,d.search_result_id,d.group_id FROM interactions i JOIN runtime_state r ON r.mode='open' AND r.generation=i.runtime_generation
     LEFT JOIN deliveries d ON d.id=i.delivery_id LEFT JOIN search_jobs j ON j.id=d.search_result_id
     WHERE i.channel_id=$1 AND i.state='queued'
     AND (i.kind<>'search' OR d.search_result_id IS NULL OR j.state NOT IN ('queued','running') OR d.received_at <= $2::timestamptz - interval '20 seconds' OR d.expires_at <= $2::timestamptz + interval '5 seconds')
@@ -278,6 +294,14 @@ export class Interactions {
     let mayReply = true;
     let replyKind = "silent";
     try {
+      if (
+        row.group_id &&
+        this.store.bookingOnlyGroups.has(row.group_id) &&
+        !["booking-query", "booking-confirm"].includes(row.kind)
+      ) {
+        mayReply = false;
+        throw Error("booking_scope_changed");
+      }
       const payload = JSON.parse(
         this.store.cipher.openPayload(
           row.payload_ciphertext!,
@@ -304,7 +328,15 @@ export class Interactions {
       let beforeReply: (() => Promise<unknown>) | undefined;
       let text: string | undefined;
       let actions: ReplyAction[] | undefined;
-      if (
+      if (row.kind === "booking-query" || row.kind === "booking-confirm") {
+        const bookings = this.ports.bookings;
+        if (!bookings) throw Error("booking_disabled");
+        const response = await bookings.reply(row, row.kind, payload);
+        text = response.text;
+        actions = response.actions;
+        beforeReply = response.beforeReply;
+        replyKind = "answer";
+      } else if (
         ["source-preview", "source-confirm", "source-proposal"].includes(
           row.kind,
         )
@@ -821,16 +853,18 @@ export class Interactions {
       if (row.delivery_id && mayReply) {
         await this.deliveries.prepare(
           row.delivery_id,
-          [
-            "search",
-            "search-get",
-            "search-list",
-            "conversation-reset",
-            "source-preview",
-            "source-confirm",
-          ].includes(row.kind)
-            ? "目前無法完成。請確認仍為原群組成員，或稍後重新查詢；資料異動請重新預覽。"
-            : "目前無法完成。請確認登入、綁定與管理員資格，再回原群組重新預覽。",
+          row.kind.startsWith("booking-")
+            ? "目前無法完成預約操作，請確認群組、帳號及借用資格後再試。"
+            : [
+                  "search",
+                  "search-get",
+                  "search-list",
+                  "conversation-reset",
+                  "source-preview",
+                  "source-confirm",
+                ].includes(row.kind)
+              ? "目前無法完成。請確認仍為原群組成員，或稍後重新查詢；資料異動請重新預覽。"
+              : "目前無法完成。請確認登入、綁定與管理員資格，再回原群組重新預覽。",
         );
         await this.deliveries.deliver(row.delivery_id, this.ports.send);
       }

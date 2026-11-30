@@ -12,6 +12,10 @@ export class Retention {
       ).rows[0];
       if (runtime?.mode === "restoring") return;
       await c.query(
+        "DELETE FROM booking_drafts WHERE id IN (SELECT id FROM booking_drafts WHERE expires_at<=$1 ORDER BY expires_at LIMIT 100)",
+        [this.store.now()],
+      );
+      await c.query(
         "UPDATE group_turns SET question_ciphertext=NULL,answer_ciphertext=NULL,follow_up='closed',version=version+1 WHERE expires_at<=$1 AND answer_ciphertext IS NOT NULL",
         [this.store.now()],
       );
