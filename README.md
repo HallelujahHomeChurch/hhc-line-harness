@@ -54,6 +54,6 @@ Audit delivery, status, retry/dead-letter handling and existing Monitor alert ad
 
 已註冊且啟用的指定群組可以 @小哈 查詢資源、查空檔、送出預約、查自己對該資源的預約狀態。成員先在私聊綁定 HHC 帳號。Bot 以台灣時間顯示日期、時段和用途，只有提出預約的成員可在十分鐘內確認。福音車等免審核資源由 Operations 即時確認；需審核的場地交給 Admin Console 的授權同工。群組可見的狀態回覆只顯示該成員查詢資源的時段與狀態。
 
-此模式預設關閉。在受審核的發布設定中，`BOOKING_GROUP_RESOURCES` 使用 JSON 物件，將 Harness 的內部群組 UUID 對應到可使用的 Operations 資源識別碼陣列。API 需要已啟用的 Agent、固定的私有 `OPERATIONS_API_ORIGIN` 和專用 `OPERATIONS_BOOKING_TOKEN`。現有 release 工作流程可從 `LINE_RUNTIME_IDENTITIES` 讀取該範圍，並從 `RUNTIME_SECRET_URIS` 的 `operations-booking-token` 版本化 Key Vault 項目取得專用憑證，應與 Operations 端的 Harness caller 憑證配對。啟用前先完成 Operations 契約、資源政策及組別設定的驗收。本 PR 保持預設關閉。
+此模式預設關閉。在受審核的發布設定中，`BOOKING_GROUP_RESOURCES` 使用 JSON 物件，將 Harness 的內部群組 UUID 對應到可使用的 Operations 資源識別碼陣列。API 需要已啟用的 Agent、固定的私有 `OPERATIONS_API_ORIGIN` 和專用 `OPERATIONS_BOOKING_TOKEN`。現有 release 工作流程可從 `LINE_RUNTIME_IDENTITIES` 讀取該範圍，並從 `RUNTIME_SECRET_URIS` 的 `operations-booking-token` 版本化 Key Vault 項目取得專用憑證，須與 Operations 端固定為同一筆 operations-harness-private-token 的版本。啟用前先完成 Operations 契約、資源政策及組別設定的驗收。本 PR 保持預設關閉。
 
-指定群組只處理明確呼叫與本人確認，不將群內訊息或附件加入資料庫的來源收藏。LLM 收到發話者此次問題與可借資源名稱和識別碼，只產生結構化意圖。Operations 重新核對綁定身分、借用資格及時段，保管正式記錄；LINE 重送與重複確認使用同一份草稿的 idempotency key。群組修訂版本或 runtime 世代改變、原訊息撤回時，原草稿失效。移除該群組的預約設定會恢復原有群組收錄行為；若需停止收錄，先透過既有管理流程暫停群組。
+指定群組只處理明確呼叫與本人確認，不將群內訊息或附件加入資料庫的來源收藏。LLM 收到發話者此次問題與可借資源名稱和識別碼，只產生結構化意圖。Operations 重新核對綁定身分、借用資格及時段，保管正式記錄；LINE 重送與重複確認使用同一份草稿的 idempotency key。群組修訂版本或 runtime 世代改變、原訊息撤回時，原草稿失效。啟用時會在群組保存「僅預約」標記，停止預約設定後仍不收錄。回滾前先用管理流程暫停、驗證一般訊息不會收錄，再移除設定。既有管理員仍可在原群組完成設定及恢復確認。

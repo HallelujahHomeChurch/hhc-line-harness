@@ -211,6 +211,7 @@ export function createRuntime(
       await requireRuntimeGeneration(pool, config.runtimeGeneration ?? "1");
       await asset.checkPolicy();
       await embeddings?.prepare();
+      await store.designateBookingGroups();
       await pool.query("SELECT generation FROM runtime_state");
     },
     store,

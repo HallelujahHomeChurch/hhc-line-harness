@@ -60,7 +60,8 @@ def render(stage, image, secrets, serving=None):
         bindings = {'LINE_DOWNLOAD_ACCESS_TOKEN': 'download-token'}
     keys += list(bindings.values())
     for key in keys:
-        if not re.fullmatch(r'https://alive-vault\.vault\.azure\.net/secrets/hhc-line-harness-' + key + r'/[0-9a-f]{32}', secrets.get(key, '')):
+        vault_name = 'operations-harness-private-token' if key == 'operations-booking-token' else 'hhc-line-harness-' + key
+        if not re.fullmatch(r'https://alive-vault\.vault\.azure\.net/secrets/' + re.escape(vault_name) + r'/[0-9a-f]{32}', secrets.get(key, '')):
             raise ValueError('expected exact versioned secret slot')
     identity = ROOT + 'Microsoft.ManagedIdentity/userAssignedIdentities/hhc-line-harness-' + stage
     env = [{'name': name, 'value': value} for name, value in {

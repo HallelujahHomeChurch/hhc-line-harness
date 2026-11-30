@@ -89,6 +89,7 @@ export class Search {
       )
     ).rows[0];
     if (!row || row.mode !== "open") throw new Error("search_unavailable");
+    if (row.booking_only) throw Error("search_forbidden");
     if (row.state !== "active") throw new Error("search_paused");
     if (!(await this.member(row.line_group_id, actor)))
       throw new Error("search_forbidden");

@@ -49,6 +49,7 @@ interface Interaction {
   fence: string;
   search_result_id: string | null;
   group_id: string | null;
+  booking_only: boolean | null;
   published_at: Date;
 }
 export class Interactions {
@@ -71,14 +72,23 @@ export class Interactions {
     group?: IntakeGroup,
   ): Promise<void> {
     if (!event.actorId || event.scope === "room") return;
-    const bookingOnly = group && this.ports.bookings?.groups[group.id];
+    const bookingOnly =
+      group && (group.booking_only || this.ports.bookings?.groups[group.id]);
     const turnRequest =
       !bookingOnly && group && event.type === "message"
         ? await this.ports.groupTurns?.candidate(c, event, group)
         : undefined;
     let kind: string | undefined;
     let payload: unknown = {};
-    if (bookingOnly) {
+    const setup =
+      (event.type === "postback" &&
+        /^setup:(preview|confirm):/.test(event.postback ?? "")) ||
+      (event.type === "message" &&
+        event.message?.mentionsBot &&
+        /^(?:@\S+\s+)?(?:啟用|設定|恢復)[。！!]?\s*$/.test(
+          event.message.text ?? "",
+        ));
+    if (bookingOnly && !setup) {
       if (
         group?.state !== "active" ||
         !group.active_from ||
@@ -86,6 +96,7 @@ export class Interactions {
         !event.replyToken
       )
         return;
+      if (!this.ports.bookings?.groups[group.id]) return;
       const action = bookingInteraction(event);
       if (!action) return;
       kind = action.kind;
@@ -269,8 +280,8 @@ export class Interactions {
       );
       const row = (
         await c.query<Interaction>(
-          `SELECT i.*,d.search_result_id,d.group_id FROM interactions i JOIN runtime_state r ON r.mode='open' AND r.generation=i.runtime_generation
-    LEFT JOIN deliveries d ON d.id=i.delivery_id LEFT JOIN search_jobs j ON j.id=d.search_result_id
+          `SELECT i.*,d.search_result_id,d.group_id,g.booking_only FROM interactions i JOIN runtime_state r ON r.mode='open' AND r.generation=i.runtime_generation
+    LEFT JOIN deliveries d ON d.id=i.delivery_id LEFT JOIN groups g ON g.id=d.group_id LEFT JOIN search_jobs j ON j.id=d.search_result_id
     WHERE i.channel_id=$1 AND i.state='queued'
     AND (i.kind<>'search' OR d.search_result_id IS NULL OR j.state NOT IN ('queued','running') OR d.received_at <= $2::timestamptz - interval '20 seconds' OR d.expires_at <= $2::timestamptz + interval '5 seconds')
     AND NOT EXISTS(SELECT 1 FROM interactions older WHERE older.channel_id=i.channel_id AND older.scope_id=i.scope_id AND older.actor_id=i.actor_id AND older.sequence<i.sequence AND older.state IN ('queued','running')) ORDER BY i.sequence FOR UPDATE OF i SKIP LOCKED LIMIT 1`,
@@ -296,8 +307,14 @@ export class Interactions {
     try {
       if (
         row.group_id &&
-        this.store.bookingOnlyGroups.has(row.group_id) &&
-        !["booking-query", "booking-confirm"].includes(row.kind)
+        (row.booking_only || this.store.bookingOnlyGroups.has(row.group_id)) &&
+        ![
+          "booking-query",
+          "booking-confirm",
+          "bootstrap",
+          "preview",
+          "confirm",
+        ].includes(row.kind)
       ) {
         mayReply = false;
         throw Error("booking_scope_changed");

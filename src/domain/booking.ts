@@ -72,6 +72,29 @@ const labels = {
   rejected: "已拒絕",
   cancelled: "已取消",
 } as const;
+function availableWindows(
+  from: string,
+  to: string,
+  busy: { startsAt: string; endsAt: string }[],
+) {
+  let cursor = Date.parse(from);
+  const end = Date.parse(to),
+    free: string[] = [];
+  const intervals = busy
+    .map((r) => [Date.parse(r.startsAt), Date.parse(r.endsAt)] as const)
+    .sort((a, b) => a[0] - b[0]);
+  for (const [start, finish] of intervals) {
+    if (finish <= start) throw Error("invalid_operations_response");
+    if (finish <= cursor || start >= end) continue;
+    if (start > cursor)
+      free.push(
+        period(new Date(cursor).toISOString(), new Date(start).toISOString()),
+      );
+    cursor = Math.max(cursor, finish);
+  }
+  if (cursor < end) free.push(period(new Date(cursor).toISOString(), to));
+  return free;
+}
 const help =
   "本群提供查空檔、送出預約及查自己的預約。請 @小哈 並說明資源與時段。";
 type Ports = {
@@ -133,16 +156,37 @@ export class Bookings {
             "：" +
             period(reservation.startsAt, reservation.endsAt) +
             "（台灣時間）。",
-          beforeReply: authorize,
+          beforeReply: async () => {
+            await authorize();
+            const live = await client.status(actor, input.resourceKey);
+            if (
+              live.actorUserId !== input.expectedActorUserId ||
+              live.bindingGeneration !== input.expectedBindingGeneration
+            )
+              throw Error("booking_binding_changed");
+          },
         };
       }
-      const list = await client.resources(actor);
-      const resources = list.resources.filter((r) =>
-        this.groups[group.id]?.includes(r.key),
-      );
-      if (!resources.length) return { text: "目前沒有可預約的資源。" };
+      const allowed = this.groups[group.id]!;
       if (!payload.query?.trim() || [...payload.query].length > 500)
         return { text: "請用 500 字以內說明資源、用途和時段。" };
+      let history: Awaited<ReturnType<BookingClient["status"]>> | undefined;
+      let eligibilityError: DependencyError | undefined;
+      let list: Awaited<ReturnType<BookingClient["resources"]>>;
+      try {
+        list = await client.resources(actor);
+      } catch (e) {
+        if (!(e instanceof DependencyError) || ![403, 428].includes(e.status))
+          throw e;
+        eligibilityError = e;
+        history = await client.status(actor, allowed);
+        list = {
+          actorUserId: history.actorUserId,
+          bindingGeneration: history.bindingGeneration,
+          resources: [],
+        };
+      }
+      const resources = list.resources.filter((r) => allowed.includes(r.key));
       const fresh = async () => {
         await authorize();
         const current = await client.resources(actor);
@@ -158,11 +202,78 @@ export class Bookings {
         group: group.id,
         actor,
         question: payload.query,
-        resources: resources.map(({ name, key }) => ({ name, key })),
+        resources:
+          history?.resources ??
+          resources.map(({ name, key }) => ({ name, key })),
         now: row.published_at,
         authorize,
       });
       if (intent.action === "unsupported") return { text: help };
+      if (intent.action === "status") {
+        const requested = intent.resource;
+        let key =
+          requested && allowed.includes(requested) ? requested : undefined;
+        if (requested && !key) {
+          const match = resources.filter((r) => r.name === requested);
+          if (match.length === 1) key = match[0]!.key;
+          else {
+            history ??= await client.status(actor, allowed);
+            const historical = history.resources.filter(
+              (r) => r.name === requested,
+            );
+            if (historical.length !== 1)
+              return {
+                text: "查無此資源的本人預約。請確認資源名稱，或查詢全部本人預約。",
+              };
+            key = historical[0]!.key;
+          }
+        }
+        const scope = key ?? allowed;
+        const own = key
+          ? await client.status(actor, key)
+          : (history ?? (await client.status(actor, scope)));
+        if (
+          own.actorUserId !== list.actorUserId ||
+          own.bindingGeneration !== list.bindingGeneration
+        )
+          throw Error("booking_binding_changed");
+        const names = new Map(own.resources.map((r) => [r.key, r.name]));
+        const rows = own.reservations.slice(0, 10);
+        if (rows.some((r) => !names.has(r.resourceKey)))
+          throw Error("invalid_operations_response");
+        return {
+          text: rows.length
+            ? "你最近的預約（台灣時間）\n" +
+              rows
+                .map(
+                  (r) =>
+                    names.get(r.resourceKey) +
+                    " " +
+                    period(r.startsAt, r.endsAt) +
+                    " " +
+                    labels[r.status],
+                )
+                .join("\n")
+            : "目前查無符合條件的本人預約。",
+          beforeReply: async () => {
+            await authorize();
+            const current = await client.status(actor, scope);
+            if (
+              current.actorUserId !== own.actorUserId ||
+              current.bindingGeneration !== own.bindingGeneration ||
+              rows.some(
+                (r) =>
+                  !current.reservations.some(
+                    (c) => c.id === r.id && c.status === r.status,
+                  ),
+              )
+            )
+              throw Error("booking_status_changed");
+          },
+        };
+      }
+      if (eligibilityError) throw eligibilityError;
+      if (!resources.length) return { text: "目前沒有可預約的資源。" };
       const resource = resources.find((r) => r.key === intent.resource);
       const options = resources.map((r) => r.name).join("、");
       if (intent.action === "resources" || !resource)
@@ -183,23 +294,6 @@ export class Bookings {
           throw Error("booking_forbidden");
       };
       await valid();
-      if (intent.action === "status") {
-        const rows = await client.status(actor, resource.key);
-        return {
-          text: rows.length
-            ? "你的" +
-              resource.name +
-              "預約（台灣時間）\n" +
-              rows
-                .slice(0, 10)
-                .map(
-                  (r) => period(r.startsAt, r.endsAt) + " " + labels[r.status],
-                )
-                .join("\n")
-            : "你目前沒有" + resource.name + "的預約。",
-          beforeReply: valid,
-        };
-      }
       const { from, to } = intent;
       if (
         !time.safeParse(from).success ||
@@ -217,20 +311,20 @@ export class Bookings {
       )
         throw Error("booking_binding_changed");
       const when = period(from, to) + "（台灣時間）";
-      if (window.busyIntervals.length)
+      if (window.busyIntervals.length) {
+        const free = availableWindows(from, to, window.busyIntervals);
         return {
           text:
             resource.name +
-            " 在指定期間有占用時段：\n" +
-            window.busyIntervals
-              .slice(0, 10)
-              .map((r) => period(r.startsAt, r.endsAt))
-              .join("\n") +
-            (window.busyIntervals.length > 10
-              ? "\n僅列前十筆，請縮小查詢時段。"
-              : ""),
+            " 在指定期間有占用時段。" +
+            (free.length
+              ? "可借空檔（台灣時間）\n" +
+                free.slice(0, 10).join("\n") +
+                (free.length > 10 ? "\n僅列前十段，請縮小查詢區間。" : "")
+              : "此區間沒有可借空檔。"),
           beforeReply: valid,
         };
+      }
       if (intent.action === "availability")
         return {
           text: resource.name + " " + when + " 目前有空檔。",
@@ -294,8 +388,14 @@ export class Bookings {
         return { text: "請先到會員帳戶確認借用條款，再回群組預約。" };
       if (e instanceof DependencyError && e.status === 404)
         return { text: "目前無法使用這項資源，請重新查詢可預約資源。" };
-      if (e instanceof DependencyError && [409, 412].includes(e.status))
+      if (e instanceof DependencyError && [409, 412].includes(e.status)) {
+        if (kind === "booking-confirm" && payload.id)
+          await this.store.pool.query(
+            "DELETE FROM booking_drafts WHERE id=$1 AND actor_id=$2 AND group_id=$3",
+            [payload.id, actor, group.id],
+          );
         return { text: "時段、借用資格或審核規則已變更，請重新查詢並確認。" };
+      }
       if (e instanceof DependencyError && kind === "booking-confirm")
         return {
           text: "暫時無法確認送件結果。請使用同一個確認按鈕重試，或查詢自己的預約。",

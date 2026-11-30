@@ -12,6 +12,7 @@ export interface IntakeGroup {
   revision: string;
   state: string;
   active_from: Date | null;
+  booking_only?: boolean;
   sharing_enabled: boolean;
   collection_id: string | null;
   acl_revision: string | null;
@@ -80,6 +81,17 @@ export class Store {
       client.removeListener("error", onError);
     }
   }
+  async designateBookingGroups() {
+    const ids = [...this.bookingOnlyGroups];
+    if (!ids.length) return;
+    await this.transaction(async (c) => {
+      const result = await c.query(
+        "UPDATE groups SET booking_only=true WHERE id=ANY($1::uuid[]) AND channel_id=$2 RETURNING id",
+        [ids, this.channelId],
+      );
+      if (result.rowCount !== ids.length) throw Error("unknown_booking_group");
+    });
+  }
   async requireInteraction(
     client: PoolClient,
     fence?: InteractionFence,
@@ -146,7 +158,8 @@ export class Store {
         )
       ).rows[0];
       await recordInteraction?.(client, event, group);
-      if (group && this.bookingOnlyGroups.has(group.id)) return;
+      if (group && (group.booking_only || this.bookingOnlyGroups.has(group.id)))
+        return;
       if (
         !group ||
         group.state !== "active" ||

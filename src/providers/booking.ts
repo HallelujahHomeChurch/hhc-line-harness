@@ -79,12 +79,27 @@ export class BookingClient {
       throw Error("invalid_operations_response");
     return r;
   }
-  async status(actor: string, key: string) {
-    const { reservations } = z
-      .object({ reservations: z.array(result).max(500) })
-      .parse(await this.call("status", actor, { resourceKey: key }));
-    if (reservations.some((r) => r.resourceKey !== key))
+  async status(actor: string, scope: string | string[]) {
+    const keys = typeof scope === "string" ? [scope] : scope;
+    const projection = identity
+      .extend({
+        resources: z.array(resource.pick({ key: true, name: true })).max(40),
+        reservations: z.array(result).max(20),
+      })
+      .parse(
+        await this.call(
+          "status",
+          actor,
+          typeof scope === "string"
+            ? { resourceKey: scope }
+            : { resourceKeys: scope },
+        ),
+      );
+    if (
+      projection.resources.some((r) => !keys.includes(r.key)) ||
+      projection.reservations.some((r) => !keys.includes(r.resourceKey))
+    )
       throw Error("invalid_operations_response");
-    return reservations;
+    return projection;
   }
 }

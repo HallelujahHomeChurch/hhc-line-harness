@@ -22,7 +22,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertNotIn('OPERATIONS_BOOKING_TOKEN',env('api'))
         settings['BOOKING_GROUP_RESOURCES'] = '{"11111111-1111-4111-8111-111111111111":["van"]}'
         with self.assertRaises(ValueError): env('api')
-        secrets['operations-booking-token'] = 'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-operations-booking-token/'+'b'*32
+        secrets['operations-booking-token'] = 'https://alive-vault.vault.azure.net/secrets/operations-harness-private-token/'+'b'*32
         self.assertEqual(env('api')['OPERATIONS_BOOKING_TOKEN']['secretRef'],'operations-booking-token')
         self.assertNotIn('BOOKING_GROUP_RESOURCES',env('worker'))
         self.assertNotIn('OPERATIONS_BOOKING_TOKEN',env('worker'))

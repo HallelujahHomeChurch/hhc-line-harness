@@ -1,3 +1,4 @@
+import { Management } from "../src/domain/management.ts";
 import { createServer } from "../src/bootstrap/server.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -39,6 +40,7 @@ test(
       () => clock,
       [group],
     );
+    await store.designateBookingGroups();
     const sent: { text: string; actions?: ReplyAction[] }[] = [];
     const send = async (
       _token: string,
@@ -55,15 +57,20 @@ test(
     });
     const resources = ["van", "room", "hidden"].map((key) => ({
       key,
-      name: key,
+      name: key === "room" ? "舞蹈教室" : key,
       kind: key === "van" ? ("vehicle" as const) : ("venue" as const),
       timezone: "Asia/Taipei",
       approvalMode:
         key === "van" ? ("automatic" as const) : ("manual" as const),
     }));
-    let busy = false;
+    let busy = false,
+      paused = false,
+      rebindAfterWrite = false;
     const records = new Map<string, BookingRequest>();
+    let partialBusy = false;
     let writes = 0;
+    let onlyVehiclesEligible = false;
+    const statusScopes: (string | string[])[] = [];
     const result = (key: string, x: BookingRequest) => ({
       id: key,
       resourceKey: x.resourceKey,
@@ -84,20 +91,36 @@ test(
       { [group]: ["van", "room"] },
       {
         interpret: async (q) => {
-          assert.deepEqual(
-            q.resources.map((r) => r.key),
-            ["van", "room"],
-          );
+          assert.ok(q.resources.every((r) => ["van", "room"].includes(r.key)));
           return intent;
         },
         member: async () => currentMember,
         client: {
-          resources: async () => ({ ...current(), resources }),
+          resources: async () => {
+            if (paused) throw new DependencyError(428);
+            return {
+              ...current(),
+              resources: onlyVehiclesEligible
+                ? resources.filter((r) => r.key === "van")
+                : resources,
+            };
+          },
           availability: async () => ({
             ...current(),
-            busyIntervals: busy
-              ? [{ startsAt: intent.from!, endsAt: intent.to! }]
-              : [],
+            busyIntervals: partialBusy
+              ? [
+                  {
+                    startsAt: "2026-12-02T08:30:00Z",
+                    endsAt: "2026-12-02T09:00:00Z",
+                  },
+                  {
+                    startsAt: "2026-12-02T08:20:00Z",
+                    endsAt: "2026-12-02T08:45:00Z",
+                  },
+                ]
+              : busy
+                ? [{ startsAt: intent.from!, endsAt: intent.to! }]
+                : [],
           }),
           request: async (id, x, key) => {
             writes++;
@@ -110,37 +133,55 @@ test(
             )
               throw new DependencyError(409);
             if (!records.has(key)) records.set(key, x);
+            if (rebindAfterWrite) generation++;
             return result(key, records.get(key)!);
           },
           status: async (id, key) => {
             assert.equal(id, actor);
-            return [...records]
-              .filter(([, x]) => x.resourceKey === key)
-              .map(([i, x]) => result(i, x));
+            statusScopes.push(key);
+            const selected = typeof key === "string" ? [key] : key;
+            return {
+              ...current(),
+              resources: resources
+                .filter((r) => selected.includes(r.key))
+                .map(({ key, name }) => ({ key, name })),
+              reservations: [...records]
+                .filter(([, x]) => selected.includes(x.resourceKey))
+                .map(([i, x]) => result(i, x)),
+            };
           },
         },
       },
     );
-    const interactions = new Interactions(
-      store,
-      new Registration(store, {
-        authority: async () => {
-          throw Error("unexpected admin check");
-        },
-        collection: async () => {
-          throw Error();
-        },
-        member: async () => true,
-        send,
-      }),
-      {
-        bookings,
-        send,
-        binding: async () => "",
-        finalize: async () => {},
-        adminOrigin: "https://admin.invalid",
+    const staff = "U" + "c".repeat(32),
+      staffUser = randomUUID();
+    const staffAuthority = async () => ({
+      allowed: true,
+      bound: true,
+      actorUserId: staffUser,
+      lineUserId: staff,
+      adminAuthorizationRevision: 1,
+      bindingGeneration: 1,
+    });
+    const registration = new Registration(store, {
+      authority: async (id) =>
+        id === staff ? staffAuthority() : { bound: true, allowed: false },
+      collection: async () => {
+        throw Error("unexpected asset");
       },
-    );
+      member: async () => true,
+      send,
+    });
+    const management = new Management(store, registration, {
+      authority: staffAuthority,
+    });
+    const interactions = new Interactions(store, registration, {
+      bookings,
+      send,
+      binding: async () => "",
+      finalize: async () => {},
+      adminOrigin: "https://admin.invalid",
+    });
     const dispatch = async (
       overrides: Partial<LineEvent> = {},
       id = randomUUID(),
@@ -247,12 +288,38 @@ test(
     await dispatch();
     assert.match(sent.at(-1)!.text, /待審核/);
     assert.doesNotMatch(sent.at(-1)!.text, /探訪|hidden/);
-    intent = { ...intent, action: "availability" };
+    onlyVehiclesEligible = true;
+    intent = { ...intent, resource: "舞蹈教室" };
+    await dispatch();
+    assert.match(sent.at(-1)!.text, /舞蹈教室.*待審核/s);
+    assert.equal(statusScopes.at(-1), "room");
+    onlyVehiclesEligible = false;
+    paused = true;
+    intent = { ...intent, resource: null };
+    await dispatch();
+    assert.match(sent.at(-1)!.text, /van.*預約成立/s);
+    assert.match(sent.at(-1)!.text, /舞蹈教室.*待審核/s);
+    paused = false;
+    intent = { ...intent, action: "availability", resource: "room" };
     busy = true;
     await dispatch();
     assert.match(sent.at(-1)!.text, /占用/);
     busy = false;
+    partialBusy = true;
+    await dispatch();
+    assert.match(sent.at(-1)!.text, /16:20/);
+    assert.match(sent.at(-1)!.text, /17:00/);
+    partialBusy = false;
     intent = { ...intent, action: "reserve" };
+    await dispatch();
+    const blocked = confirmation();
+    busy = true;
+    await dispatch({ type: "postback", postback: blocked });
+    assert.match(sent.at(-1)!.text, /規則已變更/);
+    busy = false;
+    const attempts = writes;
+    await dispatch({ type: "postback", postback: blocked });
+    assert.equal(writes, attempts);
     await dispatch();
     const pending = confirmation();
     generation++;
@@ -273,9 +340,84 @@ test(
     await dispatch({ type: "postback", postback: lost });
     assert.equal(writes, count);
     currentMember = true;
+    await dispatch();
+    const staleReceipt = confirmation();
+    rebindAfterWrite = true;
+    await dispatch({ type: "postback", postback: staleReceipt });
+    rebindAfterWrite = false;
+    assert.doesNotMatch(sent.at(-1)!.text, /預約成立|待審核/);
+    const pause = await management.preview(staffUser, group, "pause", 1);
+    await management.confirm(staffUser, pause.id, pause.token);
+    const silent = sent.length;
+    await dispatch();
+    assert.equal(sent.length, silent);
+    const recover = () =>
+      dispatch({
+        actorId: staff,
+        message: {
+          id: randomUUID(),
+          type: "text",
+          text: "@小哈 恢復",
+          mentionsBot: true,
+        },
+      });
+    await recover();
+    const intentId = (
+      await pool.query(
+        "SELECT id FROM setup_intents WHERE group_id=$1 ORDER BY expires_at DESC LIMIT 1",
+        [group],
+      )
+    ).rows[0].id;
+    await registration.configure(intentId, staff, { sharing: false });
+    await recover();
+    const activate = confirmation();
+    await dispatch({ actorId: staff, type: "postback", postback: activate });
+    assert.equal(
+      (await pool.query("SELECT state FROM groups WHERE id=$1", [group]))
+        .rows[0].state,
+      "active",
+    );
+    await dispatch();
+    const afterRestore = confirmation();
+    await dispatch({ type: "postback", postback: afterRestore });
+    assert.match(sent.at(-1)!.text, /待審核/);
+    // Roll back the API settings. The registry keeps archive intake closed even on a fresh process.
+    const disabled = new Store(pool, store.cipher, "channel", () => clock);
+    const disabledInteractions = new Interactions(disabled, registration, {
+      send,
+      binding: async () => "",
+      finalize: async () => {},
+      adminOrigin: "https://admin.invalid",
+    });
+    const queuedBefore = (
+      await pool.query("SELECT count(*) AS n FROM interactions")
+    ).rows[0].n;
+    await disabled.ingest(
+      {
+        id: "after-disabled",
+        type: "message",
+        actorId: actor,
+        scope: "group",
+        scopeId: scope,
+        publishedAt: clock,
+        replyToken: "disabled-token",
+        message: {
+          type: "text",
+          id: "no-archive",
+          mentionsBot: true,
+          text: "我不希望這段被收錄",
+        },
+      },
+      (c, e, g) => disabledInteractions.record(c, e, g),
+    );
+    assert.equal(
+      (await pool.query("SELECT count(*) AS n FROM interactions")).rows[0].n,
+      queuedBefore,
+    );
+    const writesBeforeExpiry = writes;
     clock = new Date(clock.getTime() + 11 * 60000);
     await dispatch({ type: "postback", postback: lost });
-    assert.equal(writes, count);
+    assert.equal(writes, writesBeforeExpiry);
     assert.equal(
       (await pool.query("SELECT count(*)::integer n FROM sources")).rows[0].n,
       0,

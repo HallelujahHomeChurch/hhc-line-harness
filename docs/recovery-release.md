@@ -26,7 +26,7 @@ Source content is cleared on denial; physical source rows are pruned only after 
 
 ## Immutable artifact and compatible rollback
 
-The Docker build uses locked official dependencies and Node 26.13.1. The runtime is the published nonroot Distroless Node 26 Debian 13 image pinned by digest; no package manager, shell or build tools are shipped. API runs with a read-only root and bounded writable `/tmp`. Document extraction also uses Node permissions, bounded bytes/time/heap and no network. Production CPU/memory/scaler settings still require platform acceptance.
+The Docker build uses locked official dependencies and Node 26.13.1. The runtime is the published Chainguard Node 26.13.1 image pinned by digest, trimmed offline with its package database preserved; no package manager, shell or build tools are shipped. API runs with a read-only root and bounded writable `/tmp`. Document extraction also uses Node permissions, bounded bytes/time/heap and no network. Production CPU/memory/scaler settings still require platform acceptance.
 
 PR CI classifies Markdown-only changes, verifies original-plan provenance and keeps the required `verify` gate. Code/configuration changes run type/format/import-boundary tests, PostgreSQL and browser tests, full-history secrets scan, dependency audit, image smoke and high/critical image scans. A failing security gate cannot be waived by the deployment path.
 
