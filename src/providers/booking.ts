@@ -17,6 +17,11 @@ export const resourceKey = z
   .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
   .max(120);
 export const time = z.iso.datetime({ offset: true });
+// PostgreSQL stores instants at microsecond precision. Do not accept a
+// requested endpoint that would shift when Operations queries or persists it.
+export const bookingInputTime = time.refine(
+  (value) => !/[1-9]/.test((value.match(/\.(\d+)/)?.[1] ?? "").slice(6)),
+);
 export const bookingPurpose = z
   .string()
   .trim()

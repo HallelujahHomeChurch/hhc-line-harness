@@ -5,16 +5,18 @@ import {
   BookingClient,
   bookingPurpose,
   resourceKey,
-  time,
+  bookingInputTime,
   statusLookup,
   type BookingProfile,
 } from "../providers/booking.ts";
 import { DependencyError } from "../providers/http.ts";
 
-const window = z.object({ resourceKey, from: time, to: time }).strict();
+const window = z
+  .object({ resourceKey, from: bookingInputTime, to: bookingInputTime })
+  .strict();
 const range = {
-  startsAt: time,
-  endsAt: time,
+  startsAt: bookingInputTime,
+  endsAt: bookingInputTime,
   expectedApprovalMode: z.enum(["manual", "automatic"]),
 };
 const create = z

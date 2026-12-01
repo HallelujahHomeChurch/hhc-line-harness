@@ -2,7 +2,7 @@ import {
   availableVehicles,
   compareInstants,
 } from "../src/domain/vehicle-availability.ts";
-import { bookingPurpose } from "../src/providers/booking.ts";
+import { bookingInputTime, bookingPurpose } from "../src/providers/booking.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { bookingInteraction } from "../src/domain/booking.ts";
@@ -179,6 +179,13 @@ test("fleet scan reserves reply time and keeps adjacent intervals free", async (
 });
 
 test("RFC3339 interval limits keep submillisecond precision", () => {
+  assert.equal(
+    bookingInputTime.safeParse("2030-01-01T00:00:00.0000001Z").success,
+    false,
+  );
+  assert.ok(
+    bookingInputTime.safeParse("2030-01-01T00:00:00.000001000Z").success,
+  );
   assert.ok(
     compareInstants(
       "2030-01-01T00:00:00.000900Z",

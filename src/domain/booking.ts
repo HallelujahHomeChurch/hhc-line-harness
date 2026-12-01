@@ -5,7 +5,7 @@ import type { LineEvent } from "./events.ts";
 import type { Store, InteractionFence } from "../persistence/store.ts";
 import type { BookingQuestion, BookingIntent } from "../agent/booking.ts";
 import {
-  time,
+  bookingInputTime,
   bookingPurpose,
   type BookingClient,
   type BookingRequest,
@@ -575,10 +575,12 @@ export class Bookings {
               !resource ||
               !intent.from ||
               !intent.to ||
-              !time.safeParse(intent.from).success ||
-              !time.safeParse(intent.to).success ||
-              Date.parse(intent.from) <= this.store.now().getTime() ||
-              Date.parse(intent.to) <= Date.parse(intent.from)
+              !bookingInputTime.safeParse(intent.from).success ||
+              !bookingInputTime.safeParse(intent.to).success ||
+              compareInstants(intent.from, this.store.now().toISOString()) <=
+                0 ||
+              compareInstants(intent.to, intent.from) <= 0 ||
+              compareInstants(intent.to, intent.from, 366 * 86400000) > 0
             )
               return { text: "請提供可借資源與新的完整起訖時間。" };
             if (resource.approvalMode === "manual" && !list.maskedEmail)
@@ -688,8 +690,8 @@ export class Bookings {
         if (
           !from ||
           !to ||
-          !time.safeParse(from).success ||
-          !time.safeParse(to).success ||
+          !bookingInputTime.safeParse(from).success ||
+          !bookingInputTime.safeParse(to).success ||
           compareInstants(from, this.store.now().toISOString()) <= 0 ||
           compareInstants(to, from) <= 0 ||
           compareInstants(to, from, 366 * 86400000) > 0
@@ -815,8 +817,8 @@ export class Bookings {
       await valid();
       const { from, to } = intent;
       if (
-        !time.safeParse(from).success ||
-        !time.safeParse(to).success ||
+        !bookingInputTime.safeParse(from).success ||
+        !bookingInputTime.safeParse(to).success ||
         !from ||
         !to ||
         compareInstants(to, from) <= 0 ||
@@ -871,7 +873,10 @@ export class Bookings {
       const purpose = intent.purpose?.trim();
       if (purpose && !bookingPurpose.safeParse(purpose).success)
         return { text: "借用用途最多 600 字，請縮短用途後再提出預約。" };
-      if (!purpose || Date.parse(from) < this.store.now().getTime())
+      if (
+        !purpose ||
+        compareInstants(from, this.store.now().toISOString()) <= 0
+      )
         return { text: "請再 @預約助手，提供資源、用途與未來的完整借用時段。" };
       const input: BookingRequest = {
         resourceKey: resource.key,
