@@ -2,14 +2,18 @@ import pg from "pg";
 import { migrate, migrationDiagnostic } from "../persistence/migrate.ts";
 async function main() {
   if (!process.env.DATABASE_URL) throw new Error("database_url_required");
+  const mode = process.argv.slice(2);
+  if (mode.length && (mode.length !== 1 || mode[0] !== "booking-expand-034"))
+    throw new Error("invalid_migration_mode");
+  const online = mode.length === 1;
   const pool = new pg.Pool({
     connectionString: process.env.DATABASE_URL,
     max: 1,
     connectionTimeoutMillis: 2000,
-    statement_timeout: 30_000,
+    statement_timeout: online ? 500 : 30_000,
   });
   try {
-    await migrate(pool);
+    await migrate(pool, undefined, online);
   } finally {
     await pool.end();
   }

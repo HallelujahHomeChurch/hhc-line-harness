@@ -210,12 +210,50 @@ def verify(actual, expected):
     if not contains(actual['properties'], expected['properties']):
         raise ValueError('runtime configuration differs from reviewed manifest')
 
-def deploy(stage, image, secrets, serving=None):
+# Source 458497fd90144908637cd84e14649db5c9d70460, attested by release 44332520244.
+BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:ad7b10374676164a33295644fdfb9bf07f1c92eca645261e55ad77f197904d2e'
+
+def verify_booking_writers(image, secrets, serving):
+    if not serving or any(k.startswith('BOOKING_') for k in serving):
+        raise ValueError('booking expansion requires unchanged helper-only admission')
+    allowed = {BOOKING_BASE_IMAGE, image}
+    def check_template(template):
+        containers = template['containers']
+        if len(containers) != 1 or containers[0]['image'] not in allowed:
+            raise ValueError('unverified writer image')
+        return containers[0]['image']
+    for stage in ['api','worker','embedding']:
+        name = 'hhc-line-harness-' + stage
+        command = ['containerapp'] + ([] if stage == 'api' else ['job'])
+        actual = az(*command, 'show', '-g', GROUP, '-n', name)
+        props = actual['properties']
+        current = check_template(props['template'])
+        verify(actual, render(stage, current, secrets, serving)['resources'][0])
+        if stage == 'api':
+            if props['latestRevisionName'] != props['latestReadyRevisionName'] or props['runningStatus'] != 'Running':
+                raise ValueError('serving revision not ready')
+            revisions = az(*command, 'revision','list','-g',GROUP,'-n',name,'--all')
+            active = [r for r in revisions if r['properties']['active']]
+            if len(active) != 1 or active[0]['name'] != props['latestReadyRevisionName'] or active[0]['properties']['healthState'] != 'Healthy':
+                raise ValueError('single healthy serving revision required')
+            for revision in revisions:
+                if revision['properties']['active'] or revision['properties'].get('replicas',0):
+                    check_template(revision['properties']['template'])
+        else:
+            for execution in az(*command,'execution','list','-g',GROUP,'-n',name):
+                if execution['properties']['status'] not in ['Succeeded','Stopped','Failed']:
+                    check_template(execution['properties']['template'])
+
+def deploy(stage, image, secrets, serving=None, booking_online=False):
     if az('account', 'show')['id'] != SUBSCRIPTION:
         raise ValueError('wrong subscription')
     manifest = render(stage, image, secrets, serving)
+    if booking_online:
+        verify_booking_writers(image, secrets, serving)
+        if stage == 'migrate':
+            manifest['resources'][0]['properties']['template']['containers'][0]['command'].append('booking-expand-034')
     for app in az('containerapp', 'list', '-g', GROUP):
-        if app['name'] == 'hhc-line-harness-api' and (stage == 'migrate' or serving is None):
+        if app['name'] == 'hhc-line-harness-api' and (stage == 'migrate' or serving is None) and not booking_online:
             entries = app['properties']['template']['containers'][0]['env']
             if {x['name']: x.get('value') for x in entries}.get('HARNESS_ENABLED') != 'false':
                 raise ValueError('closed bootstrap cannot migrate an admitted runtime')
@@ -229,7 +267,7 @@ def deploy(stage, image, secrets, serving=None):
     name = expected['name']
     command = ['containerapp'] + (['job'] if stage != 'api' else [])
     resources = az(*command, 'list', '-g', GROUP)
-    if stage == 'migrate':
+    if stage == 'migrate' and not booking_online:
         for job in resources:
             if job['name'] in ['hhc-line-harness-worker', 'hhc-line-harness-embedding']:
                 entries = job['properties']['template']['containers'][0]['env']
@@ -291,6 +329,6 @@ if __name__ == '__main__':
         if os.environ.get('SERVING') == 'true':
             secrets.update(json.loads(os.environ['RUNTIME_SECRET_URIS']))
             serving = json.loads(os.environ['LINE_RUNTIME_IDENTITIES'])
-        deploy(sys.argv[1], sys.argv[2], secrets, serving)
+        deploy(sys.argv[1], sys.argv[2], secrets, serving, os.environ.get('BOOKING_EXPAND_034') == 'true')
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         sys.exit('Closed release failed: ' + type(error).__name__)

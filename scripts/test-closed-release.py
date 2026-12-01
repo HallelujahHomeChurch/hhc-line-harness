@@ -14,6 +14,40 @@ SECRETS = {k: 'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-' + 
 ROOT = '/subscriptions/3765a72c-2c30-492c-8b88-7a26522903f8/resourceGroups/hhc-line-harness/providers/Microsoft.App/'
 
 class ReleaseTest(unittest.TestCase):
+    def test_online_booking_validates_every_current_and_draining_writer_before_writes(self):
+        slots = ['api-line-token','reply-key','source-gate-token','account-token','gateway-token','audit-token','openai-key','openai-proxy','worker-database-url','download-token']
+        secrets = SECRETS | {k:'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-'+k+'/'+'b'*32 for k in slots}
+        serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1','EMBEDDING_CLIENT_ID':'11111111-1111-4111-8111-111111111111'}
+        old = release.BOOKING_BASE_IMAGE
+        def check(mutation=None):
+            apps = {s:release.render(s,old,secrets,serving)['resources'][0] for s in ['api','worker','embedding']}
+            api = apps['api']['properties']
+            api.update({'latestRevisionName':'ready','latestReadyRevisionName':'ready','runningStatus':'Running'})
+            revisions = [{'name':'ready','properties':{'active':True,'healthState':'Healthy','template':api['template']}}]
+            executions = {s:[{'properties':{'status':'Running','template':apps[s]['properties']['template']}}] for s in ['worker','embedding']}
+            if mutation: mutation(apps,revisions,executions)
+            def fake(*args):
+                if 'show' in args:
+                    return apps[args[args.index('-n')+1].split('-')[-1]]
+                if 'revision' in args: return revisions
+                if 'execution' in args: return executions[args[args.index('-n')+1].split('-')[-1]]
+                raise AssertionError('unexpected write')
+            with patch.object(release,'az',fake):
+                release.verify_booking_writers(IMAGE,secrets,serving)
+        check()
+        unreviewed = {'containers':[{'image':'unknown'}]}
+        unsafe = [
+            lambda a,r,e:r.append({'properties':{'active':False,'replicas':1,'template':unreviewed}}),
+            lambda a,r,e:e['embedding'].append({'properties':{'status':'Running','template':unreviewed}}),
+            lambda a,r,e:a['api']['properties'].update({'latestReadyRevisionName':'other'}),
+            lambda a,r,e:a['worker']['properties']['template']['containers'][0]['env'].pop(),
+        ]
+        for change in unsafe:
+            with self.assertRaises(ValueError): check(change)
+        for settings in [None, dict(serving,BOOKING_VEHICLE_CONFIG='{}')]:
+            with self.assertRaisesRegex(ValueError,'admission'):
+                release.verify_booking_writers(IMAGE,secrets,settings)
+
     def test_booking_allowlist_is_dark_and_requires_a_dedicated_api_credential(self):
         keys = ['api-database-url','channel-secret','api-line-token','reply-key','source-gate-token','account-token','gateway-token','audit-token','openai-key','openai-proxy','worker-database-url','download-token']
         secrets = {k: 'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-' + k + '/' + 'b'*32 for k in keys}

@@ -79,6 +79,14 @@ jobs:
           sudo apt-get install -y postgresql-client-17
           echo /usr/lib/postgresql/17/bin >> "$GITHUB_PATH"
       - run: pnpm format:check && pnpm typecheck && pnpm check:boundaries && pnpm test && pnpm build
+      - name: Verify the running helper through the booking expansion and rollback
+        shell: bash
+        run: |
+          previous="$RUNNER_TEMP/serving-harness"
+          git worktree add --detach "$previous" 458497fd90144908637cd84e14649db5c9d70460
+          pnpm --dir "$previous" install --frozen-lockfile --ignore-scripts
+          pnpm --dir "$previous" build
+          node scripts/test-booking-online.mjs "$previous"
       - run: pnpm exec playwright install --with-deps chromium && pnpm exec playwright test
       - run: pnpm audit --prod --audit-level high
       - name: Scan complete branch history
