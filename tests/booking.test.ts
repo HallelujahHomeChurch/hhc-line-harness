@@ -1,3 +1,5 @@
+import { availableVehicles } from "../src/domain/vehicle-availability.ts";
+import { bookingPurpose } from "../src/providers/booking.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { bookingInteraction } from "../src/domain/booking.ts";
@@ -92,5 +94,83 @@ test("delegated operations calls carry original actor and a stable retry identit
     new Headers(calls[0]!.init?.headers).get("X-HHC-Operations-Token"),
     "a".repeat(64),
     "vehicle",
+  );
+});
+
+test("booking purpose counts Unicode code points for bot and LIFF submissions", () => {
+  const exact = "接送".repeat(200) + "🚗".repeat(200);
+  assert.equal(bookingPurpose.parse(" " + exact + " "), exact);
+  assert.equal(bookingPurpose.safeParse(exact + "車").success, false);
+});
+
+test("fleet scan reserves reply time and keeps adjacent intervals free", async () => {
+  const cars = Array.from({ length: 9 }, (_, i) => ({
+    key: "car-" + i,
+    name: "車" + i,
+    kind: "vehicle" as const,
+    approvalMode: "automatic" as const,
+    timezone: "Asia/Taipei",
+  }));
+  const identity = { actorUserId: groupId, bindingGeneration: 1 };
+  const from = "2030-01-01T02:00:00Z",
+    to = "2030-01-01T04:00:00Z";
+  let calls = 0;
+  const client = {
+    async availability() {
+      calls++;
+      return {
+        ...identity,
+        busyIntervals: [
+          { startsAt: "2030-01-01T00:00:00Z", endsAt: from },
+          { startsAt: to, endsAt: "2030-01-02T00:00:00Z" },
+        ],
+      };
+    },
+  };
+  const found = await availableVehicles(
+    client,
+    actor,
+    identity,
+    cars,
+    from,
+    to,
+    () => calls === 0,
+  );
+  assert.equal(calls, 4);
+  const fractional = await availableVehicles(
+    {
+      async availability() {
+        return {
+          ...identity,
+          busyIntervals: [
+            {
+              startsAt: "2030-01-01T00:00:00Z",
+              endsAt: "2030-01-01T10:00:00.000500+08:00",
+            },
+          ],
+        };
+      },
+    },
+    actor,
+    identity,
+    cars.slice(0, 1),
+    from,
+    to,
+    () => true,
+  );
+  assert.deepEqual(fractional, { free: [], incomplete: false });
+  assert.deepEqual(found.free, cars.slice(0, 4));
+  assert.equal(found.incomplete, true);
+  await assert.rejects(
+    availableVehicles(
+      client,
+      actor,
+      { ...identity, bindingGeneration: 2 },
+      cars,
+      from,
+      to,
+      () => true,
+    ),
+    /booking_binding_changed/,
   );
 });

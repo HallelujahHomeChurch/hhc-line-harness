@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Store } from "../persistence/store.ts";
 import {
   BookingClient,
+  bookingPurpose,
   resourceKey,
   time,
   statusLookup,
@@ -19,7 +20,7 @@ const range = {
 const create = z
   .object({
     resourceKey,
-    purpose: z.string().trim().min(1).max(1000),
+    purpose: bookingPurpose,
     guestProof: z.string().min(1).max(1024).optional(),
     ...range,
   })
@@ -35,7 +36,17 @@ const inputs = {
   resources: z.object({}).strict(),
   availability: window,
   status: statusLookup.safeExtend({ resourceKey: resourceKey.optional() }),
-  requests: create,
+  // Operations checks the owned idempotent receipt before applying its current
+  // purpose limit. Previously committed requests accepted up to 1000 bytes.
+  requests: create.extend({
+    purpose: bookingPurpose.or(
+      z
+        .string()
+        .trim()
+        .min(1)
+        .refine((value) => Buffer.byteLength(value) <= 1000),
+    ),
+  }),
   "email-challenges": create.omit({ guestProof: true }),
   "verify-email-challenge": create
     .omit({ guestProof: true })
@@ -161,7 +172,7 @@ export class BookingLiff {
       action === "requests"
         ? await this.client.request(
             actor,
-            { ...create.parse(input), ...expected },
+            { ...inputs.requests.parse(input), ...expected },
             key,
           )
         : action === "reschedule"

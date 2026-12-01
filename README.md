@@ -54,6 +54,8 @@ Audit delivery, status, retry/dead-letter handling and existing Monitor alert ad
 
 `booking-vehicle` 與 `booking-venue` 各有專屬官方帳號、群組、回覆權杖及資源範圍。預設關閉，可分別啟用。成員在指定群組 @預約助手 查空檔或發起預約。Operations 明確標為可公開的資源可在群內顯示名稱與空檔，其中免審且無須驗信的資源可在群內預覽、確認送件並收到一般收件回覆。受限或未標示可公開的資源，由本人主動私訊同一官方帳號接續原問題、確認送件與查看收據。本人紀錄、取消、改期、需審申請及驗信也在本人私訊辦理。群內顯示三十分鐘有效的專屬指令。確認按鈕有效十分鐘。管理員在 Admin Console 審核，Operations 負責寄送審核通知信。
 
+成員也可詢問某段時間有哪些車可借。群組提供本人私訊接續指令，福音車助手以原群組允許且本人有資格的車輛查詢整段時間。部分資料暫時無法取得時會提示重查。查詢不建立預約；本人選定車輛、用途並確認後才送件。
+
 1. 管理員先在 Operations 設定資源類別、審核、資格及各 profile 的資源允許清單。
 2. 在受控的 `LINE_RUNTIME_IDENTITIES` 分別設定 `BOOKING_VEHICLE_CONFIG` 或 `BOOKING_VENUE_CONFIG` 的 JSON 字串。每個物件包含 `channelId`（Messaging Channel 數字 ID）、`botId`（destination user ID）、`loginChannelId`、選填 `liffId`，以及 `groups`。群組以 LINE group ID 為鍵，值為 Operations 資源 key 陣列。同一群組應只邀請一個官方帳號。設定重複群組或和已註冊的其他帳號撞群時啟動會拒絕。服務只收指定群組明確呼叫、預約按鈕、必要的群組生命週期與本人私訊指令。
 3. 為每個啟用 profile 在 `RUNTIME_SECRET_URIS` 綁定版本化 `booking-vehicle-channel-secret` 與 `booking-vehicle-access-token` 或對應 `booking-venue-*`。Relay 的 signing secret 必須指向同一 Key Vault 版本；回覆權杖只提供給該 Harness profile。Operations 共用的 `operations-booking-token` 必須固定到服務端的 `operations-harness-private-token` 版本。核對所屬 Provider，Messaging、Login 與既有教會帳號 LINE 綁定必須在同一 Provider。啟用各帳號前，逐一以管理介面核對 Provider 資料，並確認測試會員在對應 Messaging 與 Login channel 的識別碼一致。

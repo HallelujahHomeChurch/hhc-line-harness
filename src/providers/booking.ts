@@ -17,6 +17,11 @@ export const resourceKey = z
   .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
   .max(120);
 export const time = z.iso.datetime({ offset: true });
+export const bookingPurpose = z
+  .string()
+  .trim()
+  .min(1)
+  .refine((value) => [...value].length <= 600);
 export const interval = z.object({ startsAt: time, endsAt: time });
 export const statusLookup = z
   .object({
@@ -37,7 +42,10 @@ const groupVisible = z.boolean().optional();
 const resource = z.object({
   groupVisible,
   key: resourceKey,
-  name: z.string().min(1).max(200),
+  name: z
+    .string()
+    .min(1)
+    .refine((value) => [...value].length <= 200),
   timezone: z.string().min(1).max(100),
   kind: z.enum(["venue", "vehicle"]),
   requiresEmailVerification: z.boolean().optional(),
@@ -116,6 +124,8 @@ export class BookingClient {
       .extend({ resources: z.array(resource).max(500) })
       .parse(await this.call("resources", actor, { resourceKeys }));
     if (
+      new Set(response.resources.map((r) => r.key)).size !==
+        response.resources.length ||
       response.resources.some(
         (r) => r.kind !== this.profile || !resourceKeys.includes(r.key),
       )

@@ -72,11 +72,13 @@ for (const liffEnabled of [true, false])
           resourceName = bookingKind === "vehicle" ? "福音車" : "教室";
         const mode = bookingKind === "vehicle" ? "automatic" : "manual";
         const challengeId = randomUUID(),
+          replayKey = randomUUID(),
           proof = "p".repeat(43),
           maskedEmail = "te***@example.invalid";
         let inspectGroupCatalogue = false,
           invalidInterpretation = false;
         const modelCatalogues: string[] = [];
+        let lastModelInput = "";
         let emailRequired = false,
           emailVerifications = 0,
           changed = 0,
@@ -90,6 +92,7 @@ for (const liffEnabled of [true, false])
         };
         const model: Model = {
           async getResponse(req) {
+            lastModelInput = JSON.stringify(req.input);
             if (inspectGroupCatalogue)
               modelCatalogues.push(JSON.stringify(req.input));
             if (invalidInterpretation) throw Error("invalid structured intent");
@@ -132,7 +135,11 @@ for (const liffEnabled of [true, false])
           includeRestricted = false,
           isLinked = true;
         const restrictedName = "僅限指定同工的錄音室";
-        let restrictAfterWindow = false;
+        let restrictAfterWindow = false,
+          withdrawOnWindow = false,
+          availabilityCalls = 0;
+        let duplicateNames = false;
+        let fleetFixture: "busy" | "failed" | "free" | undefined;
         let many = false;
         let failure: { status: number; error: string } | undefined;
         const recentIds = Array.from({ length: 20 }, () => randomUUID());
@@ -212,7 +219,7 @@ for (const liffEnabled of [true, false])
                     {
                       ...resource,
                       key: "restricted",
-                      name: restrictedName,
+                      name: duplicateNames ? resourceName : restrictedName,
                       groupVisible: false,
                     },
                   ]
@@ -239,6 +246,13 @@ for (const liffEnabled of [true, false])
                 : {}),
             });
           if (u.pathname.endsWith("/availability")) {
+            availabilityCalls++;
+            if (withdrawOnWindow) {
+              includeRestricted = false;
+              withdrawOnWindow = false;
+            }
+            if (data.resourceKey === "restricted" && fleetFixture === "failed")
+              return Response.json({}, { status: 503 });
             const visible = windowVisible;
             if (restrictAfterWindow) {
               windowVisible = false;
@@ -248,7 +262,10 @@ for (const liffEnabled of [true, false])
               ...identity,
               maskedEmail,
               groupVisible: visible,
-              busyIntervals: [],
+              busyIntervals:
+                data.resourceKey === "restricted" && fleetFixture === "busy"
+                  ? [{ startsAt, endsAt }]
+                  : [],
             });
           }
           if (u.pathname.endsWith("/reschedule")) {
@@ -272,6 +289,16 @@ for (const liffEnabled of [true, false])
             return Response.json({ proof, expiresAt: endsAt });
           }
           if (u.pathname.endsWith("/requests")) {
+            if (data.purpose === "x".repeat(601)) {
+              if (
+                new Headers(init?.headers).get("idempotency-key") === replayKey
+              )
+                return Response.json(receipt);
+              return Response.json(
+                { error: "invalid_request" },
+                { status: 400 },
+              );
+            }
             if (emailRequired) assert.equal(data.guestProof, proof);
             created++;
             return Response.json({
@@ -407,11 +434,13 @@ for (const liffEnabled of [true, false])
           body: object,
           token = "mine",
           kind: string = bookingKind,
+          key?: string,
         ) =>
           app.inject({
             method: "POST",
             url: `/api/line/booking/${kind}/liff/${action}`,
             headers: {
+              ...(key ? { "idempotency-key": key } : {}),
               origin: bookingOrigin,
               authorization: "Bearer " + token,
               "x-hhc-booking-context": context,
@@ -451,6 +480,27 @@ for (const liffEnabled of [true, false])
           assert.equal(list.statusCode, 200);
           assert.equal(list.json().reservations[0].id, id);
           assert.equal(list.json().actorUserId, undefined);
+          const legacy = {
+            resourceKey,
+            purpose: "x".repeat(601),
+            startsAt,
+            endsAt,
+            expectedApprovalMode: mode,
+          };
+          assert.equal(
+            (await liff("requests", legacy, "mine", bookingKind, replayKey))
+              .statusCode,
+            200,
+          );
+          assert.equal(
+            (await liff("requests", legacy, "mine", bookingKind, randomUUID()))
+              .statusCode,
+            400,
+          );
+          assert.equal(
+            (await liff("email-challenges", legacy)).statusCode,
+            400,
+          );
           for (const [status, error] of [
             [409, "nonmember_limit_reached"],
             [409, "policy_changed"],
@@ -594,6 +644,94 @@ for (const liffEnabled of [true, false])
           assert.equal(created, 1);
         }
         includeRestricted = true;
+        if (bookingKind === "vehicle") {
+          const previousIntent = intent;
+          intent = {
+            action: "fleet_availability",
+            resource: null,
+            from: startsAt,
+            to: endsAt,
+            purpose: null,
+          };
+          fleetFixture = "busy";
+          const groupInstant = Date.now();
+          await event("group", {
+            ...text("明天哪台車可借？", true),
+            timestamp: groupInstant,
+          });
+          assert.doesNotMatch(outputs.at(-1)!.text, /僅限指定同工|福音車/);
+          const fleetContext = outputs
+            .at(-1)!
+            .text.match(/預約 ([a-f0-9-]{36}) 繼續/)![1]!;
+          const askFleet = () =>
+            event("user", text("預約 " + fleetContext + " 繼續"));
+          const initialWrites = writes;
+          await askFleet();
+          assert.ok(
+            lastModelInput.includes(new Date(groupInstant).toISOString()),
+          );
+          assert.match(outputs.at(-1)!.text, /全程可借：福音車/);
+          const followInstant = Date.now();
+          await event("user", {
+            ...text("預約 " + fleetContext + " " + "🚗".repeat(1000)),
+            timestamp: followInstant,
+          });
+          assert.ok(
+            lastModelInput.includes(new Date(followInstant).toISOString()),
+          );
+          await event(
+            "user",
+            text("預約 " + fleetContext + " " + "🚗".repeat(1001)),
+          );
+          assert.match(outputs.at(-1)!.text, /1000 字以內/);
+          await askFleet();
+          assert.ok(!outputs.at(-1)!.text.includes(restrictedName));
+          duplicateNames = true;
+          await askFleet();
+          assert.ok(
+            outputs
+              .at(-1)!
+              .text.includes(resourceName + "（" + resourceKey + "）"),
+          );
+          duplicateNames = false;
+          fleetFixture = "failed";
+          await askFleet();
+          assert.match(outputs.at(-1)!.text, /無法確認/);
+          assert.ok(!outputs.at(-1)!.text.includes(restrictedName));
+          fleetFixture = "free";
+          await askFleet();
+          assert.ok(outputs.at(-1)!.text.includes(restrictedName));
+          withdrawOnWindow = true;
+          const sent = outputs.length;
+          await askFleet();
+          assert.ok(
+            outputs
+              .slice(sent)
+              .every((reply) => !reply.text.includes(restrictedName)),
+          );
+          includeRestricted = true;
+          const fullQuery = intent;
+          for (const from of [
+            null,
+            new Date(Date.now() - 60000).toISOString(),
+          ]) {
+            intent = { ...fullQuery, from };
+            const calls = availabilityCalls;
+            await askFleet();
+            assert.equal(availabilityCalls, calls);
+            assert.match(outputs.at(-1)!.text, /請補上/);
+          }
+          // A context saved by an earlier revision cannot safely resolve relative dates.
+          await pool.query(
+            "UPDATE booking_contexts SET query_published_at=NULL WHERE id=$1",
+            [fleetContext],
+          );
+          await askFleet();
+          assert.match(outputs.at(-1)!.text, /重新指定日期/);
+          assert.equal(writes, initialWrites);
+          fleetFixture = undefined;
+          intent = previousIntent;
+        }
         inspectGroupCatalogue = true;
         intent = { ...intent, action: "resources", resource: null };
         await event("group", text("所有資源", true));

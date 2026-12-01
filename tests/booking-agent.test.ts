@@ -89,7 +89,15 @@ test(
       },
     };
     assert.deepEqual(await interpret(q), intent);
-    assert.equal(calls, 1);
+    const large = Array.from({ length: 40 }, (_, i) => ({
+      key: "v".repeat(118) + String(i).padStart(2, "0"),
+      name: "🚗".repeat(198) + String(i).padStart(2, "0"),
+    }));
+    assert.deepEqual(
+      await interpret({ ...q, id: randomUUID(), resources: large }),
+      intent,
+    );
+    assert.equal(calls, 2);
     assert.ok(guards > 0);
   },
 );

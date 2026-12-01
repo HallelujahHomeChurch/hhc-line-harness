@@ -135,7 +135,7 @@ export function createBookingChannel(
             ? event.message.text
                 ?.trim()
                 .match(
-                  /^預約 ([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\s+([\s\S]{1,500})$/,
+                  /^預約 ([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\s+([\s\S]+)$/u,
                 )
             : undefined;
         const page =
@@ -245,8 +245,13 @@ export function createBookingChannel(
           if (match || page || confirm) {
             const table = match || page ? "booking_contexts" : "booking_drafts";
             const result = (
-              await c.query<IntakeGroup & { resume_ciphertext?: string }>(
-                `SELECT g.*,${match ? "b.resume_ciphertext" : "NULL AS resume_ciphertext"} FROM ${table} b JOIN groups g ON g.id=b.group_id AND g.revision=b.group_revision JOIN runtime_state r ON r.mode='open' AND r.generation=b.runtime_generation WHERE b.id=$1 AND b.actor_id=$2 AND g.channel_id=$3 AND b.expires_at>$4 AND g.booking_only AND g.state='active' AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=b.source_key) ${confirm ? "AND b.private_reply" : ""}`,
+              await c.query<
+                IntakeGroup & {
+                  resume_ciphertext?: string;
+                  query_published_at?: Date;
+                }
+              >(
+                `SELECT g.*,${match ? "b.resume_ciphertext,b.query_published_at" : "NULL AS resume_ciphertext"} FROM ${table} b JOIN groups g ON g.id=b.group_id AND g.revision=b.group_revision JOIN runtime_state r ON r.mode='open' AND r.generation=b.runtime_generation WHERE b.id=$1 AND b.actor_id=$2 AND g.channel_id=$3 AND b.expires_at>$4 AND g.booking_only AND g.state='active' AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=b.source_key) ${confirm ? "AND b.private_reply" : ""}`,
                 [
                   match?.[1] ?? page?.[1] ?? confirm?.[1],
                   e.actorId,
@@ -274,6 +279,10 @@ export function createBookingChannel(
                     ? {
                         kind: "booking-query",
                         payload: {
+                          queryPublishedAt:
+                            match[2] === "繼續" && result.resume_ciphertext
+                              ? result.query_published_at?.toISOString()
+                              : e.publishedAt.toISOString(),
                           query:
                             match[2] === "繼續" && result.resume_ciphertext
                               ? store.cipher.openPayload(
@@ -282,7 +291,9 @@ export function createBookingChannel(
                                 )
                               : match[2] === "查詢"
                                 ? "我的預約"
-                                : match[2],
+                                : [...match[2]!].length <= 1000
+                                  ? match[2]
+                                  : undefined,
                           messageId: e.message!.id,
                           contextId: match[1],
                         },

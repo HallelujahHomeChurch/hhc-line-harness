@@ -1,3 +1,4 @@
+import { availableVehicles } from "./vehicle-availability.ts";
 import { randomUUID } from "node:crypto";
 import { sourceKey } from "./lifecycle.ts";
 import type { LineEvent } from "./events.ts";
@@ -5,6 +6,7 @@ import type { Store, InteractionFence } from "../persistence/store.ts";
 import type { BookingQuestion, BookingIntent } from "../agent/booking.ts";
 import {
   time,
+  bookingPurpose,
   type BookingClient,
   type BookingRequest,
   type BookingChange,
@@ -142,6 +144,7 @@ export class Bookings {
     kind: string,
     payload: {
       query?: string;
+      queryPublishedAt?: string;
       id?: string;
       contextId?: string;
       pageCursor?: string;
@@ -187,7 +190,7 @@ export class Bookings {
       const contextId = randomUUID();
       const context = (
         await this.store.pool.query(
-          "INSERT INTO booking_contexts(group_id,group_revision,actor_id,runtime_generation,expires_at,source_key,actor_user_id,binding_generation,id,resume_ciphertext) SELECT $1,$2,$3,generation,$4,$5,$6,$7,$8,$9 FROM runtime_state WHERE mode='open' RETURNING id",
+          "INSERT INTO booking_contexts(group_id,group_revision,actor_id,runtime_generation,expires_at,source_key,actor_user_id,binding_generation,id,resume_ciphertext,query_published_at) SELECT $1,$2,$3,generation,$4,$5,$6,$7,$8,$9,$10 FROM runtime_state WHERE mode='open' RETURNING id",
           [
             group.id,
             group.revision,
@@ -203,6 +206,7 @@ export class Bookings {
                   "booking-context:" + contextId,
                 )
               : null,
+            resume && payload.query ? row.published_at : null,
           ],
         )
       ).rows[0];
@@ -330,8 +334,21 @@ export class Bookings {
         return response;
       }
       const allowed = this.groups[group.id]!;
-      if (!payload.query?.trim() || [...payload.query].length > 500)
-        return { text: "請用 500 字以內說明資源、用途和時段。" };
+      // Older queued private questions have no trusted reference instant.
+      if (
+        privateReply &&
+        payload.contextId &&
+        !payload.pageCursor &&
+        !payload.queryPublishedAt
+      )
+        return {
+          text:
+            "請重新指定日期與時段，例如「預約 " +
+            payload.contextId +
+            " 12 月 12 日 14:00 到 17:00 有哪些車可借？」",
+        };
+      if (!payload.query?.trim() || [...payload.query].length > 1000)
+        return { text: "請用 1000 字以內說明資源、用途和時段。" };
       let history: Awaited<ReturnType<BookingClient["status"]>> | undefined;
       let eligibilityError: DependencyError | undefined;
       let list: Awaited<ReturnType<BookingClient["resources"]>>;
@@ -404,7 +421,9 @@ export class Bookings {
               resources:
                 (privateReply ? history?.resources : undefined) ??
                 resources.map(({ name, key }) => ({ name, key })),
-              now: row.published_at,
+              now: payload.queryPublishedAt
+                ? new Date(payload.queryPublishedAt)
+                : row.published_at,
               authorize,
             })
             .catch((e) => {
@@ -651,6 +670,97 @@ export class Bookings {
       }
       if (eligibilityError) throw eligibilityError;
       if (!resources.length) return { text: "目前沒有可預約的資源。" };
+      if (intent.action === "fleet_availability") {
+        if (!privateReply) return continuePrivately();
+        const cars = resources.filter((r) => r.kind === "vehicle");
+        if (!cars.length) return { text: "這個預約入口目前沒有可查詢的車輛。" };
+        const { from, to } = intent;
+        if (!payload.contextId) throw Error("booking_context_unavailable");
+        const follow = "預約 " + payload.contextId + " ";
+        if (
+          !from ||
+          !to ||
+          !time.safeParse(from).success ||
+          !time.safeParse(to).success ||
+          Date.parse(from) <= this.store.now().getTime() ||
+          Date.parse(to) <= Date.parse(from) ||
+          Date.parse(to) - Date.parse(from) > 366 * 86400000
+        ) {
+          return {
+            text:
+              "請補上要借車的日期、開始與結束時間。例如在此私訊輸入「" +
+              follow +
+              "本週六 14:00 到 17:00 有哪些車可借？」",
+          };
+        }
+        const { free, incomplete } = await availableVehicles(
+          client,
+          actor,
+          list,
+          cars,
+          from,
+          to,
+          () =>
+            this.store.now().getTime() + 8000 < group.reply_deadline.getTime(),
+        );
+        const when = period(from, to) + "（台北時間）";
+        const names = free
+          .map((car) =>
+            cars.some(
+              (other) => other.key !== car.key && other.name === car.name,
+            )
+              ? car.name + "（" + car.key + "）"
+              : car.name,
+          )
+          .join("、");
+        const partial = incomplete
+          ? "\n部分車輛暫時無法確認，可稍後再查。"
+          : "";
+        const summary = free.length
+          ? "全程可借：" + names
+          : incomplete
+            ? "目前尚未找到可確認的空車。"
+            : "這個時段沒有全程可借的車。";
+        const instructions = free.length
+          ? "\n要借車請填上車名（同名請填代號）與用途，再確認送出。\n" +
+            follow +
+            "借用「車名」，" +
+            when +
+            "，用途："
+          : "";
+        const answer = when + "\n" + summary + partial + instructions;
+        // For a full fleet of long display names, all 40 ASCII keys fit in one reply.
+        return {
+          text:
+            answer.length <= 5000
+              ? answer
+              : when +
+                "\n全程可借（車輛代號）：" +
+                free.map((car) => car.key).join("、") +
+                partial +
+                "\n私訊輸入「" +
+                follow +
+                "借用 車輛代號、日期時段、用途」。",
+          beforeReply: async () => {
+            const current = await fresh();
+            if (
+              free.some(
+                (car) =>
+                  !current.resources.some(
+                    (r) =>
+                      r.key === car.key &&
+                      r.kind === "vehicle" &&
+                      r.name === car.name,
+                  ),
+              )
+            ) {
+              throw Error("booking_forbidden");
+            }
+            if (Date.parse(from) <= this.store.now().getTime())
+              throw Error("booking_window_elapsed");
+          },
+        };
+      }
       const resource = resources.find((r) => r.key === intent.resource);
       if (intent.action === "resources" || !resource) {
         if (!privateReply && intent.action !== "resources")
@@ -751,11 +861,9 @@ export class Bookings {
           beforeReply: checkWindow,
         };
       const purpose = intent.purpose?.trim();
-      if (
-        !purpose ||
-        purpose.length > 1000 ||
-        Date.parse(from) < this.store.now().getTime()
-      )
+      if (purpose && !bookingPurpose.safeParse(purpose).success)
+        return { text: "借用用途最多 600 字，請縮短用途後再提出預約。" };
+      if (!purpose || Date.parse(from) < this.store.now().getTime())
         return { text: "請再 @預約助手，提供資源、用途與未來的完整借用時段。" };
       const input: BookingRequest = {
         resourceKey: resource.key,
@@ -928,11 +1036,11 @@ export class Bookings {
     source?: string,
     id?: string,
     revision?: string,
-  ): Promise<{ id: string; revision: string }> {
+  ): Promise<{ id: string; revision: string; reply_deadline: Date }> {
     if (!row.delivery_id) throw Error("booking_forbidden");
     const group = (
       await this.store.pool.query(
-        `SELECT g.id,g.revision,g.line_group_id FROM groups g JOIN deliveries d ON d.group_id=g.id AND d.group_revision=g.revision JOIN runtime_state r ON r.generation=d.runtime_generation AND r.mode='open' JOIN interactions i ON i.delivery_id=d.id
+        `SELECT g.id,g.revision,g.line_group_id,LEAST(i.lease_until,d.expires_at) AS reply_deadline FROM groups g JOIN deliveries d ON d.group_id=g.id AND d.group_revision=g.revision JOIN runtime_state r ON r.generation=d.runtime_generation AND r.mode='open' JOIN interactions i ON i.delivery_id=d.id
        WHERE i.id=$1 AND i.fence=$2 AND i.state='running' AND i.lease_until>$3 AND d.state='pending' AND d.expires_at>$3 AND d.id=$4 AND g.channel_id=$5 AND (g.line_group_id=$6 OR (i.scope_id=i.actor_id AND i.actor_id=$6)) AND g.state='active' AND g.active_from<=$7 AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=$8)`,
         [
           row.id,
