@@ -74,6 +74,9 @@ for (const liffEnabled of [true, false])
         const challengeId = randomUUID(),
           proof = "p".repeat(43),
           maskedEmail = "te***@example.invalid";
+        let inspectGroupCatalogue = false,
+          invalidInterpretation = false;
+        const modelCatalogues: string[] = [];
         let emailRequired = false,
           emailVerifications = 0,
           changed = 0,
@@ -87,6 +90,9 @@ for (const liffEnabled of [true, false])
         };
         const model: Model = {
           async getResponse(req) {
+            if (inspectGroupCatalogue)
+              modelCatalogues.push(JSON.stringify(req.input));
+            if (invalidInterpretation) throw Error("invalid structured intent");
             assert.deepEqual(req.tools, []);
             assert.ok(!JSON.stringify(req.input).includes("128359"));
             return {
@@ -120,6 +126,13 @@ for (const liffEnabled of [true, false])
           name: "fixture",
           price: { inputMicrosPerMillion: 1, outputMicrosPerMillion: 2 },
         };
+        let groupVisible: boolean | undefined = true,
+          windowVisible: boolean | undefined = true,
+          pendingMove = false,
+          includeRestricted = false,
+          isLinked = true;
+        const restrictedName = "僅限指定同工的錄音室";
+        let restrictAfterWindow = false;
         let many = false;
         let failure: { status: number; error: string } | undefined;
         const recentIds = Array.from({ length: 20 }, () => randomUUID());
@@ -163,6 +176,7 @@ for (const liffEnabled of [true, false])
           assert.equal(data.lineUserId, actor);
           const identity = { actorUserId, bindingGeneration },
             resource = {
+              groupVisible,
               key: resourceKey,
               name: resourceName,
               kind: bookingKind,
@@ -170,7 +184,11 @@ for (const liffEnabled of [true, false])
               approvalMode: mode,
               requiresEmailVerification: emailRequired,
             };
+          if (!isLinked)
+            return Response.json({ error: "forbidden" }, { status: 403 });
           const receipt = {
+            groupVisible,
+            ...(pendingMove ? { pendingReschedule: { startsAt, endsAt } } : {}),
             id,
             resourceKey,
             status,
@@ -184,11 +202,21 @@ for (const liffEnabled of [true, false])
               { status: failure.status },
             );
           if (u.pathname.endsWith("/resources")) {
-            assert.deepEqual(data.resourceKeys, [resourceKey]);
+            assert.deepEqual(data.resourceKeys, [resourceKey, "restricted"]);
             return Response.json({
               ...identity,
               maskedEmail,
-              resources: [resource],
+              resources: includeRestricted
+                ? [
+                    resource,
+                    {
+                      ...resource,
+                      key: "restricted",
+                      name: restrictedName,
+                      groupVisible: false,
+                    },
+                  ]
+                : [resource],
             });
           }
           if (u.pathname.endsWith("/status"))
@@ -210,12 +238,19 @@ for (const liffEnabled of [true, false])
                 ? { nextCursor: "ownerPage2" }
                 : {}),
             });
-          if (u.pathname.endsWith("/availability"))
+          if (u.pathname.endsWith("/availability")) {
+            const visible = windowVisible;
+            if (restrictAfterWindow) {
+              windowVisible = false;
+              restrictAfterWindow = false;
+            }
             return Response.json({
               ...identity,
               maskedEmail,
+              groupVisible: visible,
               busyIntervals: [],
             });
+          }
           if (u.pathname.endsWith("/reschedule")) {
             changed++;
             assert.equal(data.expectedApprovalMode, mode);
@@ -261,7 +296,7 @@ for (const liffEnabled of [true, false])
           [prefix + "CONFIG"]: JSON.stringify({
             ...spec,
             liffId: liffEnabled ? spec.liffId : undefined,
-            groups: { [gid("c")]: [resourceKey] },
+            groups: { [gid("c")]: [resourceKey, "restricted"] },
           }),
           [prefix + "CHANNEL_SECRET"]: env.BOOKING_VEHICLE_CHANNEL_SECRET,
           [prefix + "ACCESS_TOKEN"]: bookingKind + "-token",
@@ -478,6 +513,11 @@ for (const liffEnabled of [true, false])
         await event("user", confirm(next));
         assert.ok(outputs.at(-1)!.text.includes(id));
         intent = { ...intent, action: "cancel" };
+        status = "requested";
+        await event("user", text("預約 " + context + " 取消 #" + id));
+        assert.match(outputs.at(-1)!.text, /請確認是否取消/);
+        status = "approved";
+        pendingMove = true;
         assert.equal(
           await event("user", text("預約 " + context + " 取消 #" + id)),
           true,
@@ -491,7 +531,7 @@ for (const liffEnabled of [true, false])
         assert.equal(await event("user", confirm(button)), true);
         assert.equal(writes, 1);
         assert.match(outputs.at(-1)!.text, /已取消/);
-        status = "approved";
+        pendingMove = false;
         intent = {
           action: "reschedule",
           resource: resourceKey,
@@ -499,6 +539,14 @@ for (const liffEnabled of [true, false])
           to: endsAt,
           purpose: null,
         };
+        status = "requested";
+        await event("user", text("預約 " + context + " 改期 #" + id));
+        assert.equal(outputs.at(-1)!.quickReply, undefined);
+        status = "approved";
+        pendingMove = true;
+        await event("user", text("預約 " + context + " 改期 #" + id));
+        assert.equal(outputs.at(-1)!.quickReply, undefined);
+        pendingMove = false;
         await event("user", text("預約 " + context + " 改期 #" + id));
         const move = outputs.at(-1)!.quickReply!.items[0]!.action.data!;
         assert.equal(changed, 0);
@@ -521,6 +569,20 @@ for (const liffEnabled of [true, false])
             confirm(outputs.at(-1)!.quickReply!.items[0]!.action.data!),
           );
           assert.equal(created, 1);
+          assert.doesNotMatch(
+            outputs.at(-1)!.text,
+            /台灣時間|預約成立|探訪|example/,
+          );
+          await event("group", text("預約公開福音車", true));
+          const old = outputs.at(-1)!.quickReply!.items[0]!.action.data!;
+          groupVisible = false;
+          await event("group", confirm(old));
+          assert.equal(created, 1);
+          assert.doesNotMatch(
+            outputs.at(-1)!.text,
+            /福音車|台灣時間|預約成立|探訪/,
+          );
+          groupVisible = true;
         } else {
           assert.doesNotMatch(outputs.at(-1)!.text, /example|探訪/);
           await event("user", text("預約 " + context + " 預約教室"));
@@ -531,6 +593,68 @@ for (const liffEnabled of [true, false])
           );
           assert.equal(created, 1);
         }
+        includeRestricted = true;
+        inspectGroupCatalogue = true;
+        intent = { ...intent, action: "resources", resource: null };
+        await event("group", text("所有資源", true));
+        assert.ok(outputs.at(-1)!.text.includes(resourceName));
+        assert.ok(!outputs.at(-1)!.text.includes(restrictedName));
+        intent = { ...intent, action: "reserve", resource: "restricted" };
+        await event("group", text("請預約", true));
+        assert.ok(!outputs.at(-1)!.text.includes(restrictedName));
+        intent = { ...intent, action: "availability", resource: resourceKey };
+        windowVisible = undefined;
+        await event("group", text("查空檔", true));
+        assert.doesNotMatch(outputs.at(-1)!.text, /空檔。|台灣時間|錄音室/);
+        windowVisible = true;
+        restrictAfterWindow = true;
+        await event("group", text("查空檔", true));
+        assert.doesNotMatch(
+          outputs.at(-1)!.text,
+          new RegExp(resourceName + "|台灣時間|占用時段"),
+        );
+        windowVisible = true;
+        invalidInterpretation = true;
+        await event("group", text("請幫我查詢", true));
+        assert.match(outputs.at(-1)!.text, /私訊/);
+        assert.doesNotMatch(
+          outputs.at(-1)!.text,
+          new RegExp(resourceName + "|" + restrictedName + "|台灣時間"),
+        );
+        invalidInterpretation = false;
+        inspectGroupCatalogue = false;
+        assert.ok(
+          modelCatalogues.length > 0 &&
+            modelCatalogues.every((v) => !v.includes(restrictedName)),
+        );
+        intent = { ...intent, action: "reserve", resource: resourceKey };
+        groupVisible = undefined;
+        isLinked = false;
+        await event("group", text("預約限定資源", true));
+        const resume = outputs
+          .at(-1)!
+          .text.match(/預約 ([a-f0-9-]{36}) 繼續/)![1]!;
+        isLinked = true;
+        await event("group", text("預約限定資源", true));
+        assert.doesNotMatch(
+          outputs.at(-1)!.text,
+          new RegExp(resourceName + "|台灣時間|探訪|example"),
+        );
+        assert.equal(
+          await event("user", text("預約 " + resume + " 繼續"), other),
+          false,
+        );
+        await event("user", text("預約 " + resume + " 繼續"));
+        assert.match(outputs.at(-1)!.text, /請確認借用/);
+        assert.ok(outputs.at(-1)!.text.includes(resourceName));
+        const restrictedConfirm =
+          outputs.at(-1)!.quickReply!.items[0]!.action.data!;
+        await event("group", confirm(restrictedConfirm));
+        assert.equal(created, 1);
+        await event("user", confirm(restrictedConfirm));
+        assert.equal(created, 2);
+        assert.match(outputs.at(-1)!.text, /台灣時間/);
+        groupVisible = true;
         emailRequired = true;
         await event("user", text("預約 " + context + " 預約"));
         const draft = outputs
@@ -549,13 +673,13 @@ for (const liffEnabled of [true, false])
           true,
         );
         assert.equal(emailVerifications, 1);
-        assert.equal(created, 1);
+        assert.equal(created, 2);
         assert.match(outputs.at(-1)!.text, /驗證完成/);
         await event(
           "user",
           confirm(outputs.at(-1)!.quickReply!.items[0]!.action.data!),
         );
-        assert.equal(created, 2);
+        assert.equal(created, 3);
         assert.ok(!JSON.stringify(outputs).includes("128359"));
         const draftBody = {
           resourceKey,

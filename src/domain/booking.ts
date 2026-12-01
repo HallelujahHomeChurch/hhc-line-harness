@@ -94,7 +94,6 @@ type Ports = {
     "resources" | "request" | "availability" | "status"
   > &
     Partial<Pick<BookingClient, "change" | "emailChallenge">>;
-  dedicated?: boolean;
   liffId?: string;
   member: (group: string, actor: string) => Promise<boolean>;
   interpret: (input: BookingQuestion) => Promise<BookingIntent>;
@@ -261,28 +260,74 @@ export class Bookings {
         if (!this.groups[group.id]?.includes(input.resourceKey))
           throw Error("booking_forbidden");
         await authorize();
+        if (!privateReply) {
+          const current = await client.resources(actor, this.groups[group.id]!);
+          if (
+            current.actorUserId !== input.expectedActorUserId ||
+            current.bindingGeneration !== input.expectedBindingGeneration
+          )
+            throw Error("booking_binding_changed");
+          const eligible = current.resources.find(
+            (r) => r.key === input.resourceKey,
+          );
+          if (
+            "action" in input ||
+            eligible?.groupVisible !== true ||
+            eligible.approvalMode !== "automatic" ||
+            eligible.requiresEmailVerification
+          )
+            return continuation(
+              "請在本人私訊查看預約紀錄，並確認要辦理的事項。",
+              current,
+            );
+          const window = await client.availability(
+            actor,
+            input.resourceKey,
+            input.startsAt,
+            input.endsAt,
+          );
+          if (
+            window.actorUserId !== current.actorUserId ||
+            window.bindingGeneration !== current.bindingGeneration
+          )
+            throw Error("booking_binding_changed");
+          if (window.groupVisible !== true)
+            return continuation(
+              "請在本人私訊查看預約紀錄，並確認要辦理的事項。",
+              current,
+            );
+        }
         const reservation =
           "action" in input
             ? await client.change!(input.action, actor, input, payload.id)
             : await client.request(actor, input, payload.id);
-        return {
-          text:
-            (reservation.pendingReschedule
-              ? "改期申請待審，原時段保留"
-              : labels[reservation.status]) +
-            "：" +
-            period(reservation.startsAt, reservation.endsAt) +
-            "（台灣時間）。",
-          beforeReply: async () => {
-            await authorize();
-            const live = await client.status(actor, input.resourceKey);
-            if (
-              live.actorUserId !== input.expectedActorUserId ||
-              live.bindingGeneration !== input.expectedBindingGeneration
-            )
-              throw Error("booking_binding_changed");
-          },
+        const response: Reply = privateReply
+          ? {
+              text:
+                (reservation.status === "approved" &&
+                reservation.pendingReschedule
+                  ? "改期申請待審，原時段保留"
+                  : labels[reservation.status]) +
+                "：" +
+                period(reservation.startsAt, reservation.endsAt) +
+                "（台灣時間）。",
+            }
+          : await continuation("已收到這次操作。請在本人私訊查看預約結果。", {
+              actorUserId: input.expectedActorUserId,
+              bindingGeneration: input.expectedBindingGeneration,
+            });
+        response.beforeReply = async () => {
+          await authorize();
+          const live = await client.status(actor, input.resourceKey, {
+            reservationId: reservation.id,
+          });
+          if (
+            live.actorUserId !== input.expectedActorUserId ||
+            live.bindingGeneration !== input.expectedBindingGeneration
+          )
+            throw Error("booking_binding_changed");
         };
+        return response;
       }
       const allowed = this.groups[group.id]!;
       if (!payload.query?.trim() || [...payload.query].length > 500)
@@ -315,7 +360,13 @@ export class Bookings {
         );
         if (!verified.rowCount) throw Error("booking_binding_changed");
       }
-      const resources = list.resources.filter((r) => allowed.includes(r.key));
+      const continuePrivately = () =>
+        continuation("請在本人私訊繼續查詢或辦理預約。", list, true);
+      const resources = list.resources.filter(
+        (r) =>
+          allowed.includes(r.key) && (privateReply || r.groupVisible === true),
+      );
+      if (!privateReply && !resources.length) return continuePrivately();
       const fresh = async () => {
         await authorize();
         const current = await client.resources(actor, allowed);
@@ -341,20 +392,34 @@ export class Bookings {
             to: null,
             purpose: null,
           }
-        : await this.ports.interpret({
-            id: row.id,
-            group: group.id,
-            actor,
-            question: payload.query.replace(/#[a-f0-9-]{8,36}/gi, "#預約編號"),
-            resources:
-              history?.resources ??
-              resources.map(({ name, key }) => ({ name, key })),
-            now: row.published_at,
-            authorize,
-          });
-      if (intent.action === "unsupported") return { text: help };
+        : await this.ports
+            .interpret({
+              id: row.id,
+              group: group.id,
+              actor,
+              question: payload.query.replace(
+                /#[a-f0-9-]{8,36}/gi,
+                "#預約編號",
+              ),
+              resources:
+                (privateReply ? history?.resources : undefined) ??
+                resources.map(({ name, key }) => ({ name, key })),
+              now: row.published_at,
+              authorize,
+            })
+            .catch((e) => {
+              if (privateReply) throw e;
+              return {
+                action: "unsupported" as const,
+                resource: null,
+                from: null,
+                to: null,
+                purpose: null,
+              };
+            });
+      if (intent.action === "unsupported")
+        return privateReply ? { text: help } : continuePrivately();
       if (
-        this.ports.dedicated &&
         !privateReply &&
         ["status", "cancel", "reschedule"].includes(intent.action)
       )
@@ -402,10 +467,7 @@ export class Bookings {
             ? history
             : await read();
         const pageActions =
-          this.ports.dedicated &&
-          privateReply &&
-          payload.contextId &&
-          own.nextCursor
+          privateReply && payload.contextId && own.nextCursor
             ? [
                 {
                   label: "下一頁預約",
@@ -438,13 +500,17 @@ export class Bookings {
             )
               throw Error("booking_binding_changed");
           };
+          const canChange = (r: (typeof own.reservations)[number]) =>
+            (intent.action === "reschedule"
+              ? r.status === "approved" && !r.pendingReschedule
+              : ["approved", "requested"].includes(r.status)) &&
+            Date.parse(r.startsAt) > this.store.now().getTime();
           const matches = own.reservations.filter(
             (r) =>
               (!reference ||
                 r.id === reference ||
                 r.id.slice(-8) === reference) &&
-              ["approved", "requested"].includes(r.status) &&
-              Date.parse(r.startsAt) > this.store.now().getTime(),
+              canChange(r),
           );
           if (matches.length !== 1 || own.nextCursor)
             return {
@@ -525,7 +591,23 @@ export class Bookings {
                 data: "booking:confirm:" + row.id,
               },
             ],
-            beforeReply: freshOwner,
+            beforeReply: async () => {
+              await authorize();
+              const current = await client.status(actor, target.resourceKey, {
+                reservationId: target.id,
+              });
+              if (
+                current.actorUserId !== own.actorUserId ||
+                current.bindingGeneration !== own.bindingGeneration ||
+                !current.reservations.some(
+                  (r) =>
+                    r.id === target.id &&
+                    r.version === target.version &&
+                    canChange(r),
+                )
+              )
+                throw Error("booking_status_changed");
+            },
           };
         }
         return {
@@ -539,8 +621,10 @@ export class Bookings {
                     period(r.startsAt, r.endsAt) +
                     " " +
                     labels[r.status] +
-                    (r.pendingReschedule ? "（另有改期待審）" : "") +
-                    (this.ports.dedicated ? " #" + r.id : ""),
+                    (r.status === "approved" && r.pendingReschedule
+                      ? "（另有改期待審）"
+                      : "") +
+                    (" #" + r.id),
                 )
                 .join("\n")
             : "目前查無符合條件的本人預約。",
@@ -568,41 +652,46 @@ export class Bookings {
       if (eligibilityError) throw eligibilityError;
       if (!resources.length) return { text: "目前沒有可預約的資源。" };
       const resource = resources.find((r) => r.key === intent.resource);
-      const options = resources.map((r) => r.name).join("、");
       if (intent.action === "resources" || !resource) {
-        if (this.ports.dedicated && !privateReply) {
-          const response = await continuation(
-            "本群可使用：" + options + "。請說明要查詢或預約的資源。",
-            list,
-          );
-          response.beforeReply = async () => {
-            if (resources.some((r) => !allowed.includes(r.key)))
-              throw Error("booking_forbidden");
-            const current = await fresh();
-            if (
-              resources.some(
-                (r) => !current.resources.some((c) => c.key === r.key),
-              )
+        if (!privateReply && intent.action !== "resources")
+          return continuePrivately();
+        const names = resources.map((r) => r.name).join("、");
+        const text =
+          (privateReply ? "目前可使用：" : "本群可公開查詢：") +
+          names +
+          "。請說明要查詢或預約的資源。";
+        const response: Reply = privateReply
+          ? { text }
+          : await continuation(text, list, true);
+        response.beforeReply = async () => {
+          const current = await fresh();
+          if (
+            resources.some(
+              (r) =>
+                !current.resources.some(
+                  (c) =>
+                    c.key === r.key &&
+                    c.name === r.name &&
+                    (privateReply || c.groupVisible === true),
+                ),
             )
-              throw Error("booking_forbidden");
-          };
-          return response;
-        }
-        return {
-          text: "本群可使用：" + options + "。請說明要查詢或預約的資源。",
-          beforeReply: async () => {
-            const current = await fresh();
-            if (
-              resources.some(
-                (r) => !current.resources.some((c) => c.key === r.key),
-              )
-            )
-              throw Error("booking_forbidden");
-          },
+          )
+            throw Error("booking_forbidden");
         };
+        return response;
       }
       const valid = async () => {
-        if (!(await fresh()).resources.some((r) => r.key === resource.key))
+        if (
+          !(await fresh()).resources.some(
+            (r) =>
+              r.key === resource.key &&
+              r.name === resource.name &&
+              r.approvalMode === resource.approvalMode &&
+              !!r.requiresEmailVerification ===
+                !!resource.requiresEmailVerification &&
+              (privateReply || r.groupVisible === true),
+          )
+        )
           throw Error("booking_forbidden");
       };
       await valid();
@@ -622,6 +711,25 @@ export class Bookings {
         window.bindingGeneration !== list.bindingGeneration
       )
         throw Error("booking_binding_changed");
+      if (!privateReply && window.groupVisible !== true)
+        return continuePrivately();
+      const checkWindow = async () => {
+        await valid();
+        if (!privateReply) {
+          const current = await client.availability(
+            actor,
+            resource.key,
+            from,
+            to,
+          );
+          if (
+            current.groupVisible !== true ||
+            current.actorUserId !== list.actorUserId ||
+            current.bindingGeneration !== list.bindingGeneration
+          )
+            throw Error("booking_forbidden");
+        }
+      };
       const when = period(from, to) + "（台灣時間）";
       if (window.busyIntervals.length) {
         const free = availableWindows(from, to, window.busyIntervals);
@@ -634,13 +742,13 @@ export class Bookings {
                 free.slice(0, 10).join("\n") +
                 (free.length > 10 ? "\n僅列前十段，請縮小查詢區間。" : "")
               : "此區間沒有可借空檔。"),
-          beforeReply: valid,
+          beforeReply: checkWindow,
         };
       }
       if (intent.action === "availability")
         return {
           text: resource.name + " " + when + " 目前有空檔。",
-          beforeReply: valid,
+          beforeReply: checkWindow,
         };
       const purpose = intent.purpose?.trim();
       if (
@@ -659,13 +767,12 @@ export class Bookings {
         expectedApprovalMode: resource.approvalMode,
       };
       if (
-        this.ports.dedicated &&
         !privateReply &&
         (resource.approvalMode === "manual" ||
           resource.requiresEmailVerification)
       )
         return continuation("請私下確認申請與通知方式。", list, true);
-      if (this.ports.dedicated && resource.requiresEmailVerification) {
+      if (resource.requiresEmailVerification) {
         if (!privateReply || !payload.contextId || !list.maskedEmail)
           return { text: "請先在教會帳戶補驗信箱，再由原群組提出預約。" };
         const challenge = await client.emailChallenge!(actor, input);
@@ -684,14 +791,10 @@ export class Bookings {
             "。請在這個私訊輸入以下指令，將最後六碼換成信中驗證碼。驗證後仍須確認送出。\n驗證 " +
             row.id +
             " 000000",
-          beforeReply: valid,
+          beforeReply: checkWindow,
         };
       }
-      if (
-        this.ports.dedicated &&
-        resource.approvalMode === "manual" &&
-        !list.maskedEmail
-      )
+      if (resource.approvalMode === "manual" && !list.maskedEmail)
         return { text: "請先在教會帳戶補驗通知信箱再提出申請。" };
       await this.saveDraft(row, group, origin, input, payload.contextId);
       return {
@@ -700,8 +803,10 @@ export class Bookings {
           resource.name +
           "\n" +
           when +
-          (privateReply || !this.ports.dedicated ? "\n用途：" + purpose : "") +
-          (resource.approvalMode === "manual" && list.maskedEmail
+          (privateReply ? "\n用途：" + purpose : "") +
+          (privateReply &&
+          resource.approvalMode === "manual" &&
+          list.maskedEmail
             ? "\n審核通知：" + list.maskedEmail
             : "") +
           "\n" +
@@ -709,17 +814,27 @@ export class Bookings {
             ? "目前免審核，確認送出後會回報預約結果。"
             : "目前須由管理同工審核，確認送出後會回報申請狀態。"),
         actions: [{ label: "確認送出", data: "booking:confirm:" + row.id }],
-        beforeReply: valid,
+        beforeReply: checkWindow,
       };
     } catch (e) {
       if (
         e instanceof DependencyError &&
-        e.status === 403 &&
-        this.ports.dedicated &&
-        !privateReply &&
-        origin
-      )
-        return continuation("請在本帳號私聊輸入「綁定」，完成後再回本群查詢。");
+        kind === "booking-confirm" &&
+        payload.id &&
+        [409, 412].includes(e.status)
+      ) {
+        await this.store.pool.query(
+          "DELETE FROM booking_drafts WHERE id=$1 AND actor_id=$2 AND group_id=$3",
+          [payload.id, actor, group.id],
+        );
+      }
+      if (e instanceof DependencyError && !privateReply && origin) {
+        const message =
+          kind === "booking-confirm" && (!e.status || e.status >= 500)
+            ? "暫時無法確認送件結果。請用原確認按鈕重試，或到本人私訊查詢。"
+            : "請在本帳號私訊確認預約資訊。首次使用請先輸入「綁定」，再使用以下指令。";
+        return continuation(message, undefined, !!payload.query);
+      }
       if (e instanceof DependencyError && e.status === 403)
         return {
           text: "目前無法使用這項預約。請先在私聊完成帳號綁定，並確認資源借用資格。",
@@ -746,11 +861,6 @@ export class Bookings {
       if (e instanceof DependencyError && e.status === 404)
         return { text: "目前無法使用這項資源，請重新查詢可預約資源。" };
       if (e instanceof DependencyError && [409, 412].includes(e.status)) {
-        if (kind === "booking-confirm" && payload.id)
-          await this.store.pool.query(
-            "DELETE FROM booking_drafts WHERE id=$1 AND actor_id=$2 AND group_id=$3",
-            [payload.id, actor, group.id],
-          );
         if (e.publicCode === "nonmember_limit_reached")
           return { text: "目前已達非會員預約上限，請先查看本人預約。" };
         if (e.publicCode === "resource_time_conflict")

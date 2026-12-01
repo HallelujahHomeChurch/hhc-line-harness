@@ -60,6 +60,7 @@ test(
       name: key === "room" ? "舞蹈教室" : key,
       kind: key === "van" ? ("vehicle" as const) : ("venue" as const),
       timezone: "Asia/Taipei",
+      groupVisible: true,
       approvalMode:
         key === "van" ? ("automatic" as const) : ("manual" as const),
     }));
@@ -70,7 +71,6 @@ test(
     let partialBusy = false;
     let writes = 0;
     let onlyVehiclesEligible = false;
-    const statusScopes: (string | string[])[] = [];
     const result = (key: string, x: BookingRequest) => ({
       id: key,
       resourceKey: x.resourceKey,
@@ -106,6 +106,7 @@ test(
             };
           },
           availability: async () => ({
+            groupVisible: true,
             ...current(),
             busyIntervals: partialBusy
               ? [
@@ -138,7 +139,6 @@ test(
           },
           status: async (id, key) => {
             assert.equal(id, actor);
-            statusScopes.push(key);
             const selected = typeof key === "string" ? [key] : key;
             return {
               ...current(),
@@ -262,7 +262,7 @@ test(
     assert.equal(response.statusCode, 200);
     await interactions.processOne();
     const van = confirmation();
-    assert.match(sent.at(-1)!.text, /探訪/);
+    assert.doesNotMatch(sent.at(-1)!.text, /探訪/);
     await dispatch({ type: "postback", postback: van, actorId: other });
     assert.equal(writes, 0);
     await dispatch({
@@ -273,7 +273,7 @@ test(
     assert.equal(writes, 0);
     const delivery = randomUUID();
     await dispatch({ type: "postback", postback: van }, delivery);
-    assert.match(sent.at(-1)!.text, /預約成立/);
+    assert.match(sent.at(-1)!.text, /已收到這次操作/);
     const n = sent.length;
     await dispatch({ type: "postback", postback: van }, delivery);
     assert.equal(sent.length, n);
@@ -281,24 +281,19 @@ test(
     assert.equal(records.size, 1);
     intent = { ...intent, resource: "room" };
     await dispatch();
-    const room = confirmation();
-    await dispatch({ type: "postback", postback: room });
-    assert.match(sent.at(-1)!.text, /待審核/);
+    assert.match(sent.at(-1)!.text, /私下確認/);
     intent = { ...intent, action: "status" };
     await dispatch();
-    assert.match(sent.at(-1)!.text, /待審核/);
-    assert.doesNotMatch(sent.at(-1)!.text, /探訪|hidden/);
+    assert.match(sent.at(-1)!.text, /私訊/);
+    assert.doesNotMatch(sent.at(-1)!.text, /待審核|舞蹈教室|探訪|hidden/);
     onlyVehiclesEligible = true;
     intent = { ...intent, resource: "舞蹈教室" };
     await dispatch();
-    assert.match(sent.at(-1)!.text, /舞蹈教室.*待審核/s);
-    assert.equal(statusScopes.at(-1), "room");
+    assert.doesNotMatch(sent.at(-1)!.text, /舞蹈教室|待審核/);
     onlyVehiclesEligible = false;
     paused = true;
-    intent = { ...intent, resource: null };
     await dispatch();
-    assert.match(sent.at(-1)!.text, /van.*預約成立/s);
-    assert.match(sent.at(-1)!.text, /舞蹈教室.*待審核/s);
+    assert.doesNotMatch(sent.at(-1)!.text, /舞蹈教室|待審核/);
     paused = false;
     intent = { ...intent, action: "availability", resource: "room" };
     busy = true;
@@ -310,12 +305,12 @@ test(
     assert.match(sent.at(-1)!.text, /16:20/);
     assert.match(sent.at(-1)!.text, /17:00/);
     partialBusy = false;
-    intent = { ...intent, action: "reserve" };
+    intent = { ...intent, action: "reserve", resource: "van" };
     await dispatch();
     const blocked = confirmation();
     busy = true;
     await dispatch({ type: "postback", postback: blocked });
-    assert.match(sent.at(-1)!.text, /規則已變更/);
+    assert.match(sent.at(-1)!.text, /私訊確認/);
     busy = false;
     const attempts = writes;
     await dispatch({ type: "postback", postback: blocked });
@@ -324,7 +319,7 @@ test(
     const pending = confirmation();
     generation++;
     await dispatch({ type: "postback", postback: pending });
-    assert.equal(records.size, 2);
+    assert.equal(records.size, 1);
     await dispatch();
     const withdrawnId = randomUUID();
     await dispatch({}, withdrawnId);
@@ -413,7 +408,7 @@ test(
       0,
     );
     await dispatch({ type: "postback", postback: afterRestore });
-    assert.match(sent.at(-1)!.text, /待審核/);
+    assert.match(sent.at(-1)!.text, /已收到這次操作/);
     // Roll back the API settings. The registry keeps archive intake closed even on a fresh process.
     const disabled = new Store(pool, store.cipher, "channel", () => clock);
     const disabledInteractions = new Interactions(disabled, registration, {

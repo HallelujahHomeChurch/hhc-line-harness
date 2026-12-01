@@ -58,7 +58,6 @@ export function createBookingChannel(
     member,
     interpret: bookingInterpreter(store, models),
     liffId: profile.liffId,
-    dedicated: true,
   });
   const interactions = new Interactions(store, undefined, {
     bookings,

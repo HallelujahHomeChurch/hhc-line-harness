@@ -33,7 +33,9 @@ const identity = z.object({
   actorUserId: z.uuid(),
   bindingGeneration: z.number().int().positive().safe(),
 });
+const groupVisible = z.boolean().optional();
 const resource = z.object({
+  groupVisible,
   key: resourceKey,
   name: z.string().min(1).max(200),
   timezone: z.string().min(1).max(100),
@@ -42,6 +44,7 @@ const resource = z.object({
   approvalMode: z.enum(["manual", "automatic"]),
 });
 const result = interval.extend({
+  groupVisible,
   version: z.number().int().positive().optional(),
   pendingReschedule: interval.nullish(),
   id: z.uuid(),
@@ -122,7 +125,7 @@ export class BookingClient {
   }
   async availability(actor: string, key: string, from: string, to: string) {
     return identity
-      .extend({ busyIntervals: z.array(interval).max(2000) })
+      .extend({ groupVisible, busyIntervals: z.array(interval).max(2000) })
       .parse(
         await this.call("availability", actor, { resourceKey: key, from, to }),
       );
@@ -202,7 +205,9 @@ export class BookingClient {
     const keys = typeof scope === "string" ? [scope] : scope;
     const projection = identity
       .extend({
-        resources: z.array(resource.pick({ key: true, name: true })).max(40),
+        resources: z
+          .array(resource.pick({ key: true, name: true, groupVisible: true }))
+          .max(40),
         reservations: z.array(result).max(20),
         nextCursor: statusLookup.shape.cursor,
       })
