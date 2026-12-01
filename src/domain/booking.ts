@@ -47,8 +47,8 @@ type Reply = {
   actions?: ReplyAction[];
   beforeReply?: () => Promise<unknown>;
 };
-const formatTime = (v: string) =>
-  new Intl.DateTimeFormat("zh-TW", {
+const formatTime = (v: string) => {
+  const minute = new Intl.DateTimeFormat("zh-TW", {
     timeZone: "Asia/Taipei",
     month: "numeric",
     day: "numeric",
@@ -57,6 +57,12 @@ const formatTime = (v: string) =>
     minute: "2-digit",
     hourCycle: "h23",
   }).format(new Date(v));
+  const seconds = v.match(/T\d{2}:\d{2}:(\d{2})(?:\.(\d+))?/i);
+  const fraction = seconds?.[2]?.slice(0, 9).replace(/0+$/, "");
+  return seconds && (seconds[1] !== "00" || fraction)
+    ? minute + ":" + seconds[1] + (fraction ? "." + fraction : "")
+    : minute;
+};
 const period = (start: string, end: string) =>
   formatTime(start) + " 至 " + formatTime(end);
 const labels = {

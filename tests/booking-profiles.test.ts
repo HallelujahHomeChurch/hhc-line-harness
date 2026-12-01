@@ -686,6 +686,17 @@ for (const liffEnabled of [true, false])
           assert.match(outputs.at(-1)!.text, /1000 字以內/);
           await askFleet();
           assert.ok(!outputs.at(-1)!.text.includes(restrictedName));
+          const originalTimes = intent;
+          intent = {
+            ...intent,
+            from: startsAt.replace(/:\d{2}\.\d{3}Z$/, ":30.123456Z"),
+            to: endsAt.replace(/:\d{2}\.\d{3}Z$/, ":45.000500Z"),
+          };
+          await askFleet();
+          const intervalReply = outputs.at(-1)!.text;
+          assert.equal(intervalReply.split(":30.123456").length, 3);
+          assert.equal(intervalReply.split(":45.0005").length, 3);
+          intent = originalTimes;
           duplicateNames = true;
           await askFleet();
           assert.ok(
