@@ -1,3 +1,5 @@
+import type { BookingProfileConfig } from "./booking-profiles.ts";
+import { createBookingChannel } from "./booking-channel.ts";
 import { GroupTurns } from "../domain/group-turns.ts";
 import type { AssetCredential } from "../providers/asset-auth.ts";
 import { AuditClient, AuditDispatcher } from "../audit/outbox.ts";
@@ -28,6 +30,7 @@ import { AssetClient } from "../providers/asset.ts";
 import { LineClient } from "../providers/line.ts";
 import type { LineEvent } from "../domain/events.ts";
 export interface RuntimeConfig {
+  booking?: { profiles: BookingProfileConfig[]; origin: string; token: string };
   groupTurnsGroups?: string[];
   runtimeGeneration?: string;
   audit?: { origin: string; token: string };
@@ -61,6 +64,8 @@ export function createRuntime(
     pool,
     new ReplyTokenCipher(config.replyEncryptionKey),
     config.channelId,
+    undefined,
+    [],
   );
   const account = new AccountClient(
     config.accountOrigin,
@@ -118,6 +123,20 @@ export function createRuntime(
   const adminQueries = agent
     ? new AdminQueries(store, management, agent)
     : undefined;
+  if (config.booking && !models) throw Error("booking_model_required");
+  const bookingChannels =
+    config.booking && models
+      ? config.booking.profiles.map((profile) =>
+          createBookingChannel(
+            pool,
+            config,
+            profile,
+            config.booking!,
+            models,
+            fetcher,
+          ),
+        )
+      : [];
   const interactions = new Interactions(store, registration, {
     management,
     adminQueries,
@@ -153,6 +172,7 @@ export function createRuntime(
     ? new AuditDispatcher(store, (event) => auditClient.append(event))
     : undefined;
   return {
+    bookingChannels,
     checkDatabase: async () => {
       const row = (
         await pool.query("SELECT mode,generation FROM runtime_state")
@@ -191,6 +211,7 @@ export function createRuntime(
       await requireRuntimeGeneration(pool, config.runtimeGeneration ?? "1");
       await asset.checkPolicy();
       await embeddings?.prepare();
+      for (const channel of bookingChannels) await channel.initialize();
       await pool.query("SELECT generation FROM runtime_state");
     },
     store,
@@ -199,9 +220,15 @@ export function createRuntime(
     intake: {
       botId: config.botId,
       ingest: (event: LineEvent) =>
-        store.ingest(event, (client, accepted, group) =>
-          interactions.record(client, accepted, group),
-        ),
+        event.scope === "group" &&
+        bookingChannels.some((channel) =>
+          channel.groups.includes(event.scopeId),
+        ) &&
+        !["leave", "unsend", "memberLeft"].includes(event.type)
+          ? Promise.resolve()
+          : store.ingest(event, (client, accepted, group) =>
+              interactions.record(client, accepted, group),
+            ),
     },
   };
 }

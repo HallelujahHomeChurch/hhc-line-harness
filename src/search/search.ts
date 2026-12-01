@@ -78,6 +78,8 @@ export class Search {
     this.member = member;
   }
   async scope(groupId: string, actor: string) {
+    if (this.store.bookingOnlyGroups.has(groupId))
+      throw Error("search_forbidden");
     if (!/^[0-9a-f-]{36}$/.test(groupId) || !/^U[0-9a-f]{32}$/.test(actor))
       throw new Error("search_forbidden");
     const row = (
@@ -87,6 +89,7 @@ export class Search {
       )
     ).rows[0];
     if (!row || row.mode !== "open") throw new Error("search_unavailable");
+    if (row.booking_only) throw Error("search_forbidden");
     if (row.state !== "active") throw new Error("search_paused");
     if (!(await this.member(row.line_group_id, actor)))
       throw new Error("search_forbidden");

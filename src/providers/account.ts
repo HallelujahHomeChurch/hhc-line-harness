@@ -1,3 +1,4 @@
+import { bookingOrigins } from "./booking-origins.ts";
 import { object } from "../domain/events.ts";
 import { ServiceClient } from "./http.ts";
 import type { AdminAuthority } from "../domain/registration.ts";
@@ -136,15 +137,25 @@ export class AccountClient {
         expected_line_user_id: userId,
         profile_name: this.profile,
         channel_id: this.channel,
-        line_account_name: "HHC 群組助理",
+        line_account_name:
+          this.profile === "booking-vehicle"
+            ? "HHC 福音車預約"
+            : this.profile === "booking-venue"
+              ? "HHC 場地預約"
+              : "HHC 群組助理",
         line_link_token: linkToken,
       },
     );
     if (typeof r.binding_url !== "string" || r.binding_url.length > 2048)
       throw new Error("dependency_unavailable");
     const url = new URL(r.binding_url);
+    const booking =
+      this.profile === "booking-vehicle" || this.profile === "booking-venue";
     if (
       url.protocol !== "https:" ||
+      (booking &&
+        (url.origin !== bookingOrigins(this.http.origin.origin).account ||
+          !/^#token=[A-Za-z0-9_-]+$/.test(url.hash))) ||
       url.username ||
       url.password ||
       url.pathname !== "/line/bind" ||

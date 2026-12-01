@@ -285,10 +285,10 @@ export class Management {
     )
       throw Error("invalid_management_request");
     const r = await this.store.pool.query(
-      `SELECT g.id,g.display_name,g.state,g.revision,g.sharing_enabled,g.collection_id,
+      `SELECT g.id,g.display_name,g.state,g.revision,g.booking_only AS "bookingOnly",g.sharing_enabled,g.collection_id,
    count(s.id)::int AS source_count,count(s.id) FILTER(WHERE s.state='failed')::int AS failed_count
    FROM (SELECT * FROM groups WHERE channel_id=$1 AND ($3::uuid IS NULL OR id>$3) ORDER BY id LIMIT $4) g LEFT JOIN sources s ON s.group_id=g.id AND s.state NOT IN ('revoked','expired') AND s.expires_at>$2
-   WHERE g.channel_id=$1 GROUP BY g.id,g.display_name,g.state,g.revision,g.sharing_enabled,g.collection_id ORDER BY g.id`,
+   WHERE g.channel_id=$1 GROUP BY g.id,g.display_name,g.state,g.revision,g.booking_only,g.sharing_enabled,g.collection_id ORDER BY g.id`,
       [this.store.channelId, this.store.now(), cursor || null, limit],
     );
     return r.rows;
@@ -298,7 +298,7 @@ export class Management {
     if (!uuid(id)) throw Error("invalid_management_request");
     const g = (
       await this.store.pool.query(
-        `SELECT g.id,g.display_name,g.state,g.revision,
+        `SELECT g.id,g.display_name,g.state,g.revision,g.booking_only AS "bookingOnly",
           (SELECT count(*)::int FROM sources s WHERE s.group_id=g.id AND s.state NOT IN ('revoked','expired') AND s.expires_at>$3) AS source_count,
           (SELECT count(*)::int FROM sources s WHERE s.group_id=g.id AND s.state='failed' AND s.expires_at>$3) AS failed_count
           FROM groups g WHERE g.channel_id=$1 AND g.id=$2`,
@@ -379,8 +379,9 @@ export class Management {
       state: intent.state,
       expiresAt: intent.expires_at.toISOString(),
       revision: Number(intent.revision),
+      bookingOnly: intent.booking_only,
       sharing: intent.sharing_enabled,
-      collectionId: intent.collection_id,
+      collectionId: intent.booking_only ? null : intent.collection_id,
       audience: intent.audience ?? [],
       audienceLabels: await this.registration.audienceLabels(
         actor,

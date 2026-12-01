@@ -1,3 +1,4 @@
+import { bookingLiffRoutes, type BookingLiff } from "./booking-liff.ts";
 import { searchRoutes } from "./search-routes.ts";
 import type { SearchAccess } from "./search-routes.ts";
 import { managementRoutes } from "./management-routes.ts";
@@ -13,6 +14,12 @@ import { Readable } from "node:stream";
 export function createServer(options: {
   searchAccess?: SearchAccess;
   management?: { service: Management; token: string };
+  bookingChannels?: {
+    profile: "vehicle" | "venue";
+    secret: string;
+    intake: { botId: string; ingest: (event: LineEvent) => Promise<void> };
+    liff?: BookingLiff;
+  }[];
   channelSecret: string;
   checkDatabase: () => Promise<void>;
   intake?: { botId: string; ingest: (event: LineEvent) => Promise<void> };
@@ -170,75 +177,91 @@ export function createServer(options: {
         }
       });
   }
-  app.post("/api/line/webhook", async (request, reply) => {
-    const signature = request.headers["x-line-signature"];
-    const body: unknown = request.body;
-    const expected = Buffer.isBuffer(body)
-      ? createHmac("sha256", options.channelSecret).update(body).digest()
-      : undefined;
-    const supplied =
-      typeof signature === "string" && /^[A-Za-z0-9+/]{43}=$/.test(signature)
-        ? Buffer.from(signature, "base64")
+  for (const route of [
+    {
+      path: "/api/line/webhook",
+      secret: options.channelSecret,
+      intake: options.intake,
+      booking: false,
+    },
+    ...(options.bookingChannels ?? []).map((channel) => ({
+      path: "/api/line/webhook/booking-" + channel.profile,
+      secret: channel.secret,
+      intake: channel.intake,
+      booking: true,
+    })),
+  ])
+    app.post(route.path, async (request, reply) => {
+      const signature = request.headers["x-line-signature"];
+      const body: unknown = request.body;
+      const expected = Buffer.isBuffer(body)
+        ? createHmac("sha256", route.secret).update(body).digest()
         : undefined;
-    if (
-      !expected ||
-      !supplied ||
-      supplied.length !== expected.length ||
-      !timingSafeEqual(supplied, expected)
-    ) {
-      return reply
-        .code(400)
-        .send({ ok: false, error: "invalid_line_signature" });
-    }
-    let payload: unknown;
-    try {
-      payload = JSON.parse((body as Buffer).toString("utf8"));
-    } catch {
-      return reply.code(400).send({ ok: false, error: "invalid_payload" });
-    }
-    if (
-      typeof payload !== "object" ||
-      payload === null ||
-      !("events" in payload) ||
-      !Array.isArray(payload.events) ||
-      !payload.events.every(
-        (event: unknown) =>
-          typeof event === "object" &&
-          event !== null &&
-          "type" in event &&
-          typeof event.type === "string",
-      )
-    ) {
-      return reply.code(400).send({ ok: false, error: "invalid_payload" });
-    }
-    if (payload.events.length === 0) return { ok: true };
-    if (options.intake) {
-      let events: LineEvent[];
+      const supplied =
+        typeof signature === "string" && /^[A-Za-z0-9+/]{43}=$/.test(signature)
+          ? Buffer.from(signature, "base64")
+          : undefined;
+      if (
+        !expected ||
+        !supplied ||
+        supplied.length !== expected.length ||
+        !timingSafeEqual(supplied, expected)
+      ) {
+        return reply
+          .code(400)
+          .send({ ok: false, error: "invalid_line_signature" });
+      }
+      let payload: unknown;
       try {
-        events = parseEvents(payload, options.intake.botId);
+        payload = JSON.parse((body as Buffer).toString("utf8"));
       } catch {
         return reply.code(400).send({ ok: false, error: "invalid_payload" });
       }
-      // Lifecycle denial takes precedence over ordinary work in the same batch.
-      const priority = (event: LineEvent) =>
-        ["unsend", "leave", "memberLeft"].includes(event.type) ? 0 : 1;
-      events.sort((a, b) => priority(a) - priority(b));
-      try {
-        for (const event of events) await options.intake.ingest(event);
-      } catch {
-        process.stderr.write("line_harness_intake_persist_failed\n");
-        return reply
-          .code(503)
-          .header("Retry-After", "1")
-          .send({ ok: false, error: "intake_unavailable" });
+      if (
+        typeof payload !== "object" ||
+        payload === null ||
+        !("events" in payload) ||
+        !Array.isArray(payload.events) ||
+        !payload.events.every(
+          (event: unknown) =>
+            typeof event === "object" &&
+            event !== null &&
+            "type" in event &&
+            typeof event.type === "string",
+        )
+      ) {
+        return reply.code(400).send({ ok: false, error: "invalid_payload" });
       }
-      return { ok: true };
-    }
-    // Receipt/job persistence and group admission must precede acknowledging events.
-    return reply
-      .code(503)
-      .header("Retry-After", "60")
-      .send({ ok: false, error: "intake_not_enabled" });
-  });
+      if (payload.events.length === 0 && !route.booking) return { ok: true };
+      if (route.intake) {
+        let events: LineEvent[];
+        try {
+          events = parseEvents(payload, route.intake.botId);
+        } catch {
+          return reply.code(400).send({ ok: false, error: "invalid_payload" });
+        }
+        // Lifecycle denial takes precedence over ordinary work in the same batch.
+        const priority = (event: LineEvent) =>
+          ["unsend", "leave", "memberLeft"].includes(event.type) ? 0 : 1;
+        events.sort((a, b) => priority(a) - priority(b));
+        try {
+          for (const event of events) await route.intake.ingest(event);
+        } catch {
+          process.stderr.write("line_harness_intake_persist_failed\n");
+          return reply
+            .code(503)
+            .header("Retry-After", "1")
+            .send({ ok: false, error: "intake_unavailable" });
+        }
+        return { ok: true };
+      }
+      // Receipt/job persistence and group admission must precede acknowledging events.
+      return reply
+        .code(503)
+        .header("Retry-After", "60")
+        .send({ ok: false, error: "intake_not_enabled" });
+    });
+  for (const channel of options.bookingChannels ?? [])
+    if (channel.liff) bookingLiffRoutes(app, channel.profile, channel.liff);
   return app;
 }

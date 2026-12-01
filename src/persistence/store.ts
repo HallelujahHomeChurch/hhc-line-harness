@@ -12,6 +12,7 @@ export interface IntakeGroup {
   revision: string;
   state: string;
   active_from: Date | null;
+  booking_only?: boolean;
   sharing_enabled: boolean;
   collection_id: string | null;
   acl_revision: string | null;
@@ -20,6 +21,7 @@ export interface IntakeGroup {
 const DAY = 86_400_000;
 export class Store {
   readonly pool: Pool;
+  readonly bookingOnlyGroups: ReadonlySet<string>;
   private readonly replyCipher: ReplyTokenCipher | undefined;
   get cipher(): ReplyTokenCipher {
     if (!this.replyCipher) throw new Error("reply_not_available_in_worker");
@@ -32,7 +34,9 @@ export class Store {
     cipher: ReplyTokenCipher | undefined,
     channelId: string,
     now = () => new Date(),
+    bookingOnlyGroups: readonly string[] = [],
   ) {
+    this.bookingOnlyGroups = new Set(bookingOnlyGroups);
     this.pool = pool;
     this.replyCipher = cipher;
     this.channelId = channelId;
@@ -76,6 +80,19 @@ export class Store {
       client.release(discard);
       client.removeListener("error", onError);
     }
+  }
+  async designateBookingGroups() {
+    const ids = [...this.bookingOnlyGroups];
+    if (!ids.length) return;
+    await this.transaction(async (c) => {
+      const result = await c.query(
+        `UPDATE groups g SET booking_only=true,revision=CASE WHEN booking_only THEN revision ELSE revision+1 END
+         WHERE id=ANY($1::uuid[]) AND channel_id=$2 AND NOT sharing_enabled
+         AND NOT EXISTS(SELECT 1 FROM setup_intents i WHERE i.group_id=g.id AND i.state IN ('announcing','unknown') AND (i.sharing_enabled OR i.add_reader IS NOT NULL)) RETURNING id`,
+        [ids, this.channelId],
+      );
+      if (result.rowCount !== ids.length) throw Error("unknown_booking_group");
+    });
   }
   async requireInteraction(
     client: PoolClient,
@@ -143,6 +160,8 @@ export class Store {
         )
       ).rows[0];
       await recordInteraction?.(client, event, group);
+      if (group && (group.booking_only || this.bookingOnlyGroups.has(group.id)))
+        return;
       if (
         !group ||
         group.state !== "active" ||

@@ -424,3 +424,35 @@ test("LINE reply retains only validated sent IDs and sends the incoming quote to
   );
   assert.equal(sent.messages[0].quoteToken, "incoming-quote");
 });
+
+test("booking binding links remain on the public Account site of the configured tier", async () => {
+  for (const tier of ["", "-test"]) {
+    const origin = "https://account" + tier + ".alive.org.tw";
+    let target = origin + "/line/bind#token=abc123";
+    const client = new AccountClient(
+      "https://account-api" +
+        tier +
+        ".internal.gentleriver-81abd7bc.eastasia.azurecontainerapps.io",
+      "a".repeat(64),
+      "booking-vehicle",
+      "123",
+      async () => Response.json({ binding_url: target }),
+    );
+    assert.equal(await client.binding("U" + "1".repeat(32), "fixture"), target);
+    for (const bad of [
+      origin + "/line/bind?redirect=x#token=a",
+      origin + "/line/bind#token=a&redirect=evil",
+      origin + "/other#token=a",
+      "https://account" +
+        (tier ? "" : "-test") +
+        ".alive.org.tw/line/bind#token=a",
+      "https://external.invalid/line/bind#token=a",
+    ]) {
+      target = bad;
+      await assert.rejects(
+        client.binding("U" + "1".repeat(32), "fixture"),
+        /dependency_unavailable/,
+      );
+    }
+  }
+});

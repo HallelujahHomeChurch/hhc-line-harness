@@ -36,7 +36,7 @@ export class LineClient {
               (a.uri !== undefined
                 ? a.data !== undefined ||
                   a.uri.length > 2048 ||
-                  !/^https:\/\/liff\.line\.me\/[0-9]+-[A-Za-z0-9]+\?group=[0-9a-f-]{36}&result=[0-9a-f-]{36}$/.test(
+                  !/^https:\/\/liff\.line\.me\/[0-9]+-[A-Za-z0-9]+\?(?:group=[0-9a-f-]{36}&result=[0-9a-f-]{36}|context=[0-9a-f-]{36})$/.test(
                     a.uri,
                   )
                 : !a.data || a.data.length > 300),

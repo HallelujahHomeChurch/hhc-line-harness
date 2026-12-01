@@ -1,0 +1,315 @@
+import { bookingOrigins } from "../providers/booking-origins.ts";
+import { DependencyError } from "../providers/http.ts";
+import type { BookingRequest } from "../providers/booking.ts";
+import type { Pool } from "pg";
+import type { RuntimeConfig } from "./runtime.ts";
+import type { ModelProviders } from "../agent/model.ts";
+import type { BookingProfileConfig } from "./booking-profiles.ts";
+import { BookingLiff } from "./booking-liff.ts";
+import { bookingInterpreter } from "../agent/booking.ts";
+import { BookingClient } from "../providers/booking.ts";
+import { AccountClient } from "../providers/account.ts";
+import { LineIdentity } from "../providers/line-identity.ts";
+import { LineClient } from "../providers/line.ts";
+import { Bookings, bookingInteraction } from "../domain/booking.ts";
+import type { LineEvent } from "../domain/events.ts";
+import { Interactions } from "../domain/interactions.ts";
+import { Store, type IntakeGroup } from "../persistence/store.ts";
+import { ReplyTokenCipher } from "../reply/token.ts";
+export function createBookingChannel(
+  pool: Pool,
+  config: Pick<
+    RuntimeConfig,
+    "replyEncryptionKey" | "accountOrigin" | "accountToken" | "adminOrigin"
+  >,
+  profile: BookingProfileConfig,
+  operations: { origin: string; token: string },
+  models: ModelProviders,
+  fetcher: typeof fetch,
+) {
+  const origins = bookingOrigins(config.accountOrigin);
+  if (origins.operations !== operations.origin)
+    throw Error("invalid_booking_deployment");
+  const store = new Store(
+    pool,
+    new ReplyTokenCipher(config.replyEncryptionKey),
+    profile.channelId,
+  );
+  const groups: Record<string, string[]> = {};
+  const client = new BookingClient(
+    operations.origin,
+    operations.token,
+    profile.profile,
+    fetcher,
+  );
+  const line = new LineClient(profile.accessToken, fetcher);
+  const account = new AccountClient(
+    config.accountOrigin,
+    config.accountToken,
+    "booking-" + profile.profile,
+    profile.channelId,
+    fetcher,
+  );
+  const member = (group: string, actor: string) => line.member(group, actor);
+  const binding = async (actor: string) =>
+    account.binding(actor, await line.linkToken(actor));
+  const bookings = new Bookings(store, groups, {
+    client,
+    member,
+    interpret: bookingInterpreter(store, models),
+    liffId: profile.liffId,
+  });
+  const interactions = new Interactions(store, undefined, {
+    bookings,
+    bookingProfile: true,
+    binding,
+    finalize: (id, nonce, result, event) =>
+      account.finalize(id, nonce, result, event),
+    send: (token, text, actions) => line.reply(token, text, actions),
+    adminOrigin: config.adminOrigin,
+  });
+  const identity = new LineIdentity(profile.loginChannelId, fetcher);
+  return {
+    profile: profile.profile,
+    secret: profile.secret,
+    groups: Object.keys(profile.groups),
+    interactions,
+    liff: profile.liffId
+      ? new BookingLiff(
+          store,
+          groups,
+          client,
+          (t) => identity.verify(t),
+          member,
+          binding,
+          origins.booking,
+        )
+      : undefined,
+    initialize: () =>
+      store.transaction(async (c) => {
+        for (const [lineGroup, keys] of Object.entries(profile.groups)) {
+          await c.query(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+            [lineGroup],
+          );
+          if (
+            (
+              await c.query(
+                "SELECT 1 FROM groups WHERE line_group_id=$1 AND channel_id<>$2 AND state IN ('pending','active')",
+                [lineGroup, profile.channelId],
+              )
+            ).rowCount
+          )
+            throw Error("booking_group_already_assigned");
+          const row = (
+            await c.query(
+              `INSERT INTO groups(channel_id,line_group_id,state,active_from,booking_only) VALUES($1,$2,'active',$3,true) ON CONFLICT(channel_id,line_group_id) DO UPDATE SET booking_only=true WHERE groups.booking_only RETURNING id`,
+              [profile.channelId, lineGroup, store.now()],
+            )
+          ).rows[0];
+          if (!row) throw Error("booking_group_already_assigned");
+          groups[row.id] = keys;
+        }
+      }),
+    intake: {
+      botId: profile.botId,
+      ingest: async (event: LineEvent) => {
+        const code =
+          event.scope === "user" && event.message?.type === "text"
+            ? event.message.text
+                ?.trim()
+                .match(
+                  /^驗證 ([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}) ([0-9]{6})$/,
+                )
+            : undefined;
+        if (
+          event.message?.type === "text" &&
+          !code &&
+          /(?:驗證(?:碼)?|OTP|verification code)[^\n]{0,80}\d{6}|(?:^|\s)\d{6}(?:\s|$)/i.test(
+            event.message.text ?? "",
+          )
+        )
+          return;
+        const match =
+          event.scope === "user" && event.message?.type === "text"
+            ? event.message.text
+                ?.trim()
+                .match(
+                  /^預約 ([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\s+([\s\S]+)$/u,
+                )
+            : undefined;
+        const page =
+          event.scope === "user" && event.type === "postback"
+            ? event.postback?.match(
+                /^booking:page:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}):([a-z0-9-]{0,120}):([A-Za-z0-9_-]{1,120})$/,
+              )
+            : undefined;
+        const confirm =
+          event.scope === "user" && event.type === "postback"
+            ? event.postback?.match(
+                /^booking:confirm:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/,
+              )
+            : undefined;
+        if (event.scope === "group") {
+          if (
+            !profile.groups[event.scopeId] ||
+            (!bookingInteraction(event) &&
+              !["unsend", "leave", "memberLeft", "join"].includes(event.type))
+          )
+            return;
+        } else if (
+          event.scope !== "user" ||
+          !(
+            code ||
+            match ||
+            confirm ||
+            page ||
+            event.type === "accountLink" ||
+            (event.message?.type === "text" &&
+              /^(?:(?:登入|綁定)(?: HHC 帳戶)?|說明|help)$/.test(
+                event.message.text?.trim() ?? "",
+              ))
+          )
+        )
+          return;
+        await store.ingest(event, async (c, e, group) => {
+          if (e.type === "join" && group?.booking_only) {
+            await c.query(
+              `UPDATE groups SET booking_joined_at=$2, state=CASE WHEN state='left' THEN 'active' ELSE state END,
+                 active_from=CASE WHEN state='left' THEN $2 ELSE active_from END,
+                 revision=CASE WHEN state='left' THEN revision+1 ELSE revision END
+               WHERE id=$1 AND state IN ('active','left','paused','pending') AND (booking_joined_at IS NULL OR booking_joined_at<$2)
+                 AND (booking_left_at IS NULL OR booking_left_at<$2)`,
+              [group.id, e.publishedAt],
+            );
+            return;
+          }
+          if (code) {
+            const id = code[1]!,
+              actor = e.actorId!;
+            const row = (
+              await c.query<
+                IntakeGroup & {
+                  line_group_id: string;
+                  draft_ciphertext: string;
+                  challenge_id: string | null;
+                }
+              >(
+                `SELECT g.*,b.ciphertext AS draft_ciphertext,b.challenge_id FROM booking_drafts b JOIN groups g ON g.id=b.group_id AND g.revision=b.group_revision JOIN booking_contexts x ON x.id=b.context_id AND x.expires_at>$4 JOIN runtime_state r ON r.mode='open' AND r.generation=b.runtime_generation WHERE b.id=$1 AND b.actor_id=$2 AND g.channel_id=$3 AND b.expires_at>$4 AND b.private_reply AND g.booking_only AND g.state='active' AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key IN (b.source_key,x.source_key)) FOR UPDATE OF b`,
+                [id, actor, store.channelId, store.now()],
+              )
+            ).rows[0];
+            if (!row || !row.challenge_id || !groups[row.id]) return;
+            const input = JSON.parse(
+              store.cipher.openPayload(row.draft_ciphertext, "booking:" + id),
+            ) as BookingRequest;
+            const lineGroup = row.line_group_id;
+            if (
+              !lineGroup ||
+              !groups[row.id]!.includes(input.resourceKey) ||
+              !(await member(lineGroup, actor))
+            )
+              return;
+            let verified = false;
+            try {
+              const result = await client.verifyEmailChallenge(actor, {
+                ...input,
+                challengeId: row.challenge_id,
+                code: code[2]!,
+              });
+              await c.query(
+                "UPDATE booking_drafts SET ciphertext=$2,challenge_id=NULL,expires_at=least(expires_at,$3) WHERE id=$1",
+                [
+                  id,
+                  store.cipher.sealPayload(
+                    JSON.stringify({ ...input, guestProof: result.proof }),
+                    "booking:" + id,
+                  ),
+                  result.expiresAt,
+                ],
+              );
+              verified = true;
+            } catch (error) {
+              if (
+                !(error instanceof DependencyError) ||
+                ![400, 401, 403, 404, 409, 412, 428, 429].includes(error.status)
+              )
+                throw error;
+            }
+            await interactions.record(c, { ...e, message: undefined }, row, {
+              kind: verified ? "booking-otp-ready" : "booking-otp-failed",
+              payload: { id },
+            });
+            return;
+          }
+          if (match || page || confirm) {
+            const table = match || page ? "booking_contexts" : "booking_drafts";
+            const result = (
+              await c.query<
+                IntakeGroup & {
+                  resume_ciphertext?: string;
+                  query_published_at?: Date;
+                }
+              >(
+                `SELECT g.*,${match ? "b.resume_ciphertext,b.query_published_at" : "NULL AS resume_ciphertext"} FROM ${table} b JOIN groups g ON g.id=b.group_id AND g.revision=b.group_revision JOIN runtime_state r ON r.mode='open' AND r.generation=b.runtime_generation WHERE b.id=$1 AND b.actor_id=$2 AND g.channel_id=$3 AND b.expires_at>$4 AND g.booking_only AND g.state='active' AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=b.source_key) ${confirm ? "AND b.private_reply" : ""}`,
+                [
+                  match?.[1] ?? page?.[1] ?? confirm?.[1],
+                  e.actorId,
+                  store.channelId,
+                  store.now(),
+                ],
+              )
+            ).rows[0];
+            if (result && groups[result.id])
+              await interactions.record(
+                c,
+                e,
+                result,
+                page
+                  ? {
+                      kind: "booking-query",
+                      payload: {
+                        query: "我的預約",
+                        contextId: page[1],
+                        pageResource: page[2],
+                        pageCursor: page[3],
+                      },
+                    }
+                  : match
+                    ? {
+                        kind: "booking-query",
+                        payload: {
+                          queryPublishedAt:
+                            match[2] === "繼續" && result.resume_ciphertext
+                              ? result.query_published_at?.toISOString()
+                              : e.publishedAt.toISOString(),
+                          query:
+                            match[2] === "繼續" && result.resume_ciphertext
+                              ? store.cipher.openPayload(
+                                  result.resume_ciphertext,
+                                  "booking-context:" + match[1],
+                                )
+                              : match[2] === "查詢"
+                                ? "我的預約"
+                                : [...match[2]!].length <= 1000
+                                  ? match[2]
+                                  : undefined,
+                          messageId: e.message!.id,
+                          contextId: match[1],
+                        },
+                      }
+                    : { kind: "booking-confirm", payload: { id: confirm![1] } },
+              );
+            return;
+          }
+          if (
+            e.scope === "group" &&
+            (!group?.booking_only || !groups[group.id])
+          )
+            return;
+          await interactions.record(c, e, group);
+        });
+      },
+    },
+  };
+}

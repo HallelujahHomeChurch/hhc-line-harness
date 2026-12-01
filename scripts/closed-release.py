@@ -24,10 +24,34 @@ def render(stage, image, secrets, serving=None):
     if not re.fullmatch(r'alive\.azurecr\.io/hhc-line-harness@sha256:[0-9a-f]{64}', image):
         raise ValueError('expected immutable Harness image')
     if serving is not None:
-        if set(serving) - {'EMBEDDING_CLIENT_ID', 'LINE_LIFF_ID', 'GROUP_TURNS_GROUP_IDS'} != {'LINE_CHANNEL_ID', 'LINE_BOT_ID', 'LINE_LOGIN_CHANNEL_ID', 'HARNESS_RUNTIME_GENERATION'} or not all(isinstance(v, str) for v in serving.values()):
+        if set(serving) - {'EMBEDDING_CLIENT_ID', 'LINE_LIFF_ID', 'GROUP_TURNS_GROUP_IDS', 'BOOKING_VEHICLE_CONFIG', 'BOOKING_VENUE_CONFIG'} != {'LINE_CHANNEL_ID', 'LINE_BOT_ID', 'LINE_LOGIN_CHANNEL_ID', 'HARNESS_RUNTIME_GENERATION'} or not all(isinstance(v, str) for v in serving.values()):
             raise ValueError('invalid serving settings')
         if not re.fullmatch(r'U[0-9a-f]{32}', serving['LINE_BOT_ID']) or serving['LINE_CHANNEL_ID'] != serving['LINE_BOT_ID'] or not re.fullmatch(r'[0-9]{1,20}', serving['LINE_LOGIN_CHANNEL_ID']) or not re.fullmatch(r'[1-9][0-9]{0,15}', serving['HARNESS_RUNTIME_GENERATION']):
             raise ValueError('invalid LINE identity')
+    booking = []
+    groups_used = set()
+    identities = {serving['LINE_BOT_ID'], serving['LINE_LOGIN_CHANNEL_ID']} if serving else set()
+    for profile in ['vehicle','venue']:
+        raw = (serving or {}).get('BOOKING_' + profile.upper() + '_CONFIG')
+        if not raw: continue
+        config = json.loads(raw)
+        if not isinstance(config,dict) or set(config) - {'liffId'} != {'botId','channelId','loginChannelId','groups'}:
+            raise ValueError('invalid booking profile')
+        for name, pattern in [('botId',r'U[0-9a-f]{32}'),('channelId',r'[0-9]{1,32}'),('loginChannelId',r'[0-9]{1,32}')]:
+            value = config[name]
+            if not isinstance(value,str) or not re.fullmatch(pattern,value) or value in identities:
+                raise ValueError('invalid booking identity')
+            identities.add(value)
+        if 'liffId' in config and not re.fullmatch(re.escape(config['loginChannelId']) + r'-[A-Za-z0-9]{4,32}',config['liffId']):
+            raise ValueError('invalid booking LIFF')
+        groups = config['groups']
+        if not isinstance(groups,dict) or not 1 <= len(groups) <= 20 or any(
+            group in groups_used or not re.fullmatch(r'C[0-9a-f]{32}',group) or not isinstance(keys,list)
+            or not 1 <= len(keys) <= 40 or any(not isinstance(key,str) or len(key)>120 or not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*',key) for key in keys)
+            or len(keys)!=len(set(keys)) for group,keys in groups.items()):
+            raise ValueError('invalid booking scope')
+        groups_used.update(groups)
+        booking.append(profile)
     if serving is not None and 'GROUP_TURNS_GROUP_IDS' in serving:
         groups = serving['GROUP_TURNS_GROUP_IDS'].split(',') if serving['GROUP_TURNS_GROUP_IDS'] else []
         if len(groups) > 20 or len(groups) != len(set(groups)) or any(not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', g) for g in groups):
@@ -46,11 +70,17 @@ def render(stage, image, secrets, serving=None):
         bindings = {'LINE_API_ACCESS_TOKEN': 'api-line-token', 'REPLY_ENCRYPTION_KEY': 'reply-key',
                     'ASSET_SOURCE_GATE_TOKEN': 'source-gate-token', 'ACCOUNT_HARNESS_PRIVATE_TOKEN': 'account-token',
                     'HARNESS_GATEWAY_PRIVATE_TOKEN': 'gateway-token', 'AUDIT_HARNESS_TOKEN': 'audit-token', 'OPENAI_API_KEY': 'openai-key', 'OPENAI_PROXY_URL': 'openai-proxy'}
+    if booking and stage == 'api':
+        bindings['OPERATIONS_BOOKING_TOKEN'] = 'operations-booking-token'
+        for profile in booking:
+            for slot in ['channel-secret','access-token']:
+                bindings['BOOKING_' + profile.upper() + '_' + slot.upper().replace('-','_')] = 'booking-' + profile + '-' + slot
     if stage == 'worker':
         bindings = {'LINE_DOWNLOAD_ACCESS_TOKEN': 'download-token'}
     keys += list(bindings.values())
     for key in keys:
-        if not re.fullmatch(r'https://alive-vault\.vault\.azure\.net/secrets/hhc-line-harness-' + key + r'/[0-9a-f]{32}', secrets.get(key, '')):
+        vault_name = 'operations-harness-private-token' if key == 'operations-booking-token' else 'hhc-line-harness-' + key
+        if not re.fullmatch(r'https://alive-vault\.vault\.azure\.net/secrets/' + re.escape(vault_name) + r'/[0-9a-f]{32}', secrets.get(key, '')):
             raise ValueError('expected exact versioned secret slot')
     identity = ROOT + 'Microsoft.ManagedIdentity/userAssignedIdentities/hhc-line-harness-' + stage
     env = [{'name': name, 'value': value} for name, value in {
@@ -67,6 +97,8 @@ def render(stage, image, secrets, serving=None):
             'AZURE_CLIENT_ID': serving['EMBEDDING_CLIENT_ID'] if stage == 'embedding' else '3d69ffef-71f7-4743-ad87-184a4aa472a5' if stage == 'api' else '90d03d34-cd52-49dd-a828-c10d91015585',
         }
         if stage == 'api':
+            if booking:
+                values['OPERATIONS_API_ORIGIN'] = 'https://operations-api.internal.gentleriver-81abd7bc.eastasia.azurecontainerapps.io'
             values.update({k: v for k, v in serving.items() if k != 'EMBEDDING_CLIENT_ID'})
             values.update({'LINE_HARNESS_PROFILE': 'helper', 'ADMIN_ORIGIN': 'https://admin.alive.org.tw',
                 'ACCOUNT_API_ORIGIN': 'https://account-api.internal.gentleriver-81abd7bc.eastasia.azurecontainerapps.io',
