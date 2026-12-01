@@ -52,12 +52,12 @@ Audit delivery, status, retry/dead-letter handling and existing Monitor alert ad
 
 ## 福音車與場地預約帳號
 
-`booking-vehicle` 與 `booking-venue` 各有專屬官方帳號、群組、回覆權杖及資源範圍。預設關閉，可分別啟用。成員在指定群組 @預約助手 查空檔或預約。免審核資源可在群內預覽、按鈕確認並取得當次回覆。本人歷史紀錄、取消、改期、需審場地及驗信在本人主動開啟的私訊接續。群內顯示三十分鐘有效的專屬指令。確認按鈕有效十分鐘。管理員在 Admin Console 審核，Operations 負責寄送審核通知信。
+`booking-vehicle` 與 `booking-venue` 各有專屬官方帳號、群組、回覆權杖及資源範圍。預設關閉，可分別啟用。成員在指定群組 @預約助手 查空檔或發起預約。Operations 明確標為可公開的資源可在群內顯示名稱與空檔，其中免審且無須驗信的資源可在群內預覽、確認送件並收到一般收件回覆。受限或未標示可公開的資源，由本人主動私訊同一官方帳號接續原問題、確認送件與查看收據。本人紀錄、取消、改期、需審申請及驗信也在本人私訊辦理。群內顯示三十分鐘有效的專屬指令。確認按鈕有效十分鐘。管理員在 Admin Console 審核，Operations 負責寄送審核通知信。
 
 1. 管理員先在 Operations 設定資源類別、審核、資格及各 profile 的資源允許清單。
 2. 在受控的 `LINE_RUNTIME_IDENTITIES` 分別設定 `BOOKING_VEHICLE_CONFIG` 或 `BOOKING_VENUE_CONFIG` 的 JSON 字串。每個物件包含 `channelId`（Messaging Channel 數字 ID）、`botId`（destination user ID）、`loginChannelId`、選填 `liffId`，以及 `groups`。群組以 LINE group ID 為鍵，值為 Operations 資源 key 陣列。同一群組應只邀請一個官方帳號。設定重複群組或和已註冊的其他帳號撞群時啟動會拒絕。服務只收指定群組明確呼叫、預約按鈕、必要的群組生命週期與本人私訊指令。
 3. 為每個啟用 profile 在 `RUNTIME_SECRET_URIS` 綁定版本化 `booking-vehicle-channel-secret` 與 `booking-vehicle-access-token` 或對應 `booking-venue-*`。Relay 的 signing secret 必須指向同一 Key Vault 版本；回覆權杖只提供給該 Harness profile。Operations 共用的 `operations-booking-token` 必須固定到服務端的 `operations-harness-private-token` 版本。核對所屬 Provider，Messaging、Login 與既有教會帳號 LINE 綁定必須在同一 Provider。啟用各帳號前，逐一以管理介面核對 Provider 資料，並確認測試會員在對應 Messaging 與 Login channel 的識別碼一致。
-4. 先啟用 Operations 契約與 Account 綁定、Gateway 及預約前端，再配置各自的 webhook。可選 LIFF endpoint 為 `https://booking.alive.org.tw/liff/vehicle` 或 `https://booking.alive.org.tw/liff/venue`，測試帳號對應同一路徑的 `booking-test.alive.org.tw`。前端以該 Login channel 的 ID token 與本人群組 context 呼叫同源 `POST /api/line/booking/{profile}/liff/{action}`。驗證、查詢、送件與異動全都在後端重新檢查群組與綁定。群內只列 Operations 已標為可公開的資源與空檔。受限及未標示的資源由查詢者主動私訊接續原問題，確認與收據都留在私訊；公開免審資源可在群內預約，群內僅回收件確認。公開群組不收 Email 或驗證碼。沒有 LIFF 的人可在本帳號私訊貼上指令，透過既有綁定、逐筆驗信、預覽及二次確認完成申請。
+4. 先啟用 Operations 契約與 Account 綁定、Gateway 及預約前端，再配置各自的 webhook。可選 LIFF endpoint 為 `https://booking.alive.org.tw/liff/vehicle` 或 `https://booking.alive.org.tw/liff/venue`，測試帳號對應同一路徑的 `booking-test.alive.org.tw`。前端以該 Login channel 的 ID token 與本人群組 context 呼叫同源 `POST /api/line/booking/{profile}/liff/{action}`。驗證、查詢、送件與異動全都在後端重新檢查群組與綁定。通知信箱及驗證碼只在本人入口處理。沒有 LIFF 的人可在本帳號私訊貼上指令，透過既有綁定、逐筆驗信、預覽及二次確認完成申請。
 
 LLM 只取得本次請求與獲准的資源名稱和 key。預約群組不典藏附件、建立一般搜尋工作或推播審核結果。移除群組或單一 profile 前停用相應 relay，保留舊群組的僅預約標記。回復時先核對目前綁定及群組成員，在相應測試群組重驗簽章、收件、時段、送件、結果與取消，再由管理員決定啟用。
 
