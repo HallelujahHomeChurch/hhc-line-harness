@@ -6,6 +6,10 @@ on:
         description: Configure the API and its isolated queue worker; database admission and webhook remain separate.
         type: boolean
         default: false
+      booking_expand_034:
+        description: Migrate the reviewed booking 032–034 expansion while the verified helper continues serving.
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -75,6 +79,7 @@ jobs:
     env:
       IMAGE: ${{ needs.publish.outputs.image }}
       SERVING: ${{ inputs.serving }}
+      BOOKING_EXPAND_034: ${{ inputs.booking_expand_034 }}
       RUNTIME_SECRET_URIS: ${{ vars.RUNTIME_SECRET_URIS }}
       LINE_RUNTIME_IDENTITIES: ${{ vars.LINE_RUNTIME_IDENTITIES }}
       API_DATABASE_SECRET_URI: ${{ vars.API_DATABASE_SECRET_URI }}

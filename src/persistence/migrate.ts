@@ -26,21 +26,59 @@ export function migrationDiagnostic(error: unknown) {
   };
 }
 
-export async function migrate(pool: Pool, directory = resolve("migrations")) {
+// The reviewed production schema at 458497f and this exact expansion through 034.
+const bookingBaseline =
+  "186c525f9eaec5720104428963b810f80445f1c0174d962d1a9930afdce28605";
+const bookingExpanded =
+  "5f92e725a17472ee120e95259143060789c04107072690d25dd368308b39021d";
+function fingerprint(rows: ReadonlyMap<string, string>) {
+  const hash = createHash("sha256");
+  for (const [name, checksum] of rows)
+    hash.update(name + ":" + checksum + "\n");
+  return hash.digest("hex");
+}
+
+export async function migrate(
+  pool: Pool,
+  directory = resolve("migrations"),
+  bookingOnline = false,
+) {
   const files = (await readdir(directory))
     .filter((name) => /^\d{3}_[a-z0-9_]+\.sql$/.test(name))
     .sort();
   if (!files.length) throw new Error("migrations_missing");
+  const scripts = await Promise.all(
+    files.map(async (name) => {
+      const sql = await readFile(resolve(directory, name), "utf8");
+      return {
+        name,
+        sql,
+        checksum: createHash("sha256").update(sql).digest("hex"),
+      };
+    }),
+  );
+  if (
+    bookingOnline &&
+    fingerprint(
+      new Map(scripts.map(({ name, checksum }) => [name, checksum])),
+    ) !== bookingExpanded
+  )
+    throw new Error("unreviewed_online_schema");
   const client = await pool.connect();
   let discard = false;
   try {
-    await client.query("BEGIN");
+    await client.query(
+      bookingOnline
+        ? "BEGIN; SET LOCAL transaction_timeout='750ms'; SET LOCAL lock_timeout='50ms'; SET LOCAL statement_timeout='500ms'"
+        : "BEGIN",
+    );
     await client.query(
       "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':harness_migrations',0))",
     );
-    await client.query(
-      "CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, checksum text NOT NULL)",
-    );
+    if (!bookingOnline)
+      await client.query(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, checksum text NOT NULL)",
+      );
     const applied = new Map<string, string>(
       (
         await client.query(
@@ -50,9 +88,16 @@ export async function migrate(pool: Pool, directory = resolve("migrations")) {
     );
     if ([...applied.keys()].some((name, index) => files[index] !== name))
       throw new Error("migration_history_mismatch");
-    for (const name of files) {
-      const sql = await readFile(resolve(directory, name), "utf8");
-      const checksum = createHash("sha256").update(sql).digest("hex");
+    if (bookingOnline) {
+      const ledger = fingerprint(applied);
+      if (ledger !== bookingExpanded && ledger !== bookingBaseline)
+        throw new Error("unreviewed_online_baseline");
+      if (ledger === bookingBaseline)
+        await client.query(
+          "LOCK TABLE groups, sources IN ACCESS EXCLUSIVE MODE NOWAIT",
+        );
+    }
+    for (const { name, sql, checksum } of scripts) {
       if (applied.has(name)) {
         if (applied.get(name) !== checksum)
           throw new Error("migration_checksum_mismatch");

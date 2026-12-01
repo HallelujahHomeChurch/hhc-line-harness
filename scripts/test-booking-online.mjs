@@ -1,0 +1,181 @@
+// Runs against the builds of the actual serving commit and the release candidate.
+import assert from "node:assert/strict";
+import { createHmac, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import pg from "pg";
+
+const base = resolve(process.argv[2]);
+assert.equal(
+  execFileSync("git", ["-C", base, "rev-parse", "HEAD"], {
+    encoding: "utf8",
+  }).trim(),
+  "458497fd90144908637cd84e14649db5c9d70460",
+);
+const url = new URL(process.env.TEST_DATABASE_URL);
+assert.ok(
+  ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) &&
+    url.pathname.endsWith("_test"),
+);
+const admin = new pg.Pool({ connectionString: url.toString(), max: 1 });
+const schema = "test_" + randomUUID().replaceAll("-", "");
+await admin.query("CREATE SCHEMA " + schema);
+const pool = new pg.Pool({
+  connectionString: url.toString(),
+  max: 8,
+  options: "-c search_path=" + schema + ",public",
+});
+const group = "C" + "a".repeat(32),
+  bot = "U" + "b".repeat(32);
+const now = Date.now(),
+  secret = "synthetic-compatibility-secret";
+const endpoints = [];
+async function endpoint(directory) {
+  const { createServer } = await import(
+    resolve(directory, "dist/src/bootstrap/server.js")
+  );
+  const { Store } = await import(
+    resolve(directory, "dist/src/persistence/store.js")
+  );
+  const store = new Store(pool, undefined, bot, () => new Date(now));
+  const server = createServer({
+    channelSecret: secret,
+    checkDatabase: async () => {},
+    intake: { botId: bot, ingest: (event) => store.ingest(event) },
+  });
+  const address = await server.listen({ host: "127.0.0.1", port: 0 });
+  endpoints.push(server);
+  return async (id) => {
+    const body = JSON.stringify({
+      destination: bot,
+      events: [
+        {
+          type: "message",
+          timestamp: now,
+          webhookEventId: "event-" + id,
+          source: {
+            type: "group",
+            groupId: group,
+            userId: "U" + "c".repeat(32),
+          },
+          message: {
+            id: "message-" + id,
+            type: "file",
+            fileName: "synthetic.txt",
+          },
+        },
+      ],
+    });
+    const res = await fetch(address + "/api/line/webhook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-line-signature": createHmac("sha256", secret)
+          .update(body)
+          .digest("base64"),
+      },
+      body,
+    });
+    assert.equal(res.status, 200, await res.text());
+  };
+}
+const { migrate } = await import("../dist/src/persistence/migrate.js");
+const expand = () => migrate(pool, undefined, true);
+try {
+  const oldMigration = await import(
+    resolve(base, "dist/src/persistence/migrate.js")
+  );
+  await oldMigration.migrate(pool, resolve(base, "migrations"));
+  await pool.query("UPDATE runtime_state SET mode='open', ingest_floor=$1", [
+    new Date(now - 20_000),
+  ]);
+  await pool.query(
+    "INSERT INTO groups(channel_id,line_group_id,state,active_from) VALUES($1,$2,'active',$3)",
+    [bot, group, new Date(now - 10_000)],
+  );
+  const old = await endpoint(base),
+    next = await endpoint(".");
+  await old("before");
+
+  const writer = await pool.connect();
+  try {
+    await writer.query("BEGIN; LOCK TABLE groups IN ROW EXCLUSIVE MODE");
+    await assert.rejects(expand(), (e) => e.code === "55P03");
+    await old("during-contention");
+  } finally {
+    await writer.query("ROLLBACK");
+    writer.release();
+  }
+  assert.equal(
+    (await pool.query("SELECT count(*) FROM schema_migrations")).rows[0].count,
+    "31",
+  );
+
+  // Exercise a failed DDL at the actual writer boundary, proving complete rollback.
+  // Hold a schema-specific DDL event trigger only in this single-test database session.
+  const trigger = "expand_" + schema;
+  await admin.query(`CREATE FUNCTION ${schema}.hold_expand() RETURNS event_trigger LANGUAGE plpgsql AS $$
+    BEGIN IF current_schema()='${schema}' THEN PERFORM pg_sleep(1); END IF; END $$`);
+  await admin.query(
+    `CREATE EVENT TRIGGER ${trigger} ON ddl_command_end WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION ${schema}.hold_expand()`,
+  );
+  try {
+    const failed = assert.rejects(
+      expand(),
+      (e) => e.code === "57014" || e.code === "25P04",
+    );
+    // Wait until the DB has granted the expansion its table lock, then deliver a real webhook.
+    const deadline = Date.now() + 3000;
+    while (
+      !(
+        await pool.query(
+          "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation='groups'::regclass AND mode='AccessExclusiveLock' AND granted) AS held",
+        )
+      ).rows[0].held
+    ) {
+      assert.ok(
+        Date.now() < deadline,
+        "migration did not acquire expected lock",
+      );
+      await delay(5);
+    }
+    await Promise.all([old("during-ddl"), failed]);
+  } finally {
+    await admin.query("DROP EVENT TRIGGER " + trigger);
+  }
+  assert.equal(
+    (await pool.query("SELECT count(*) FROM schema_migrations")).rows[0].count,
+    "31",
+  );
+  await expand();
+  await Promise.all([next("mixed-new"), old("mixed-old"), old("mixed-new")]);
+  await old("rollback");
+  await next("rollback");
+  await expand();
+  assert.equal(
+    (await pool.query("SELECT count(*) FROM schema_migrations")).rows[0].count,
+    "34",
+  );
+  assert.equal(
+    (await pool.query("SELECT mode FROM runtime_state")).rows[0].mode,
+    "open",
+  );
+  for (const table of ["event_receipts", "sources", "jobs", "job_wakes"]) {
+    assert.equal(
+      (await pool.query("SELECT count(*) FROM " + table)).rows[0].count,
+      "6",
+      table,
+    );
+  }
+  await pool.query("DELETE FROM schema_migrations WHERE name LIKE '034_%'");
+  await assert.rejects(expand(), /unreviewed_online_baseline/);
+  console.log(
+    "Old/new signed webhook, transaction rollback, contention, replay and restored old consumer verified.",
+  );
+} finally {
+  await Promise.all(endpoints.map((s) => s.close()));
+  await pool.end();
+  await admin.query("DROP SCHEMA " + schema + " CASCADE");
+  await admin.end();
+}
