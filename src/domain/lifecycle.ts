@@ -111,6 +111,9 @@ export async function applyLifecycle(
       ],
     );
     if (group) {
+      await c.query("DELETE FROM booking_contexts WHERE source_key=$1", [
+        sourceKey(channel, event.scopeId, event.unsentMessageId),
+      ]);
       await c.query("DELETE FROM booking_drafts WHERE source_key=$1", [
         sourceKey(channel, event.scopeId, event.unsentMessageId),
       ]);
@@ -129,8 +132,8 @@ export async function applyLifecycle(
   } else if (group) {
     if (event.type === "leave") {
       await c.query(
-        "UPDATE groups SET state='left',revision=revision+1 WHERE id=$1 AND state NOT IN ('deleting','deleted')",
-        [group.id],
+        "UPDATE groups SET state='left',revision=revision+1, booking_left_at=CASE WHEN booking_only THEN greatest(booking_left_at,$2) END WHERE id=$1 AND state NOT IN ('deleting','deleted')",
+        [group.id, event.publishedAt],
       );
       await c.query(
         "UPDATE jobs SET state='held',fence=fence+1 FROM sources s WHERE jobs.source_id=s.id AND s.group_id=$1 AND jobs.kind NOT IN ('cleanup','unpublish') AND jobs.state IN ('queued','retry_wait','leased')",

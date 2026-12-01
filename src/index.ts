@@ -38,6 +38,7 @@ async function main() {
       ? {
           management: runtime.management,
           intake: runtime.intake,
+          bookingChannels: runtime.bookingChannels,
           sourceAccess: runtime.sourceAccess,
           content: runtime.content,
           searchAccess: runtime.searchAccess,
@@ -110,6 +111,10 @@ async function main() {
         }) + "\n",
       );
     });
+    for (const channel of runtime.bookingChannels)
+      repeat("booking_" + channel.profile, 100, () =>
+        channel.interactions.processOne(),
+      );
     repeat("interactions", 100, () => runtime.interactions.processOne());
     repeat("conversations", 250, () => runtime.conversations.processOne());
     if (runtime.adminQueries)

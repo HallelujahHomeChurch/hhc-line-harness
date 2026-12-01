@@ -17,6 +17,7 @@ import type { ReplyReceipt, ReplyAction } from "../providers/line.ts";
 import { Deliveries } from "../reply/deliveries.ts";
 interface Ports {
   bookings?: Bookings;
+  bookingProfile?: boolean;
   groupTurns?: GroupTurns;
   adminQueries?: AdminQueries;
   conversations?: Conversations;
@@ -54,12 +55,20 @@ interface Interaction {
 }
 export class Interactions {
   readonly store: Store;
-  readonly registration: Registration;
+  private readonly registrationService: Registration | undefined;
+  get registration(): Registration {
+    if (!this.registrationService) throw Error("registration_unavailable");
+    return this.registrationService;
+  }
   readonly ports: Ports;
   readonly deliveries: Deliveries;
-  constructor(store: Store, registration: Registration, ports: Ports) {
+  constructor(
+    store: Store,
+    registration: Registration | undefined,
+    ports: Ports,
+  ) {
     this.store = store;
-    this.registration = registration;
+    this.registrationService = registration;
     this.ports = ports;
     this.deliveries = new Deliveries(store);
     const origin = new URL(ports.adminOrigin);
@@ -70,6 +79,14 @@ export class Interactions {
     c: PoolClient,
     event: LineEvent,
     group?: IntakeGroup,
+    privateBooking?: {
+      kind:
+        | "booking-query"
+        | "booking-confirm"
+        | "booking-otp-ready"
+        | "booking-otp-failed";
+      payload: object;
+    },
   ): Promise<void> {
     if (!event.actorId || event.scope === "room") return;
     const bookingOnly =
@@ -88,7 +105,30 @@ export class Interactions {
         /^(?:@\S+\s+)?(?:啟用|設定|恢復)[。！!]?\s*$/.test(
           event.message.text ?? "",
         ));
-    if (bookingOnly && !setup) {
+    if (
+      this.ports.bookingProfile &&
+      privateBooking &&
+      group?.booking_only &&
+      event.scope === "user"
+    ) {
+      kind = privateBooking.kind;
+      payload = privateBooking.payload;
+    } else if (this.ports.bookingProfile && event.scope === "user") {
+      if (event.type === "accountLink" && event.accountLink) {
+        kind = "binding";
+        payload = event.accountLink;
+      } else if (
+        event.message?.type === "text" &&
+        /^(?:登入|綁定)(?: HHC 帳戶)?$/.test(event.message.text?.trim() ?? "")
+      )
+        kind = "booking-bind";
+      else if (
+        event.message?.type === "text" &&
+        /^(?:說明|help)$/.test(event.message.text?.trim() ?? "")
+      )
+        kind = "booking-help";
+      else return;
+    } else if (bookingOnly && (!setup || this.ports.bookingProfile)) {
       if (
         group?.state !== "active" ||
         !group.active_from ||
@@ -256,7 +296,8 @@ export class Interactions {
       ],
     );
   }
-  groupState(state: string) {
+  groupState(state: string, bookingOnly = false) {
+    if (state === "active" && bookingOnly) return "僅預約";
     return (
       (
         {
@@ -311,6 +352,8 @@ export class Interactions {
         ![
           "booking-query",
           "booking-confirm",
+          "booking-otp-ready",
+          "booking-otp-failed",
           "bootstrap",
           "preview",
           "confirm",
@@ -345,7 +388,34 @@ export class Interactions {
       let beforeReply: (() => Promise<unknown>) | undefined;
       let text: string | undefined;
       let actions: ReplyAction[] | undefined;
-      if (row.kind === "booking-query" || row.kind === "booking-confirm") {
+      if (
+        row.kind === "booking-otp-ready" ||
+        row.kind === "booking-otp-failed"
+      ) {
+        if (!this.ports.bookingProfile || row.actor_id !== row.scope_id)
+          throw Error("booking_forbidden");
+        if (row.kind === "booking-otp-ready") {
+          const response = await this.ports.bookings!.verified(
+            row,
+            payload.id!,
+          );
+          text = response.text;
+          actions = response.actions;
+          beforeReply = response.beforeReply;
+        } else
+          text =
+            "未能完成本次驗證。請核對信中的六碼；若已過期或已經使用，請重新預覽。";
+      } else if (row.kind === "booking-bind") {
+        text =
+          "請在這個私聊完成教會帳號綁定：" +
+          (await this.ports.binding(row.actor_id));
+      } else if (row.kind === "booking-help") {
+        text =
+          "請在指定預約群組 @預約助手 查詢資源與空檔。需要連結教會帳號時，請在這裡輸入「綁定」。";
+      } else if (
+        row.kind === "booking-query" ||
+        row.kind === "booking-confirm"
+      ) {
         const bookings = this.ports.bookings;
         if (!bookings) throw Error("booking_disabled");
         const response = await bookings.reply(row, row.kind, payload);
@@ -804,7 +874,7 @@ export class Interactions {
             ];
           } else if (action === "select") {
             const g = await management.group(admin.actorUserId, payload.id!);
-            text = `${g.display_name}：${this.groupState(g.state)}。恢復、目的地或分享變更請回原群組 @Bot 設定。\n管理頁：${this.ports.adminOrigin}/line-harness`;
+            text = `${g.display_name}：${this.groupState(g.state, g.bookingOnly)}。${g.bookingOnly ? "群組預約恢復請回原群組 @Bot 設定。" : "恢復、目的地或分享變更請回原群組 @Bot 設定。"}\n管理頁：${this.ports.adminOrigin}/line-harness`;
             if (!["deleting", "deleted"].includes(g.state))
               actions = [
                 {
@@ -827,7 +897,7 @@ export class Interactions {
               (groups
                 .map(
                   (g) =>
-                    `${g.display_name}：${this.groupState(g.state)}，有效資料 ${g.source_count}，保存失敗 ${g.failed_count}`,
+                    `${g.display_name}：${this.groupState(g.state, g.bookingOnly)}，有效資料 ${g.source_count}，保存失敗 ${g.failed_count}`,
                 )
                 .join("\n") || "尚無群組；請回目標群組 @Bot 啟用。");
             actions = groups.map((g, i) => ({

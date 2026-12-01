@@ -1,4 +1,4 @@
-import { parseBookingGroups } from "../domain/booking.ts";
+import { loadBookingProfiles } from "./booking-profiles.ts";
 import {
   managedAssetToken,
   type AssetCredential,
@@ -111,11 +111,11 @@ export function loadConfig(env: NodeJS.ProcessEnv) {
       };
       new AuditClient(runtime.audit.origin, runtime.audit.token);
     }
-    const groups = parseBookingGroups(env.BOOKING_GROUP_RESOURCES);
-    if (Object.keys(groups).length) {
+    const profiles = loadBookingProfiles(env);
+    if (profiles.length) {
       if (!runtime.agent) throw Error("booking_model_required");
       runtime.booking = {
-        groups,
+        profiles,
         origin: required(env, "OPERATIONS_API_ORIGIN"),
         token: required(env, "OPERATIONS_BOOKING_TOKEN"),
       };

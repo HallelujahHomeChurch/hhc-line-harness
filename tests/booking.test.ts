@@ -1,27 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {
-  parseBookingGroups,
-  bookingInteraction,
-} from "../src/domain/booking.ts";
+import { bookingInteraction } from "../src/domain/booking.ts";
 import { BookingClient } from "../src/providers/booking.ts";
 import type { LineEvent } from "../src/domain/events.ts";
 const groupId = "12345678-1234-4567-8901-123456789012";
 const actor = "U" + "1".repeat(32);
-test("booking configuration rejects broad grants and unscoped peers", () => {
-  assert.deepEqual(parseBookingGroups(undefined), {});
-  assert.deepEqual(
-    parseBookingGroups(JSON.stringify({ [groupId]: ["gospel-van"] })),
-    { [groupId]: ["gospel-van"] },
-  );
-  for (const invalid of [
-    { "*": ["van"] },
-    { [groupId]: ["*"] },
-    { [groupId]: [] },
-    { [groupId]: ["van", "van"] },
-  ])
-    assert.throws(() => parseBookingGroups(JSON.stringify(invalid)));
-});
 test("booking group accepts only explicit text or booking confirmation", () => {
   const event: LineEvent = {
     id: "event",
@@ -67,6 +50,7 @@ test("delegated operations calls carry original actor and a stable retry identit
   const client = new BookingClient(
     "https://operations.invalid",
     "a".repeat(64),
+    "vehicle",
     async (url, init) => {
       calls.push({ url: String(url), init });
       return Response.json({
@@ -96,6 +80,7 @@ test("delegated operations calls carry original actor and a stable retry identit
     "https://operations.invalid/priv/operations/line-booking/requests",
   );
   assert.deepEqual(JSON.parse(String(calls[0]!.init?.body)), {
+    profile: "vehicle",
     lineUserId: actor,
     ...input,
   });
@@ -106,5 +91,6 @@ test("delegated operations calls carry original actor and a stable retry identit
   assert.equal(
     new Headers(calls[0]!.init?.headers).get("X-HHC-Operations-Token"),
     "a".repeat(64),
+    "vehicle",
   );
 });

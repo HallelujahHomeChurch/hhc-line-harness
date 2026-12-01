@@ -86,7 +86,9 @@ export class Store {
     if (!ids.length) return;
     await this.transaction(async (c) => {
       const result = await c.query(
-        "UPDATE groups SET booking_only=true WHERE id=ANY($1::uuid[]) AND channel_id=$2 RETURNING id",
+        `UPDATE groups g SET booking_only=true,revision=CASE WHEN booking_only THEN revision ELSE revision+1 END
+         WHERE id=ANY($1::uuid[]) AND channel_id=$2 AND NOT sharing_enabled
+         AND NOT EXISTS(SELECT 1 FROM setup_intents i WHERE i.group_id=g.id AND i.state IN ('announcing','unknown') AND (i.sharing_enabled OR i.add_reader IS NOT NULL)) RETURNING id`,
         [ids, this.channelId],
       );
       if (result.rowCount !== ids.length) throw Error("unknown_booking_group");

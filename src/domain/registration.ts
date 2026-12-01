@@ -45,6 +45,7 @@ export interface RegistrationPorts {
 interface Intent {
   id: string;
   group_id: string;
+  booking_only: boolean;
   line_group_id: string;
   line_actor_id: string;
   account_actor_id: string | null;
@@ -191,7 +192,7 @@ export class Registration {
     if (!uuid(id)) conflict();
     const row = (
       await this.store.pool.query<Intent>(
-        "SELECT i.*,g.line_group_id FROM setup_intents i JOIN groups g ON g.id=i.group_id WHERE i.id=$1 AND g.channel_id=$2",
+        "SELECT i.*,g.line_group_id,g.booking_only FROM setup_intents i JOIN groups g ON g.id=i.group_id WHERE i.id=$1 AND g.channel_id=$2",
         [id, this.store.channelId],
       )
     ).rows[0];
@@ -230,6 +231,8 @@ export class Registration {
       (groupId !== intent.line_group_id ||
         !(await this.ports.member(groupId, lineId)))
     )
+      conflict();
+    if (intent.booking_only && (intent.sharing_enabled || intent.add_reader))
       conflict();
     if (intent.add_reader) {
       if (!this.ports.subject) conflict();
@@ -298,6 +301,11 @@ export class Registration {
       runtime?.mode !== "open" ||
       runtime.generation !== row.runtime_generation ||
       group?.revision !== row.group_revision ||
+      group.booking_only !== original.booking_only ||
+      (group.booking_only &&
+        (row.sharing_enabled ||
+          row.add_reader ||
+          (row.collection_id && row.collection_id !== group.collection_id))) ||
       ["deleting", "deleted"].includes(group.state)
     )
       conflict();
@@ -337,6 +345,8 @@ export class Registration {
       conflict();
     if (
       !["bootstrap", "draft", "preview"].includes(intent.state) ||
+      (intent.booking_only &&
+        (config.sharing || config.collectionId || config.addReader)) ||
       typeof config.sharing !== "boolean" ||
       config.sharing !== Boolean(config.collectionId)
     )
@@ -451,6 +461,9 @@ export class Registration {
     );
   }
   async notice(intent: Intent) {
+    if (intent.booking_only)
+      return "群組預約服務確認\n本群可查詢資源空檔、送出本人預約及查詢本人預約狀態。成員明確呼叫時，系統可透過模型理解本次預約問題。一般聊天與附件不收錄，資源審核由有權限的同工在 Admin Console 處理。";
+
     const audience = await this.audienceLabels(
       intent.account_actor_id,
       intent.audience ?? [],
@@ -543,7 +556,10 @@ export class Registration {
           deliveryId,
           intent.group_id,
           intent.group_revision,
-          notice + " 收錄將於本次公告成功且批准版本提交後開始。",
+          notice +
+            (intent.booking_only
+              ? " 群組預約將依已設定的資源開放。"
+              : " 收錄將於本次公告成功且批准版本提交後開始。"),
         ],
       );
       await c.query(

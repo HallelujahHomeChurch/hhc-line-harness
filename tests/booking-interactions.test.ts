@@ -346,7 +346,12 @@ test(
     await dispatch({ type: "postback", postback: staleReceipt });
     rebindAfterWrite = false;
     assert.doesNotMatch(sent.at(-1)!.text, /預約成立|待審核/);
-    const pause = await management.preview(staffUser, group, "pause", 1);
+    const pause = await management.preview(
+      staffUser,
+      group,
+      "pause",
+      Number((await management.group(staffUser, group)).revision),
+    );
     await management.confirm(staffUser, pause.id, pause.token);
     const silent = sent.length;
     await dispatch();
@@ -368,8 +373,28 @@ test(
         [group],
       )
     ).rows[0].id;
+    assert.equal(
+      (await management.setup(staffUser, intentId)).bookingOnly,
+      true,
+    );
+    await assert.rejects(
+      registration.configure(intentId, staff, {
+        sharing: true,
+        collectionId: randomUUID(),
+      }),
+      /setup_expired_or_changed/,
+    );
+    await assert.rejects(
+      registration.configure(intentId, staff, {
+        sharing: false,
+        addReader: { id: randomUUID(), type: "user" },
+      }),
+      /setup_expired_or_changed/,
+    );
     await registration.configure(intentId, staff, { sharing: false });
     await recover();
+    assert.match(sent.at(-1)!.text, /一般聊天與附件不收錄/);
+    assert.doesNotMatch(sent.at(-1)!.text, /90 天|收錄全體/);
     const activate = confirmation();
     await dispatch({ actorId: staff, type: "postback", postback: activate });
     assert.equal(
@@ -379,6 +404,14 @@ test(
     );
     await dispatch();
     const afterRestore = confirmation();
+    assert.equal(
+      (
+        await pool.query(
+          "SELECT count(*)::int AS n FROM collection_reservations",
+        )
+      ).rows[0].n,
+      0,
+    );
     await dispatch({ type: "postback", postback: afterRestore });
     assert.match(sent.at(-1)!.text, /待審核/);
     // Roll back the API settings. The registry keeps archive intake closed even on a fresh process.

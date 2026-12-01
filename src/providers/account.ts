@@ -136,7 +136,12 @@ export class AccountClient {
         expected_line_user_id: userId,
         profile_name: this.profile,
         channel_id: this.channel,
-        line_account_name: "HHC 群組助理",
+        line_account_name:
+          this.profile === "booking-vehicle"
+            ? "HHC 福音車預約"
+            : this.profile === "booking-venue"
+              ? "HHC 場地預約"
+              : "HHC 群組助理",
         line_link_token: linkToken,
       },
     );
@@ -145,6 +150,8 @@ export class AccountClient {
     const url = new URL(r.binding_url);
     if (
       url.protocol !== "https:" ||
+      (this.profile.startsWith("booking-") &&
+        url.origin !== "https://account.alive.org.tw") ||
       url.username ||
       url.password ||
       url.pathname !== "/line/bind" ||

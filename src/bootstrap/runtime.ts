@@ -1,6 +1,5 @@
-import { bookingInterpreter } from "../agent/booking.ts";
-import { BookingClient } from "../providers/booking.ts";
-import { Bookings, type BookingGroups } from "../domain/booking.ts";
+import type { BookingProfileConfig } from "./booking-profiles.ts";
+import { createBookingChannel } from "./booking-channel.ts";
 import { GroupTurns } from "../domain/group-turns.ts";
 import type { AssetCredential } from "../providers/asset-auth.ts";
 import { AuditClient, AuditDispatcher } from "../audit/outbox.ts";
@@ -31,7 +30,7 @@ import { AssetClient } from "../providers/asset.ts";
 import { LineClient } from "../providers/line.ts";
 import type { LineEvent } from "../domain/events.ts";
 export interface RuntimeConfig {
-  booking?: { groups: BookingGroups; origin: string; token: string };
+  booking?: { profiles: BookingProfileConfig[]; origin: string; token: string };
   groupTurnsGroups?: string[];
   runtimeGeneration?: string;
   audit?: { origin: string; token: string };
@@ -66,7 +65,7 @@ export function createRuntime(
     new ReplyTokenCipher(config.replyEncryptionKey),
     config.channelId,
     undefined,
-    Object.keys(config.booking?.groups ?? {}),
+    [],
   );
   const account = new AccountClient(
     config.accountOrigin,
@@ -125,20 +124,20 @@ export function createRuntime(
     ? new AdminQueries(store, management, agent)
     : undefined;
   if (config.booking && !models) throw Error("booking_model_required");
-  const bookings =
+  const bookingChannels =
     config.booking && models
-      ? new Bookings(store, config.booking.groups, {
-          member: (group, user) => line.member(group, user),
-          interpret: bookingInterpreter(store, models),
-          client: new BookingClient(
-            config.booking.origin,
-            config.booking.token,
+      ? config.booking.profiles.map((profile) =>
+          createBookingChannel(
+            pool,
+            config,
+            profile,
+            config.booking!,
+            models,
             fetcher,
           ),
-        })
-      : undefined;
+        )
+      : [];
   const interactions = new Interactions(store, registration, {
-    bookings,
     management,
     adminQueries,
     conversations,
@@ -173,6 +172,7 @@ export function createRuntime(
     ? new AuditDispatcher(store, (event) => auditClient.append(event))
     : undefined;
   return {
+    bookingChannels,
     checkDatabase: async () => {
       const row = (
         await pool.query("SELECT mode,generation FROM runtime_state")
@@ -211,7 +211,7 @@ export function createRuntime(
       await requireRuntimeGeneration(pool, config.runtimeGeneration ?? "1");
       await asset.checkPolicy();
       await embeddings?.prepare();
-      await store.designateBookingGroups();
+      for (const channel of bookingChannels) await channel.initialize();
       await pool.query("SELECT generation FROM runtime_state");
     },
     store,
@@ -220,9 +220,15 @@ export function createRuntime(
     intake: {
       botId: config.botId,
       ingest: (event: LineEvent) =>
-        store.ingest(event, (client, accepted, group) =>
-          interactions.record(client, accepted, group),
-        ),
+        event.scope === "group" &&
+        bookingChannels.some((channel) =>
+          channel.groups.includes(event.scopeId),
+        ) &&
+        !["leave", "unsend", "memberLeft"].includes(event.type)
+          ? Promise.resolve()
+          : store.ingest(event, (client, accepted, group) =>
+              interactions.record(client, accepted, group),
+            ),
     },
   };
 }

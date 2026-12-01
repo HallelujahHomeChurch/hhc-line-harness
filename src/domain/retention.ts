@@ -12,6 +12,10 @@ export class Retention {
       ).rows[0];
       if (runtime?.mode === "restoring") return;
       await c.query(
+        "DELETE FROM booking_contexts WHERE id IN (SELECT id FROM booking_contexts WHERE expires_at <= $1 ORDER BY expires_at LIMIT 100)",
+        [this.store.now()],
+      );
+      await c.query(
         "DELETE FROM booking_drafts WHERE id IN (SELECT id FROM booking_drafts WHERE expires_at<=$1 ORDER BY expires_at LIMIT 100)",
         [this.store.now()],
       );
