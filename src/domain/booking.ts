@@ -145,6 +145,8 @@ export class Bookings {
       query?: string;
       id?: string;
       contextId?: string;
+      pageCursor?: string;
+      pageResource?: string;
       messageId?: string;
     },
   ): Promise<Reply> {
@@ -153,8 +155,27 @@ export class Bookings {
       : undefined;
     const group = await this.authorize(row, origin);
     const actor = row.actor_id;
-    const authorize = () =>
-      this.authorize(row, origin, group.id, group.revision).then(() => {});
+    const authorize = async () => {
+      await this.authorize(row, origin, group.id, group.revision);
+      if (
+        payload.contextId &&
+        !(
+          await this.store.pool.query(
+            `SELECT 1 FROM booking_contexts x JOIN runtime_state r ON r.mode='open' AND r.generation=x.runtime_generation
+         WHERE x.id=$1 AND x.group_id=$2 AND x.group_revision=$3 AND x.actor_id=$4 AND x.expires_at>$5
+         AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=x.source_key)`,
+            [
+              payload.contextId,
+              group.id,
+              group.revision,
+              actor,
+              this.store.now(),
+            ],
+          )
+        ).rowCount
+      )
+        throw Error("booking_context_unavailable");
+    };
     const client = this.ports.client;
     const privateReply = row.scope_id === actor;
     const continuation = async (
@@ -305,17 +326,32 @@ export class Bookings {
           throw Error("booking_binding_changed");
         return current;
       };
-      const intent = await this.ports.interpret({
-        id: row.id,
-        group: group.id,
-        actor,
-        question: payload.query,
-        resources:
-          history?.resources ??
-          resources.map(({ name, key }) => ({ name, key })),
-        now: row.published_at,
-        authorize,
-      });
+      if (
+        payload.pageCursor &&
+        (!privateReply ||
+          !payload.contextId ||
+          (payload.pageResource && !allowed.includes(payload.pageResource)))
+      )
+        throw Error("booking_forbidden");
+      const intent: BookingIntent = payload.pageCursor
+        ? {
+            action: "status",
+            resource: payload.pageResource || null,
+            from: null,
+            to: null,
+            purpose: null,
+          }
+        : await this.ports.interpret({
+            id: row.id,
+            group: group.id,
+            actor,
+            question: payload.query.replace(/#[a-f0-9-]{8,36}/gi, "#預約編號"),
+            resources:
+              history?.resources ??
+              resources.map(({ name, key }) => ({ name, key })),
+            now: row.published_at,
+            authorize,
+          });
       if (intent.action === "unsupported") return { text: help };
       if (
         this.ports.dedicated &&
@@ -343,51 +379,84 @@ export class Bookings {
           }
         }
         const scope = key ?? allowed;
-        const own = key
-          ? await client.status(actor, key)
-          : (history ?? (await client.status(actor, scope)));
+        const reference = !payload.pageCursor
+          ? payload.query.match(/#([A-Za-z0-9_-]+)/)?.[1]?.toLowerCase()
+          : undefined;
+        if (
+          reference &&
+          !uuid.test(reference) &&
+          !/^[0-9a-f]{8}$/.test(reference)
+        )
+          return {
+            text: "請複製「我的預約」中的完整預約編號，再重新提出異動。",
+          };
+        const lookup =
+          reference && uuid.test(reference)
+            ? { reservationId: reference }
+            : payload.pageCursor
+              ? { cursor: payload.pageCursor }
+              : {};
+        const read = () => client.status(actor, scope, lookup);
+        const own =
+          !key && !payload.pageCursor && !lookup.reservationId && history
+            ? history
+            : await read();
+        const pageActions =
+          this.ports.dedicated &&
+          privateReply &&
+          payload.contextId &&
+          own.nextCursor
+            ? [
+                {
+                  label: "下一頁預約",
+                  data:
+                    "booking:page:" +
+                    payload.contextId +
+                    ":" +
+                    (key ?? "") +
+                    ":" +
+                    own.nextCursor,
+                },
+              ]
+            : undefined;
         if (
           own.actorUserId !== list.actorUserId ||
           own.bindingGeneration !== list.bindingGeneration
         )
           throw Error("booking_binding_changed");
         const names = new Map(own.resources.map((r) => [r.key, r.name]));
-        const rows = own.reservations.slice(0, 10);
+        const rows = own.reservations;
         if (rows.some((r) => !names.has(r.resourceKey)))
           throw Error("invalid_operations_response");
         if (intent.action === "cancel" || intent.action === "reschedule") {
           const freshOwner = async () => {
             await authorize();
-            const current = await client.status(actor, scope);
+            const current = await read();
             if (
               current.actorUserId !== own.actorUserId ||
               current.bindingGeneration !== own.bindingGeneration
             )
               throw Error("booking_binding_changed");
           };
-          const chars = payload.query
-            .match(/#([0-9a-f]{8})(?![0-9a-f])/i)?.[1]
-            ?.toLowerCase();
           const matches = own.reservations.filter(
             (r) =>
-              (!chars || r.id.slice(-8) === chars) &&
+              (!reference ||
+                r.id === reference ||
+                r.id.slice(-8) === reference) &&
               ["approved", "requested"].includes(r.status) &&
               Date.parse(r.startsAt) > this.store.now().getTime(),
           );
-          if (matches.length !== 1)
+          if (matches.length !== 1 || own.nextCursor)
             return {
               text: matches.length
                 ? "請指定要異動的紀錄，例如「取消 #編號」：\n" +
                   matches
-                    .map(
-                      (r) =>
-                        "#" +
-                        r.id.slice(-8) +
-                        " " +
-                        period(r.startsAt, r.endsAt),
-                    )
+                    .map((r) => "#" + r.id + " " + period(r.startsAt, r.endsAt))
                     .join("\n")
-                : "查無可異動的本人預約。",
+                : own.nextCursor
+                  ? "本頁沒有符合的紀錄。請查看下一頁，並使用完整預約編號提出異動。"
+                  : "查無可異動的本人預約。",
+              actions: pageActions,
               beforeReply: freshOwner,
             };
           const target = matches[0]!;
@@ -465,26 +534,30 @@ export class Bookings {
               rows
                 .map(
                   (r) =>
-                    names.get(r.resourceKey) +
+                    names.get(r.resourceKey)!.slice(0, 45) +
                     " " +
                     period(r.startsAt, r.endsAt) +
                     " " +
                     labels[r.status] +
                     (r.pendingReschedule ? "（另有改期待審）" : "") +
-                    (this.ports.dedicated ? " #" + r.id.slice(-8) : ""),
+                    (this.ports.dedicated ? " #" + r.id : ""),
                 )
                 .join("\n")
             : "目前查無符合條件的本人預約。",
+          actions: pageActions,
           beforeReply: async () => {
             await authorize();
-            const current = await client.status(actor, scope);
+            const current = await read();
             if (
               current.actorUserId !== own.actorUserId ||
               current.bindingGeneration !== own.bindingGeneration ||
               rows.some(
                 (r) =>
                   !current.reservations.some(
-                    (c) => c.id === r.id && c.status === r.status,
+                    (c) =>
+                      c.id === r.id &&
+                      c.status === r.status &&
+                      c.version === r.version,
                   ),
               )
             )
@@ -651,6 +724,23 @@ export class Bookings {
         return {
           text: "目前無法使用這項預約。請先在私聊完成帳號綁定，並確認資源借用資格。",
         };
+      if (
+        e instanceof DependencyError &&
+        e.publicCode === "booking_email_verification_required"
+      )
+        return {
+          text: "請在本人預約畫面確認驗證碼；若已逾時，請重新取得驗證碼。",
+        };
+      if (
+        e instanceof DependencyError &&
+        e.publicCode === "verified_review_contact_required"
+      )
+        return { text: "請到教會帳戶驗證收件信箱，再重新預約。" };
+      if (
+        e instanceof DependencyError &&
+        e.publicCode === "booking_verification_limited"
+      )
+        return { text: "驗證信申請次數已達上限，請稍後再試。" };
       if (e instanceof DependencyError && e.status === 428)
         return { text: "請先到會員帳戶確認借用條款，再回群組預約。" };
       if (e instanceof DependencyError && e.status === 404)
@@ -661,6 +751,14 @@ export class Bookings {
             "DELETE FROM booking_drafts WHERE id=$1 AND actor_id=$2 AND group_id=$3",
             [payload.id, actor, group.id],
           );
+        if (e.publicCode === "nonmember_limit_reached")
+          return { text: "目前已達非會員預約上限，請先查看本人預約。" };
+        if (e.publicCode === "resource_time_conflict")
+          return { text: "該時段已被預約，請重新查空檔並選擇其他時段。" };
+        if (e.publicCode === "reservation_start_elapsed")
+          return { text: "所選時段已開始，請重新選擇未來的時段。" };
+        if (e.publicCode === "policy_changed")
+          return { text: "借用規則已變更，請重新查詢並確認。" };
         return { text: "時段、借用資格或審核規則已變更，請重新查詢並確認。" };
       }
       if (e instanceof DependencyError && kind === "booking-confirm")

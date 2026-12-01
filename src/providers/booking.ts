@@ -1,12 +1,33 @@
 import { z } from "zod";
 import { ServiceClient } from "./http.ts";
 
+const publicErrors = new Map<string, number>([
+  ["nonmember_limit_reached", 409],
+  ["policy_changed", 409],
+  ["resource_time_conflict", 409],
+  ["reservation_start_elapsed", 409],
+  ["version_mismatch", 412],
+  ["verified_review_contact_required", 428],
+  ["booking_email_verification_required", 428],
+  ["policy_acceptance_required", 428],
+  ["booking_verification_limited", 429],
+]);
 export const resourceKey = z
   .string()
   .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)
   .max(120);
 export const time = z.iso.datetime({ offset: true });
 export const interval = z.object({ startsAt: time, endsAt: time });
+export const statusLookup = z
+  .object({
+    cursor: z
+      .string()
+      .regex(/^[A-Za-z0-9_-]{1,120}$/)
+      .optional(),
+    reservationId: z.uuid().optional(),
+  })
+  .strict()
+  .refine((v) => !(v.cursor && v.reservationId));
 const identity = z.object({
   maskedEmail: z.string().min(1).max(254).optional(),
   actorUserId: z.uuid(),
@@ -84,7 +105,7 @@ export class BookingClient {
       "/priv/operations/line-booking/" + action,
       "POST",
       { ...payload, lineUserId, profile: this.profile },
-      { idempotencyKey: key, maxBytes: 131072 },
+      { idempotencyKey: key, maxBytes: 131072, publicErrors },
     );
   }
   async resources(actor: string, resourceKeys: string[]) {
@@ -172,25 +193,36 @@ export class BookingClient {
       throw Error("invalid_operations_response");
     return receipt;
   }
-  async status(actor: string, scope: string | string[]) {
+  async status(
+    actor: string,
+    scope: string | string[],
+    lookup: z.infer<typeof statusLookup> = {},
+  ) {
+    const options = statusLookup.parse(lookup);
     const keys = typeof scope === "string" ? [scope] : scope;
     const projection = identity
       .extend({
         resources: z.array(resource.pick({ key: true, name: true })).max(40),
         reservations: z.array(result).max(20),
+        nextCursor: statusLookup.shape.cursor,
       })
       .parse(
-        await this.call(
-          "status",
-          actor,
-          typeof scope === "string"
+        await this.call("status", actor, {
+          ...(typeof scope === "string"
             ? { resourceKey: scope }
-            : { resourceKeys: scope },
-        ),
+            : { resourceKeys: scope }),
+          ...options,
+        }),
       );
     if (
       projection.resources.some((r) => !keys.includes(r.key)) ||
-      projection.reservations.some((r) => !keys.includes(r.resourceKey))
+      projection.reservations.some(
+        (r) =>
+          !keys.includes(r.resourceKey) ||
+          (options.reservationId && r.id !== options.reservationId),
+      ) ||
+      (options.reservationId &&
+        (projection.reservations.length > 1 || projection.nextCursor))
     )
       throw Error("invalid_operations_response");
     return projection;

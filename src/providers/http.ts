@@ -2,9 +2,11 @@ import { randomUUID } from "node:crypto";
 import { object } from "../domain/events.ts";
 export class DependencyError extends Error {
   readonly status: number;
-  constructor(status = 0) {
+  readonly publicCode?: string;
+  constructor(status = 0, publicCode?: string) {
     super("dependency_unavailable");
     this.status = status;
+    this.publicCode = publicCode;
   }
 }
 export class ServiceClient {
@@ -52,6 +54,7 @@ export class ServiceClient {
       actorUserId?: string;
       ifMatch?: number;
       maxBytes?: number;
+      publicErrors?: ReadonlyMap<string, number>;
     } = {},
   ): Promise<Record<string, unknown>> {
     if (!path.startsWith("/") || path.startsWith("//") || path.includes("\\"))
@@ -79,7 +82,7 @@ export class ServiceClient {
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
-      return await readJson(response, options.maxBytes);
+      return await readJson(response, options.maxBytes, options.publicErrors);
     } catch (error) {
       if (error instanceof DependencyError) throw error;
       throw new DependencyError();
@@ -90,13 +93,31 @@ export class ServiceClient {
 export async function readJson(
   response: Response,
   maxBytes = 32768,
+  publicErrors?: ReadonlyMap<string, number>,
 ): Promise<Record<string, unknown>> {
   if (response.status === 204) return {};
+  if (!response.ok && publicErrors && response.body) {
+    let code: unknown;
+    try {
+      code = (await boundedJson(response.body, 1024)).error;
+    } catch {
+      /* An upstream body is optional. Only expose recognized status/code pairs. */
+    }
+    throw new DependencyError(
+      response.status,
+      typeof code === "string" && publicErrors.get(code) === response.status
+        ? code
+        : undefined,
+    );
+  }
   if (!response.ok || !response.body) {
     await response.body?.cancel();
     throw new DependencyError(response.status);
   }
-  const reader = response.body.getReader();
+  return boundedJson(response.body, maxBytes);
+}
+async function boundedJson(body: ReadableStream<Uint8Array>, maxBytes: number) {
+  const reader = body.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {

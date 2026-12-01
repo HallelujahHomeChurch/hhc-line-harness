@@ -1,3 +1,4 @@
+import { bookingOrigins } from "./booking-origins.ts";
 import { object } from "../domain/events.ts";
 import { ServiceClient } from "./http.ts";
 import type { AdminAuthority } from "../domain/registration.ts";
@@ -148,10 +149,13 @@ export class AccountClient {
     if (typeof r.binding_url !== "string" || r.binding_url.length > 2048)
       throw new Error("dependency_unavailable");
     const url = new URL(r.binding_url);
+    const booking =
+      this.profile === "booking-vehicle" || this.profile === "booking-venue";
     if (
       url.protocol !== "https:" ||
-      (this.profile.startsWith("booking-") &&
-        url.origin !== "https://account.alive.org.tw") ||
+      (booking &&
+        (url.origin !== bookingOrigins(this.http.origin.origin).account ||
+          !/^#token=[A-Za-z0-9_-]+$/.test(url.hash))) ||
       url.username ||
       url.password ||
       url.pathname !== "/line/bind" ||

@@ -64,6 +64,10 @@ for (const liffEnabled of [true, false])
           other = uid("b"),
           actorUserId = randomUUID(),
           id = randomUUID();
+        const tier = bookingKind === "vehicle" ? "" : "-test";
+        const bookingOrigin = "https://booking" + tier + ".alive.org.tw";
+        const environment =
+          ".internal.gentleriver-81abd7bc.eastasia.azurecontainerapps.io";
         const resourceKey = bookingKind === "vehicle" ? "van" : "room",
           resourceName = bookingKind === "vehicle" ? "福音車" : "教室";
         const mode = bookingKind === "vehicle" ? "automatic" : "manual";
@@ -116,6 +120,9 @@ for (const liffEnabled of [true, false])
           name: "fixture",
           price: { inputMicrosPerMillion: 1, outputMicrosPerMillion: 2 },
         };
+        let many = false;
+        let failure: { status: number; error: string } | undefined;
+        const recentIds = Array.from({ length: 20 }, () => randomUUID());
         let bindingGeneration = 1,
           member = true,
           status = "approved",
@@ -151,7 +158,7 @@ for (const liffEnabled of [true, false])
             }
           }
           const data = JSON.parse(String(init?.body));
-          assert.equal(u.origin, "https://operations.invalid");
+          assert.equal(u.origin, "https://operations-api" + tier + environment);
           assert.equal(data.profile, bookingKind);
           assert.equal(data.lineUserId, actor);
           const identity = { actorUserId, bindingGeneration },
@@ -171,6 +178,11 @@ for (const liffEnabled of [true, false])
             startsAt,
             endsAt,
           };
+          if (failure)
+            return Response.json(
+              { error: failure.error, detail: "upstream private detail" },
+              { status: failure.status },
+            );
           if (u.pathname.endsWith("/resources")) {
             assert.deepEqual(data.resourceKeys, [resourceKey]);
             return Response.json({
@@ -183,7 +195,20 @@ for (const liffEnabled of [true, false])
             return Response.json({
               ...identity,
               resources: [{ key: resourceKey, name: resourceName }],
-              reservations: [receipt],
+              reservations: data.reservationId
+                ? data.reservationId === id
+                  ? [receipt]
+                  : []
+                : many && !data.cursor
+                  ? recentIds.map((number) => ({
+                      ...receipt,
+                      id: number,
+                      status: "cancelled",
+                    }))
+                  : [receipt],
+              ...(many && !data.cursor && !data.reservationId
+                ? { nextCursor: "ownerPage2" }
+                : {}),
             });
           if (u.pathname.endsWith("/availability"))
             return Response.json({
@@ -245,12 +270,15 @@ for (const liffEnabled of [true, false])
           pool,
           {
             replyEncryptionKey: "4".repeat(64),
-            accountOrigin: "https://account.invalid",
+            accountOrigin: "https://account-api" + tier + environment,
             accountToken: "6".repeat(64),
             adminOrigin: "https://admin.invalid",
           },
           profile,
-          { origin: "https://operations.invalid", token: "8".repeat(64) },
+          {
+            origin: "https://operations-api" + tier + environment,
+            token: "8".repeat(64),
+          },
           { openai: provider, azure: provider },
           fetcher,
         );
@@ -349,7 +377,7 @@ for (const liffEnabled of [true, false])
             method: "POST",
             url: `/api/line/booking/${kind}/liff/${action}`,
             headers: {
-              origin: "https://booking.alive.org.tw",
+              origin: bookingOrigin,
               authorization: "Bearer " + token,
               "x-hhc-booking-context": context,
             },
@@ -360,7 +388,8 @@ for (const liffEnabled of [true, false])
             method: "POST",
             url: "/api/line/booking/" + bookingKind + "/liff/status",
             headers: {
-              origin: "https://account.alive.org.tw",
+              origin:
+                "https://booking" + (tier ? "" : "-test") + ".alive.org.tw",
               authorization: "Bearer mine",
               "x-hhc-booking-context": context,
             },
@@ -387,6 +416,30 @@ for (const liffEnabled of [true, false])
           assert.equal(list.statusCode, 200);
           assert.equal(list.json().reservations[0].id, id);
           assert.equal(list.json().actorUserId, undefined);
+          for (const [status, error] of [
+            [409, "nonmember_limit_reached"],
+            [409, "policy_changed"],
+            [409, "resource_time_conflict"],
+            [428, "booking_email_verification_required"],
+            [428, "verified_review_contact_required"],
+            [412, "version_mismatch"],
+            [429, "booking_verification_limited"],
+            [409, "private-detail"],
+            [409, "booking_email_verification_required"],
+          ] as const) {
+            failure = { status, error };
+            const denied = await liff("resources", {});
+            assert.equal(denied.statusCode, status);
+            assert.deepEqual(denied.json(), {
+              error:
+                error === "private-detail" ||
+                (status === 409 &&
+                  error === "booking_email_verification_required")
+                  ? "booking_request_failed"
+                  : error,
+            });
+          }
+          failure = undefined;
         } else assert.equal((await liff("status", {})).statusCode, 404);
         assert.equal(
           await event("user", text("預約 " + context + " 我的預約"), other),
@@ -397,12 +450,36 @@ for (const liffEnabled of [true, false])
           true,
         );
         assert.match(outputs.at(-1)!.text, /預約成立/);
+        many = true;
+        if (liffEnabled) {
+          const firstPage = (await liff("status", {})).json();
+          assert.equal(firstPage.reservations.length, 20);
+          assert.equal(firstPage.nextCursor, "ownerPage2");
+          const second = (
+            await liff("status", { cursor: firstPage.nextCursor })
+          ).json();
+          assert.equal(second.reservations[0].id, id);
+          assert.deepEqual(
+            (
+              await liff("status", { resourceKey, reservationId: randomUUID() })
+            ).json().reservations,
+            [],
+          );
+          assert.equal(
+            (await liff("status", { cursor: "ownerPage2", reservationId: id }))
+              .statusCode,
+            400,
+          );
+        }
+        await event("user", text("預約 " + context + " 我的預約"));
+        assert.ok(outputs.at(-1)!.text.includes(recentIds[19]!));
+        const next = outputs.at(-1)!.quickReply!.items[0]!.action.data!;
+        assert.equal(await event("user", confirm(next), other), false);
+        await event("user", confirm(next));
+        assert.ok(outputs.at(-1)!.text.includes(id));
         intent = { ...intent, action: "cancel" };
         assert.equal(
-          await event(
-            "user",
-            text("預約 " + context + " 取消 #" + id.slice(-8)),
-          ),
+          await event("user", text("預約 " + context + " 取消 #" + id)),
           true,
         );
         assert.equal(writes, 0);
@@ -422,7 +499,7 @@ for (const liffEnabled of [true, false])
           to: endsAt,
           purpose: null,
         };
-        await event("user", text("預約 " + context + " 改期 #" + id.slice(-8)));
+        await event("user", text("預約 " + context + " 改期 #" + id));
         const move = outputs.at(-1)!.quickReply!.items[0]!.action.data!;
         assert.equal(changed, 0);
         await event("user", confirm(move));
@@ -503,6 +580,35 @@ for (const liffEnabled of [true, false])
             proof,
           );
         }
+        const first = Date.now() - 30;
+        const state = async () =>
+          (
+            await pool.query(
+              "SELECT state,revision FROM groups WHERE channel_id=$1",
+              [spec.channelId],
+            )
+          ).rows[0];
+        await event("group", { type: "join", timestamp: first + 12 });
+        const latest = await state();
+        await event("group", { type: "leave", timestamp: first + 6 });
+        assert.deepEqual(await state(), latest);
+        await event("group", { type: "leave", timestamp: first + 18 });
+        assert.equal((await state()).state, "left");
+        await event("group", { type: "join", timestamp: first + 15 });
+        assert.equal((await state()).state, "left");
+        await event("group", { type: "join", timestamp: first + 24 });
+        assert.equal((await state()).state, "active");
+        await event("group", { type: "leave", timestamp: first + 24 });
+        assert.equal((await state()).state, "left");
+        await event("group", { type: "join", timestamp: first + 24 });
+        assert.equal((await state()).state, "left");
+        await pool.query(
+          "UPDATE groups SET state='paused',revision=revision+1 WHERE channel_id=$1",
+          [spec.channelId],
+        );
+        await event("group", { type: "leave", timestamp: first + 25 });
+        await event("group", { type: "join", timestamp: first + 26 });
+        assert.equal((await state()).state, "paused");
         bindingGeneration++;
         assert.equal(
           (await liff("status", {})).statusCode,

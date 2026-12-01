@@ -1,3 +1,4 @@
+import { bookingOrigins } from "../providers/booking-origins.ts";
 import { DependencyError } from "../providers/http.ts";
 import type { BookingRequest } from "../providers/booking.ts";
 import type { Pool } from "pg";
@@ -26,6 +27,9 @@ export function createBookingChannel(
   models: ModelProviders,
   fetcher: typeof fetch,
 ) {
+  const origins = bookingOrigins(config.accountOrigin);
+  if (origins.operations !== operations.origin)
+    throw Error("invalid_booking_deployment");
   const store = new Store(
     pool,
     new ReplyTokenCipher(config.replyEncryptionKey),
@@ -79,6 +83,7 @@ export function createBookingChannel(
           (t) => identity.verify(t),
           member,
           binding,
+          origins.booking,
         )
       : undefined,
     initialize: () =>
@@ -134,6 +139,12 @@ export function createBookingChannel(
                   /^預約 ([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\s+([\s\S]{1,500})$/,
                 )
             : undefined;
+        const page =
+          event.scope === "user" && event.type === "postback"
+            ? event.postback?.match(
+                /^booking:page:([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}):([a-z0-9-]{0,120}):([A-Za-z0-9_-]{1,120})$/,
+              )
+            : undefined;
         const confirm =
           event.scope === "user" && event.type === "postback"
             ? event.postback?.match(
@@ -153,6 +164,7 @@ export function createBookingChannel(
             code ||
             match ||
             confirm ||
+            page ||
             event.type === "accountLink" ||
             (event.message?.type === "text" &&
               /^(?:(?:登入|綁定)(?: HHC 帳戶)?|說明|help)$/.test(
@@ -162,13 +174,13 @@ export function createBookingChannel(
         )
           return;
         await store.ingest(event, async (c, e, group) => {
-          if (
-            e.type === "join" &&
-            group?.booking_only &&
-            group.state === "left"
-          ) {
+          if (e.type === "join" && group?.booking_only) {
             await c.query(
-              "UPDATE groups SET state='active',active_from=$2,revision=revision+1 WHERE id=$1 AND state='left' AND booking_left_at<$2",
+              `UPDATE groups SET booking_joined_at=$2, state=CASE WHEN state='left' THEN 'active' ELSE state END,
+                 active_from=CASE WHEN state='left' THEN $2 ELSE active_from END,
+                 revision=CASE WHEN state='left' THEN revision+1 ELSE revision END
+               WHERE id=$1 AND state IN ('active','left','paused','pending') AND (booking_joined_at IS NULL OR booking_joined_at<$2)
+                 AND (booking_left_at IS NULL OR booking_left_at<$2)`,
               [group.id, e.publishedAt],
             );
             return;
@@ -231,13 +243,13 @@ export function createBookingChannel(
             });
             return;
           }
-          if (match || confirm) {
-            const table = match ? "booking_contexts" : "booking_drafts";
+          if (match || page || confirm) {
+            const table = match || page ? "booking_contexts" : "booking_drafts";
             const result = (
               await c.query<IntakeGroup & { resume_ciphertext?: string }>(
                 `SELECT g.*,${match ? "b.resume_ciphertext" : "NULL AS resume_ciphertext"} FROM ${table} b JOIN groups g ON g.id=b.group_id AND g.revision=b.group_revision JOIN runtime_state r ON r.mode='open' AND r.generation=b.runtime_generation WHERE b.id=$1 AND b.actor_id=$2 AND g.channel_id=$3 AND b.expires_at>$4 AND g.booking_only AND g.state='active' AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=b.source_key) ${confirm ? "AND b.private_reply" : ""}`,
                 [
-                  match?.[1] ?? confirm?.[1],
+                  match?.[1] ?? page?.[1] ?? confirm?.[1],
                   e.actorId,
                   store.channelId,
                   store.now(),
@@ -249,24 +261,34 @@ export function createBookingChannel(
                 c,
                 e,
                 result,
-                match
+                page
                   ? {
                       kind: "booking-query",
                       payload: {
-                        query:
-                          match[2] === "繼續" && result.resume_ciphertext
-                            ? store.cipher.openPayload(
-                                result.resume_ciphertext,
-                                "booking-context:" + match[1],
-                              )
-                            : match[2] === "查詢"
-                              ? "我的預約"
-                              : match[2],
-                        messageId: e.message!.id,
-                        contextId: match[1],
+                        query: "我的預約",
+                        contextId: page[1],
+                        pageResource: page[2],
+                        pageCursor: page[3],
                       },
                     }
-                  : { kind: "booking-confirm", payload: { id: confirm![1] } },
+                  : match
+                    ? {
+                        kind: "booking-query",
+                        payload: {
+                          query:
+                            match[2] === "繼續" && result.resume_ciphertext
+                              ? store.cipher.openPayload(
+                                  result.resume_ciphertext,
+                                  "booking-context:" + match[1],
+                                )
+                              : match[2] === "查詢"
+                                ? "我的預約"
+                                : match[2],
+                          messageId: e.message!.id,
+                          contextId: match[1],
+                        },
+                      }
+                    : { kind: "booking-confirm", payload: { id: confirm![1] } },
               );
             return;
           }

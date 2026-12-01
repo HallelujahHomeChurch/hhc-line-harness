@@ -60,3 +60,5 @@ Audit delivery, status, retry/dead-letter handling and existing Monitor alert ad
 4. 先啟用 Operations 契約與 Account 綁定、Gateway 及預約前端，再配置各自的 webhook。可選 LIFF endpoint 為 `https://booking.alive.org.tw/liff/vehicle` 或 `https://booking.alive.org.tw/liff/venue`，測試帳號對應同一路徑的 `booking-test.alive.org.tw`。前端以該 Login channel 的 ID token 與本人群組 context 呼叫同源 `POST /api/line/booking/{profile}/liff/{action}`。驗證、查詢、送件與異動全都在後端重新檢查群組與綁定。公開群組不收 Email 或驗證碼。沒有 LIFF 的人可在本帳號私訊貼上指令，透過既有綁定、逐筆驗信、預覽及二次確認完成申請。
 
 LLM 只取得本次請求與獲准的資源名稱和 key。預約群組不典藏附件、建立一般搜尋工作或推播審核結果。移除群組或單一 profile 前停用相應 relay，保留舊群組的僅預約標記。回復時先核對目前綁定及群組成員，在相應測試群組重驗簽章、收件、時段、送件、結果與取消，再由管理員決定啟用。
+
+預約管道以各環境的固定 Account、Operations 私有端點及對應的公開 Account 綁定頁與 LIFF 網域運作。正式與測試服務的來源必須成對配置。群員可在本人私訊按「下一頁預約」查看更早的紀錄，並使用完整預約編號取消或改期。LIFF 的 `status` 接受上一頁回覆的 `nextCursor` 作為 `cursor`，或以單一 `reservationId` 查本人的指定紀錄。

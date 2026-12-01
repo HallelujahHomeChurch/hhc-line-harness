@@ -5,6 +5,7 @@ import {
   BookingClient,
   resourceKey,
   time,
+  statusLookup,
   type BookingProfile,
 } from "../providers/booking.ts";
 import { DependencyError } from "../providers/http.ts";
@@ -33,7 +34,7 @@ const change = z
 const inputs = {
   resources: z.object({}).strict(),
   availability: window,
-  status: z.object({ resourceKey: resourceKey.optional() }).strict(),
+  status: statusLookup.safeExtend({ resourceKey: resourceKey.optional() }),
   requests: create,
   "email-challenges": create.omit({ guestProof: true }),
   "verify-email-challenge": create
@@ -46,6 +47,7 @@ const inputs = {
 type Action = keyof typeof inputs;
 type Identity = { actorUserId: string; bindingGeneration: number };
 export class BookingLiff {
+  readonly publicOrigin: string;
   readonly store: Store;
   readonly groups: Record<string, string[]>;
   readonly client: BookingClient;
@@ -59,7 +61,9 @@ export class BookingLiff {
     identity: (token: string) => Promise<string>,
     member: (group: string, actor: string) => Promise<boolean>,
     binding: (actor: string) => Promise<string>,
+    publicOrigin: string,
   ) {
+    this.publicOrigin = publicOrigin;
     this.store = store;
     this.groups = groups;
     this.client = client;
@@ -127,9 +131,14 @@ export class BookingLiff {
     }
     if (action === "status") {
       const r = inputs.status.parse(input);
-      const result = await this.client.status(actor, r.resourceKey ?? keys);
+      const { resourceKey: key, ...lookup } = r;
+      const result = await this.client.status(actor, key ?? keys, lookup);
       await fence(result);
-      return { resources: result.resources, reservations: result.reservations };
+      return {
+        resources: result.resources,
+        reservations: result.reservations,
+        nextCursor: result.nextCursor,
+      };
     }
     if (!ctx.actor_user_id) throw new DependencyError(412);
     const expected = {
@@ -184,13 +193,7 @@ export function bookingLiffRoutes(
       { bodyLimit: 8192 },
       async (request, reply) => {
         const origin = request.headers.origin;
-        if (
-          origin !== undefined &&
-          ![
-            "https://booking.alive.org.tw",
-            "https://booking-test.alive.org.tw",
-          ].includes(origin)
-        )
+        if (origin !== undefined && origin !== service.publicOrigin)
           return reply.code(403).send({ error: "booking_forbidden" });
         const auth = request.headers.authorization,
           ctx = request.headers["x-hhc-booking-context"],
@@ -228,11 +231,12 @@ export function bookingLiffRoutes(
                   : 503;
           return reply.code(status).send({
             error:
-              status === 503
+              (e instanceof DependencyError ? e.publicCode : undefined) ??
+              (status === 503
                 ? "booking_unavailable"
                 : status === 403
                   ? "booking_forbidden"
-                  : "booking_request_failed",
+                  : "booking_request_failed"),
           });
         }
       },
