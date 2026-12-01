@@ -138,6 +138,7 @@ for (const liffEnabled of [true, false])
         let restrictAfterWindow = false,
           withdrawOnWindow = false,
           availabilityCalls = 0;
+        let namedBusy: { startsAt: string; endsAt: string }[] | undefined;
         let duplicateNames = false;
         let fleetFixture: "busy" | "failed" | "free" | undefined;
         let many = false;
@@ -263,9 +264,10 @@ for (const liffEnabled of [true, false])
               maskedEmail,
               groupVisible: visible,
               busyIntervals:
-                data.resourceKey === "restricted" && fleetFixture === "busy"
+                namedBusy ??
+                (data.resourceKey === "restricted" && fleetFixture === "busy"
                   ? [{ startsAt, endsAt }]
-                  : [],
+                  : []),
             });
           }
           if (u.pathname.endsWith("/reschedule")) {
@@ -696,6 +698,24 @@ for (const liffEnabled of [true, false])
           const intervalReply = outputs.at(-1)!.text;
           assert.equal(intervalReply.split(":30.123456").length, 3);
           assert.equal(intervalReply.split(":45.0005").length, 3);
+          const microBase = startsAt.split(".")[0];
+          intent = {
+            ...originalTimes,
+            action: "availability",
+            resource: resourceKey,
+            from: microBase + ".000100Z",
+            to: microBase + ".000900Z",
+          };
+          namedBusy = [
+            {
+              startsAt: microBase + ".000200Z",
+              endsAt: microBase + ".000600Z",
+            },
+          ];
+          await askFleet();
+          for (const boundary of [".0001", ".0002", ".0006", ".0009"])
+            assert.ok(outputs.at(-1)!.text.includes(boundary));
+          namedBusy = undefined;
           intent = originalTimes;
           duplicateNames = true;
           await askFleet();

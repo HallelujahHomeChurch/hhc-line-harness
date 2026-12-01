@@ -76,22 +76,24 @@ function availableWindows(
   to: string,
   busy: { startsAt: string; endsAt: string }[],
 ) {
-  let cursor = Date.parse(from);
-  const end = Date.parse(to),
-    free: string[] = [];
-  const intervals = busy
-    .map((r) => [Date.parse(r.startsAt), Date.parse(r.endsAt)] as const)
-    .sort((a, b) => a[0] - b[0]);
-  for (const [start, finish] of intervals) {
-    if (finish <= start) throw Error("invalid_operations_response");
-    if (finish <= cursor || start >= end) continue;
-    if (start > cursor)
-      free.push(
-        period(new Date(cursor).toISOString(), new Date(start).toISOString()),
-      );
-    cursor = Math.max(cursor, finish);
+  let cursor = from;
+  const free: string[] = [];
+  const intervals = [...busy].sort((a, b) =>
+    compareInstants(a.startsAt, b.startsAt),
+  );
+  for (const { startsAt, endsAt } of intervals) {
+    if (compareInstants(endsAt, startsAt) <= 0)
+      throw Error("invalid_operations_response");
+    if (
+      compareInstants(endsAt, cursor) <= 0 ||
+      compareInstants(startsAt, to) >= 0
+    )
+      continue;
+    if (compareInstants(startsAt, cursor) > 0)
+      free.push(period(cursor, startsAt));
+    cursor = endsAt;
   }
-  if (cursor < end) free.push(period(new Date(cursor).toISOString(), to));
+  if (compareInstants(cursor, to) < 0) free.push(period(cursor, to));
   return free;
 }
 const help =
