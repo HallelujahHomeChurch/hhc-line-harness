@@ -1,4 +1,4 @@
-import { availableVehicles } from "./vehicle-availability.ts";
+import { availableVehicles, compareInstants } from "./vehicle-availability.ts";
 import { randomUUID } from "node:crypto";
 import { sourceKey } from "./lifecycle.ts";
 import type { LineEvent } from "./events.ts";
@@ -682,9 +682,9 @@ export class Bookings {
           !to ||
           !time.safeParse(from).success ||
           !time.safeParse(to).success ||
-          Date.parse(from) <= this.store.now().getTime() ||
-          Date.parse(to) <= Date.parse(from) ||
-          Date.parse(to) - Date.parse(from) > 366 * 86400000
+          compareInstants(from, this.store.now().toISOString()) <= 0 ||
+          compareInstants(to, from) <= 0 ||
+          compareInstants(to, from, 366 * 86400000) > 0
         ) {
           return {
             text:
@@ -756,7 +756,7 @@ export class Bookings {
             ) {
               throw Error("booking_forbidden");
             }
-            if (Date.parse(from) <= this.store.now().getTime())
+            if (compareInstants(from, this.store.now().toISOString()) <= 0)
               throw Error("booking_window_elapsed");
           },
         };
@@ -811,8 +811,8 @@ export class Bookings {
         !time.safeParse(to).success ||
         !from ||
         !to ||
-        Date.parse(to) <= Date.parse(from) ||
-        Date.parse(to) - Date.parse(from) > 366 * 86400000
+        compareInstants(to, from) <= 0 ||
+        compareInstants(to, from, 366 * 86400000) > 0
       )
         return { text: "請再 @預約助手，並提供資源、明確日期與起訖時間。" };
       const window = await client.availability(actor, resource.key, from, to);
@@ -909,6 +909,7 @@ export class Bookings {
         text:
           "請確認借用 " +
           resource.name +
+          (privateReply ? "（" + resource.key + "）" : "") +
           "\n" +
           when +
           (privateReply ? "\n用途：" + purpose : "") +
@@ -1020,6 +1021,9 @@ export class Bookings {
       text:
         "驗證完成。請確認借用 " +
         resource.name +
+        "（" +
+        resource.key +
+        "）" +
         "，" +
         period(input.startsAt, input.endsAt) +
         "（台灣時間）\n用途：" +

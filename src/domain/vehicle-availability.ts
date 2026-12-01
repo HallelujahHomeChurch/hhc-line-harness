@@ -1,8 +1,12 @@
 import type { BookingClient, BookingResource } from "../providers/booking.ts";
 
 // Date.parse normalizes timezone offsets but truncates PostgreSQL microseconds.
-function compareInstants(left: string, right: string) {
-  const milliseconds = Date.parse(left) - Date.parse(right);
+export function compareInstants(
+  left: string,
+  right: string,
+  rightOffsetMs = 0,
+) {
+  const milliseconds = Date.parse(left) - Date.parse(right) - rightOffsetMs;
   if (milliseconds) return milliseconds;
   const remainder = (value: string) =>
     (value.match(/\.(\d+)/)?.[1] ?? "").slice(3).replace(/0+$/, "");

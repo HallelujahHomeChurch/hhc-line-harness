@@ -32,6 +32,7 @@ test(
       to: "2026-12-02T09:00:00+08:00",
       purpose: null,
     };
+    let recordedInput = "";
     let calls = 0,
       guards = 0;
     const model: Model = {
@@ -41,6 +42,7 @@ test(
         assert.deepEqual(request.handoffs, []);
         assert.equal(request.modelSettings.store, false);
         const input = JSON.stringify(request.input);
+        recordedInput = input;
         assert.ok(input.includes("查福音車"));
         assert.ok(!input.includes(group));
         assert.ok(!input.includes(actor));
@@ -97,7 +99,24 @@ test(
       await interpret({ ...q, id: randomUUID(), resources: large }),
       intent,
     );
-    assert.equal(calls, 2);
+    large[0] = { key: "first-key", name: "福音車" };
+    large[1] = { key: "second-key", name: "第二福音車" };
+    await interpret({
+      ...q,
+      id: randomUUID(),
+      question: "查福音車；借用第二福音車",
+      resources: large,
+    });
+    const recordedPair = recordedInput;
+    [large[0]!.name, large[1]!.name] = [large[1]!.name, large[0]!.name];
+    await interpret({
+      ...q,
+      id: randomUUID(),
+      question: "查福音車；借用第二福音車",
+      resources: large,
+    });
+    assert.notEqual(recordedPair, recordedInput);
+    assert.equal(calls, 4);
     assert.ok(guards > 0);
   },
 );
