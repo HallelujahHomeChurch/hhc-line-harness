@@ -183,6 +183,15 @@ export function bookingLiffRoutes(
       "/api/line/booking/" + profile + "/liff/" + action,
       { bodyLimit: 8192 },
       async (request, reply) => {
+        const origin = request.headers.origin;
+        if (
+          origin !== undefined &&
+          ![
+            "https://booking.alive.org.tw",
+            "https://booking-test.alive.org.tw",
+          ].includes(origin)
+        )
+          return reply.code(403).send({ error: "booking_forbidden" });
         const auth = request.headers.authorization,
           ctx = request.headers["x-hhc-booking-context"],
           key = request.headers["idempotency-key"];

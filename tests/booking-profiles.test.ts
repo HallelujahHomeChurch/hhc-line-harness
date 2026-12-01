@@ -349,12 +349,24 @@ for (const liffEnabled of [true, false])
             method: "POST",
             url: `/api/line/booking/${kind}/liff/${action}`,
             headers: {
+              origin: "https://booking.alive.org.tw",
               authorization: "Bearer " + token,
               "x-hhc-booking-context": context,
             },
             payload: body,
           });
         if (liffEnabled) {
+          const crossOrigin = await app.inject({
+            method: "POST",
+            url: "/api/line/booking/" + bookingKind + "/liff/status",
+            headers: {
+              origin: "https://account.alive.org.tw",
+              authorization: "Bearer mine",
+              "x-hhc-booking-context": context,
+            },
+            payload: {},
+          });
+          assert.equal(crossOrigin.statusCode, 403);
           assert.equal((await liff("resources", {}, "other")).statusCode, 403);
           assert.equal(
             (
