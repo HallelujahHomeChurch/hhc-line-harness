@@ -105,6 +105,7 @@ type Ports = {
   > &
     Partial<Pick<BookingClient, "change" | "emailChallenge">>;
   liffId?: string;
+  vehicleHistoryUrl?: string;
   member: (group: string, actor: string) => Promise<boolean>;
   interpret: (input: BookingQuestion) => Promise<BookingIntent>;
 };
@@ -391,6 +392,21 @@ export class Bookings {
         (r) =>
           allowed.includes(r.key) && (privateReply || r.groupVisible === true),
       );
+      // The personal history link carries no group, reservation or account credentials.
+      // Drivers can still return a previously booked vehicle after eligibility changes.
+      if (
+        this.ports.vehicleHistoryUrl &&
+        /還車|歸還.{0,8}(?:車輛|福音車)|return (?:my |the )?(?:vehicle|van|car)/iu.test(
+          payload.query ?? "",
+        )
+      ) {
+        return {
+          text:
+            "請到「我的申請」選擇車輛並確認還車，可在個人頁面附上照片。\n" +
+            this.ports.vehicleHistoryUrl,
+          beforeReply: authorize,
+        };
+      }
       if (!privateReply && !resources.length) return continuePrivately();
       const fresh = async () => {
         await authorize();

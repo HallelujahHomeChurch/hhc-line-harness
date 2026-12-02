@@ -419,6 +419,13 @@ for (const liffEnabled of [true, false])
           false,
         );
         assert.equal(await event("user", text("查全部預約")), false);
+        if (bookingKind === "vehicle") {
+          assert.equal(await event("group", text("我要還車", true)), true);
+          assert.ok(
+            outputs.at(-1)!.text.endsWith(bookingOrigin + "/reservations"),
+          );
+          assert.doesNotMatch(outputs.at(-1)!.text, /[?#]|已成立|待審核/);
+        }
         assert.equal(await event("group", text("我的預約", true)), true);
         const response = outputs.at(-1)!;
         assert.doesNotMatch(response.text, /預約成立|已拒絕/);
