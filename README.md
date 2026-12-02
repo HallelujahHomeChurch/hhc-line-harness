@@ -6,7 +6,7 @@ API 與 worker 分開啟動。PostgreSQL 保存唯一工作真相；Azure Queue 
 
 ## 本機檢查
 
-Node.js 26.13.1 LTS、pnpm 11.25.0。使用本任務獨立的 PostgreSQL 測試資料庫，名稱以 `_test` 結尾；測試使用各自 schema，禁止連接正式或舊 Bot DB。
+Node.js 26.14.0 LTS、pnpm 11.25.0。使用本任務獨立的 PostgreSQL 測試資料庫，名稱以 `_test` 結尾；測試使用各自 schema，禁止連接正式或舊 Bot DB。
 
 ```sh
 pnpm install --frozen-lockfile
@@ -53,6 +53,8 @@ Audit delivery, status, retry/dead-letter handling and existing Monitor alert ad
 ## 福音車與場地預約帳號
 
 `booking-vehicle` 與 `booking-venue` 各有專屬官方帳號、群組、回覆權杖及資源範圍。預設關閉，可分別啟用。成員在指定群組 @預約助手 查空檔或發起預約。Operations 明確標為可公開的資源可在群內顯示名稱與空檔，其中免審且無須驗信的資源可在群內預覽、確認送件並收到一般收件回覆。受限或未標示可公開的資源，由本人主動私訊同一官方帳號接續原問題、確認送件與查看收據。本人紀錄、取消、改期、需審申請及驗信也在本人私訊辦理。群內顯示三十分鐘有效的專屬指令。確認按鈕有效十分鐘。管理員在 Admin Console 審核，Operations 負責寄送審核通知信。
+
+在指定車輛群組提及預約助手並輸入「我要還車」或「我要還福音車」，助手會回覆「我的申請」網址。借用人登入個人頁面或完成訪客身分驗證後，即可選擇借單、填寫車況與附上照片。
 
 成員也可詢問某段時間有哪些車可借。群組提供本人私訊接續指令，福音車助手以原群組允許且本人有資格的車輛查詢整段時間。部分資料暫時無法取得時會提示重查。查詢不建立預約；本人選定車輛、用途並確認後才送件。
 

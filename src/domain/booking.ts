@@ -30,11 +30,25 @@ export function bookingInteraction(e: LineEvent) {
         e.message.text ?? "",
       )) &&
     e.message.text?.trim()
-  )
+  ) {
+    // LINE supplies UTF-16 offsets. Work from the end to keep earlier offsets stable.
+    let query = e.message.text;
+    let untouchedEnd = query.length;
+    for (const { start, end } of (e.message.botMentionRanges ?? []).toSorted(
+      (a, b) => b.start - a.start,
+    )) {
+      if (end > untouchedEnd) {
+        query = e.message.text;
+        break;
+      }
+      query = query.slice(0, start) + " " + query.slice(end);
+      untouchedEnd = start;
+    }
     return {
       kind: "booking-query",
-      payload: { query: e.message.text, messageId: e.message.id },
+      payload: { query: query.trim(), messageId: e.message.id },
     };
+  }
 }
 type BookingRow = InteractionFence & {
   scope_id: string;
@@ -105,6 +119,7 @@ type Ports = {
   > &
     Partial<Pick<BookingClient, "change" | "emailChallenge">>;
   liffId?: string;
+  vehicleHistoryUrl?: string;
   member: (group: string, actor: string) => Promise<boolean>;
   interpret: (input: BookingQuestion) => Promise<BookingIntent>;
 };
@@ -357,6 +372,20 @@ export class Bookings {
         };
       if (!payload.query?.trim() || [...payload.query].length > 1000)
         return { text: "請用 1000 字以內說明資源、用途和時段。" };
+      // The destination authorizes the owner independently via their session or guest proof.
+      if (
+        this.ports.vehicleHistoryUrl &&
+        /^(?:(?:小哈|福音車預約)[，,、\s]+)?(?:我要|我想要?|請問怎麼|怎麼|如何)?\s*(?:(?:歸還|還)(?:車|車輛|福音車)|return (?:my |the )?(?:vehicle|van|car))[。.!！?？]*$/iu.test(
+          payload.query.trim().replace(/^[，,、]\s*|[，,、]$/gu, ""),
+        )
+      ) {
+        return {
+          text:
+            "請到「我的申請」選擇車輛並確認還車，可在個人頁面附上照片。\n" +
+            this.ports.vehicleHistoryUrl,
+          beforeReply: authorize,
+        };
+      }
       let history: Awaited<ReturnType<BookingClient["status"]>> | undefined;
       let eligibilityError: DependencyError | undefined;
       let list: Awaited<ReturnType<BookingClient["resources"]>>;

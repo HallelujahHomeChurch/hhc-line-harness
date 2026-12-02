@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { bookingInteraction } from "../src/domain/booking.ts";
 import { parseEvents } from "../src/domain/events.ts";
 
 const bot = `U${"b".repeat(32)}`;
@@ -26,6 +27,48 @@ test("bounded webhook projection preserves trusted actor and explicit Bot mentio
   assert.equal(events[0]?.message?.text, "@Bot 設定群組");
   assert.equal(events[0]?.message?.mentionsBot, true);
   assert.equal(parseEvents({ destination: bot, events: [] }, bot).length, 0);
+});
+test("booking queries remove only verified bot mentions, using LINE offsets", () => {
+  const botLabel = "@🚐 福音車";
+  const humanLabel = "@同工";
+  const text = botLabel + " " + humanLabel + " 我不是要還車 " + botLabel;
+  const mention = (index: number, name: string, userId: string) => ({
+    index,
+    length: name.length,
+    userId,
+    type: "user",
+    isSelf: userId === bot,
+  });
+  const [parsed] = parseEvents(
+    {
+      destination: bot,
+      events: [
+        {
+          ...event,
+          message: {
+            ...event.message,
+            text,
+            mention: {
+              mentionees: [
+                mention(text.indexOf(botLabel), botLabel, bot),
+                mention(text.indexOf(humanLabel), humanLabel, actor),
+                mention(text.lastIndexOf(botLabel), botLabel, bot),
+              ],
+            },
+          },
+        },
+      ],
+    },
+    bot,
+  );
+  assert.equal(parsed!.message!.text, text);
+  assert.equal(
+    bookingInteraction(parsed!)?.payload.query,
+    "@同工 我不是要還車",
+  );
+  const spans = parsed!.message!.botMentionRanges!;
+  spans.push(spans[0]!);
+  assert.equal(bookingInteraction(parsed!)?.payload.query, text);
 });
 test("wrong destination, unbounded batches and malformed identity fail before persistence", () => {
   for (const payload of [

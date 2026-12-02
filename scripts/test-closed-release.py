@@ -18,7 +18,8 @@ class ReleaseTest(unittest.TestCase):
         slots = ['api-line-token','reply-key','source-gate-token','account-token','gateway-token','audit-token','openai-key','openai-proxy','worker-database-url','download-token']
         secrets = SECRETS | {k:'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-'+k+'/'+'b'*32 for k in slots}
         serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1','EMBEDDING_CLIENT_ID':'11111111-1111-4111-8111-111111111111'}
-        old = release.BOOKING_BASE_IMAGE
+        # Last fully deployed helper, source 3ff7bec, Release Harness run 46685358118.
+        old = 'alive.azurecr.io/hhc-line-harness@sha256:8a0e17ccf6b65c047a8f0167666e03b055a2e2b4713d8b5c06a28899c31cb614'
         def check(mutation=None):
             apps = {s:release.render(s,old,secrets,serving)['resources'][0] for s in ['api','worker','embedding']}
             api = apps['api']['properties']
@@ -35,6 +36,12 @@ class ReleaseTest(unittest.TestCase):
             with patch.object(release,'az',fake):
                 release.verify_booking_writers(IMAGE,secrets,serving)
         check()
+        def mixed_rollout(apps, revisions, executions):
+            apps['api']['properties']['template']['containers'][0]['image'] = IMAGE
+            apps['worker']['properties']['template']['containers'][0]['image'] = IMAGE
+            executions['worker'] = [{'properties':{'status':'Running','template':{'containers':[{'image':old}]}}}]
+            revisions.append({'properties':{'active':False,'replicas':1,'template':{'containers':[{'image':old}]}}})
+        check(mixed_rollout)
         unreviewed = {'containers':[{'image':'unknown'}]}
         unsafe = [
             lambda a,r,e:r.append({'properties':{'active':False,'replicas':1,'template':unreviewed}}),

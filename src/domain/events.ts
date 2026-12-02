@@ -18,6 +18,7 @@ export interface Message {
   size?: number;
   quotedMessageId?: string;
   mentionsBot: boolean;
+  botMentionRanges?: { start: number; end: number }[];
   mentionsOthers?: boolean;
   quoteToken?: string;
 }
@@ -150,10 +151,32 @@ export function parseEvents(payload: unknown, botId: string): LineEvent[] {
             const item = object(entry);
             return item.type === "user" && item.userId !== botId;
           });
-          message.mentionsBot = mention.mentionees.some((entry: unknown) => {
+          for (const entry of mention.mentionees) {
             const item = object(entry);
-            return item.type === "user" && item.userId === botId;
-          });
+            if (
+              item.type !== "user" ||
+              item.userId !== botId ||
+              item.isSelf === false
+            )
+              continue;
+            message.mentionsBot = true;
+            const { index, length } = item;
+            if (
+              typeof index === "number" &&
+              typeof length === "number" &&
+              Number.isSafeInteger(index) &&
+              Number.isSafeInteger(length) &&
+              index >= 0 &&
+              length > 1 &&
+              index + length <= message.text.length &&
+              message.text[index] === "@"
+            ) {
+              (message.botMentionRanges ??= []).push({
+                start: index,
+                end: index + length,
+              });
+            }
+          }
         }
       }
       if (m.fileName !== undefined) message.fileName = string(m.fileName, 1024);
