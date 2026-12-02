@@ -13,6 +13,13 @@ assert.equal(
   }).trim(),
   "458497fd90144908637cd84e14649db5c9d70460",
 );
+const serving = resolve(process.argv[3]);
+assert.equal(
+  execFileSync("git", ["-C", serving, "rev-parse", "HEAD"], {
+    encoding: "utf8",
+  }).trim(),
+  "3ff7bec4bdb50c8f8a7fab59eea57cdc27df5c29",
+);
 const url = new URL(process.env.TEST_DATABASE_URL);
 assert.ok(
   ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) &&
@@ -168,6 +175,29 @@ try {
       table,
     );
   }
+  // The serving helper already uses 034. Its writer and the candidate can share
+  // the database during replay, rollout and rollback, including duplicate events.
+  const servingHelper = await endpoint(serving);
+  const before = (
+    await pool.query("SELECT * FROM schema_migrations ORDER BY name")
+  ).rows;
+  await Promise.all([expand(), servingHelper("serving"), next("candidate")]);
+  await servingHelper("candidate");
+  await expand();
+  assert.deepEqual(
+    (await pool.query("SELECT * FROM schema_migrations ORDER BY name")).rows,
+    before,
+  );
+  assert.equal(
+    (await pool.query("SELECT mode FROM runtime_state")).rows[0].mode,
+    "open",
+  );
+  for (const table of ["event_receipts", "sources", "jobs", "job_wakes"])
+    assert.equal(
+      (await pool.query("SELECT count(*) FROM " + table)).rows[0].count,
+      "8",
+      table,
+    );
   await pool.query("DELETE FROM schema_migrations WHERE name LIKE '034_%'");
   await assert.rejects(expand(), /unreviewed_online_baseline/);
   console.log(

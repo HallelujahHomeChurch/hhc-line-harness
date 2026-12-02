@@ -210,8 +210,8 @@ def verify(actual, expected):
     if not contains(actual['properties'], expected['properties']):
         raise ValueError('runtime configuration differs from reviewed manifest')
 
-# Source 458497fd90144908637cd84e14649db5c9d70460, attested by release 44332520244.
-BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:ad7b10374676164a33295644fdfb9bf07f1c92eca645261e55ad77f197904d2e'
+# Source 3ff7bec4bdb50c8f8a7fab59eea57cdc27df5c29, attested by release 46685358118.
+BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:8a0e17ccf6b65c047a8f0167666e03b055a2e2b4713d8b5c06a28899c31cb614'
 
 def verify_booking_writers(image, secrets, serving):
     if not serving or any(k.startswith('BOOKING_') for k in serving):
