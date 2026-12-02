@@ -396,8 +396,11 @@ export class Bookings {
       // Drivers can still return a previously booked vehicle after eligibility changes.
       if (
         this.ports.vehicleHistoryUrl &&
-        /還車|歸還.{0,8}(?:車輛|福音車)|return (?:my |the )?(?:vehicle|van|car)/iu.test(
-          payload.query ?? "",
+        /^(?:還車|歸還(?:車輛|福音車)|return (?:my |the )?(?:vehicle|van|car))[。.!！?？]*$/iu.test(
+          payload.query
+            .trim()
+            .replace(/^(?:@[^\s，,、]+|小哈|福音車預約)[，,、\s]+/u, "")
+            .replace(/^(?:我要|我想要?|請問怎麼|怎麼|如何)\s*/u, ""),
         )
       ) {
         return {

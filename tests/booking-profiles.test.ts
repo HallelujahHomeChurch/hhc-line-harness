@@ -420,11 +420,17 @@ for (const liffEnabled of [true, false])
         );
         assert.equal(await event("user", text("查全部預約")), false);
         if (bookingKind === "vehicle") {
-          assert.equal(await event("group", text("我要還車", true)), true);
+          assert.equal(
+            await event("group", text("@福音車預約 我要還車！", true)),
+            true,
+          );
           assert.ok(
             outputs.at(-1)!.text.endsWith(bookingOrigin + "/reservations"),
           );
           assert.doesNotMatch(outputs.at(-1)!.text, /[?#]|已成立|待審核/);
+          const bookingQuery = "我想明天下午借車，五點還車。";
+          assert.equal(await event("group", text(bookingQuery, true)), true);
+          assert.ok(lastModelInput.includes(bookingQuery));
         }
         assert.equal(await event("group", text("我的預約", true)), true);
         const response = outputs.at(-1)!;
