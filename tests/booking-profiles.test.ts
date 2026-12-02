@@ -148,6 +148,8 @@ for (const liffEnabled of [true, false])
           member = true,
           status = "approved",
           writes = 0;
+        let operationsCalls = 0,
+          membershipChecks = 0;
         const outputs: {
           text: string;
           quickReply?: {
@@ -171,13 +173,16 @@ for (const liffEnabled of [true, false])
               new Headers(init?.headers).get("Authorization"),
               "Bearer " + bookingKind + "-token",
             );
-            if (u.pathname === `/v2/bot/group/${gid("c")}/member/${actor}`)
+            if (u.pathname === `/v2/bot/group/${gid("c")}/member/${actor}`) {
+              membershipChecks++;
               return Response.json({ userId: member ? actor : other });
+            }
             if (u.pathname === "/v2/bot/message/reply") {
               outputs.push(JSON.parse(String(init!.body)).messages[0]);
               return Response.json({ sentMessages: [] });
             }
           }
+          operationsCalls++;
           const data = JSON.parse(String(init?.body));
           assert.equal(u.origin, "https://operations-api" + tier + environment);
           assert.equal(data.profile, bookingKind);
@@ -397,7 +402,19 @@ for (const liffEnabled of [true, false])
             ...(group
               ? {
                   mention: {
-                    mentionees: [{ type: "user", userId: spec.botId }],
+                    mentionees: [
+                      {
+                        type: "user",
+                        userId: spec.botId,
+                        isSelf: true,
+                        ...(value.includes("@福音車預約")
+                          ? {
+                              index: value.indexOf("@福音車預約"),
+                              length: "@福音車預約".length,
+                            }
+                          : {}),
+                      },
+                    ],
                   },
                 }
               : {}),
@@ -420,17 +437,40 @@ for (const liffEnabled of [true, false])
         );
         assert.equal(await event("user", text("查全部預約")), false);
         if (bookingKind === "vehicle") {
-          assert.equal(
-            await event("group", text("@福音車預約 我要還車！", true)),
-            true,
-          );
-          assert.ok(
-            outputs.at(-1)!.text.endsWith(bookingOrigin + "/reservations"),
-          );
-          assert.doesNotMatch(outputs.at(-1)!.text, /[?#]|已成立|待審核/);
-          const bookingQuery = "我想明天下午借車，五點還車。";
-          assert.equal(await event("group", text(bookingQuery, true)), true);
-          assert.ok(lastModelInput.includes(bookingQuery));
+          for (const query of [
+            "我要還車 @福音車預約",
+            "@福音車預約 我要還福音車",
+            "小哈，如何歸還車輛？",
+          ]) {
+            const checks = membershipChecks;
+            const reads = operationsCalls;
+            assert.equal(await event("group", text(query, true)), true);
+            assert.ok(
+              outputs.at(-1)!.text.endsWith(bookingOrigin + "/reservations"),
+              query,
+            );
+            assert.doesNotMatch(outputs.at(-1)!.text, /[?#]|已成立|待審核/);
+            assert.equal(
+              operationsCalls,
+              reads,
+              "the personal URL needs no resources or reservation history",
+            );
+            assert.ok(
+              membershipChecks >= checks + 2,
+              "recheck membership before reply",
+            );
+          }
+          for (const query of [
+            "我想明天下午借車，五點還車。",
+            "我不是要還車",
+            "@其他人 我要還車",
+          ]) {
+            assert.equal(await event("group", text(query, true)), true);
+            assert.ok(lastModelInput.includes(query));
+            assert.ok(
+              !outputs.at(-1)!.text.includes(bookingOrigin + "/reservations"),
+            );
+          }
         }
         assert.equal(await event("group", text("我的預約", true)), true);
         const response = outputs.at(-1)!;
