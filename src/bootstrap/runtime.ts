@@ -82,7 +82,8 @@ export function createRuntime(
       asset.addReader(collection, subject, expected, operation, actor),
     groupName: (group) => line.groupName(group),
     authority: (id) => account.authority(id),
-    member: (group, id) => line.member(group, id),
+    member: (group, id, retryTransient) =>
+      line.member(group, id, retryTransient),
     collection: (id) => asset.collection(id),
     send: async (token, text) => {
       await line.reply(token, text);

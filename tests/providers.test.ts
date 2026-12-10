@@ -456,3 +456,23 @@ test("booking binding links remain on the public Account site of the configured 
     }
   }
 });
+
+test("setup membership can recover one transient upstream status within its read budget", async () => {
+  const group = "C" + "b".repeat(32);
+  const user = "U" + "a".repeat(32);
+  for (const status of [403, 404, 429, 502, 503, 504]) {
+    let calls = 0;
+    const client = new LineClient("fixture", async (_url, init) => {
+      assert.equal(init?.method, "GET");
+      if (++calls === 1) return new Response(null, { status });
+      return Response.json({ userId: user });
+    });
+    if (status >= 500) {
+      assert.equal(await client.member(group, user, true), true);
+      assert.equal(calls, 2);
+    } else {
+      await assert.rejects(client.member(group, user, true));
+      assert.equal(calls, 1);
+    }
+  }
+});
