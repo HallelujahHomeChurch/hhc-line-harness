@@ -4,7 +4,11 @@ import type { Pool, PoolClient } from "pg";
 import { isAssetId } from "./asset-id.ts";
 import { createHash, randomBytes } from "node:crypto";
 import type { Store, InteractionFence } from "../persistence/store.ts";
-import type { AdminAuthority, Registration } from "./registration.ts";
+import {
+  CollectionUnavailableError,
+  type AdminAuthority,
+  type Registration,
+} from "./registration.ts";
 const uuid = (s: string) =>
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
     s,
@@ -249,8 +253,7 @@ export class Management {
       const folder = await this.registration.approval(id);
       return folder.name ? { id: folder.id, name: folder.name } : undefined;
     } catch (error) {
-      if (error instanceof Error && "status" in error && error.status === 404)
-        return undefined;
+      if (error instanceof CollectionUnavailableError) return undefined;
       throw error;
     }
   }
@@ -495,11 +498,17 @@ export class Management {
     // Seed only a new draft; reopening must preserve unsaved-in-group choices.
     if (setup.state === "bootstrap" && g.state !== "pending") {
       onStage?.("seed_draft");
-      return this.configure(actor, intent, {
-        sharing: g.sharing_enabled,
-        ...(g.sharing_enabled ? { collectionId: g.collection_id } : {}),
-        expectedRevision: setup.revision!,
-      });
+      try {
+        return await this.configure(actor, intent, {
+          sharing: g.sharing_enabled,
+          ...(g.sharing_enabled ? { collectionId: g.collection_id } : {}),
+          expectedRevision: setup.revision!,
+        });
+      } catch (error) {
+        if (g.sharing_enabled && error instanceof CollectionUnavailableError)
+          return setup;
+        throw error;
+      }
     }
     return setup;
   }

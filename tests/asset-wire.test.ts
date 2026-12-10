@@ -144,3 +144,34 @@ test("bounded current ACL response accepts 128 readers and excludes historical r
   payload = { ...detail, padding: "x".repeat(128 * 1024) };
   await assert.rejects(client.collection(collectionId));
 });
+
+test("collection eligibility distinguishes confirmed deletion or incompatibility from malformed metadata", async () => {
+  const detail = wire.collection;
+  let payload = detail;
+  const client = new AssetClient("https://asset.invalid", "fixture", async () =>
+    Response.json(payload),
+  );
+  for (const change of [
+    { deletedAt: "2026-11-13T00:00:00Z" },
+    { sourcePolicyVersion: 2 },
+    { namespace: "another.namespace" },
+  ]) {
+    payload = { ...detail, collection: { ...detail.collection, ...change } };
+    await assert.rejects(client.collection(collectionId), {
+      name: "CollectionUnavailableError",
+    });
+  }
+  for (const change of [
+    { deletedAt: "bad" },
+    { deletedAt: "12" },
+    { sourcePolicyVersion: undefined },
+    { namespace: "" },
+    { id: "different" },
+  ]) {
+    payload = { ...detail, collection: { ...detail.collection, ...change } };
+    await assert.rejects(
+      client.collection(collectionId),
+      /dependency_unavailable/,
+    );
+  }
+});

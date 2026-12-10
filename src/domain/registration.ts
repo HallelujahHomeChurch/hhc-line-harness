@@ -11,6 +11,12 @@ export interface AdminAuthority {
   bindingGeneration?: number;
   adminAuthorizationRevision?: number;
 }
+export class CollectionUnavailableError extends Error {
+  constructor() {
+    super("management_changed");
+    this.name = "CollectionUnavailableError";
+  }
+}
 export interface CollectionApproval {
   name?: string;
   id: string;

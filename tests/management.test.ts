@@ -3,7 +3,10 @@ import { test } from "node:test";
 import { database, databaseEnabled } from "./database.ts";
 import { Store } from "../src/persistence/store.ts";
 import { ReplyTokenCipher } from "../src/reply/token.ts";
-import { Registration } from "../src/domain/registration.ts";
+import {
+  Registration,
+  CollectionUnavailableError,
+} from "../src/domain/registration.ts";
 import { Management } from "../src/domain/management.ts";
 const now = new Date("2026-11-12T12:00:00Z"),
   line = `U${"a".repeat(32)}`,
@@ -968,7 +971,7 @@ test(
       choices,
     );
     registration.ports.collection = async () => {
-      throw Object.assign(Error("dependency_unavailable"), { status: 404 });
+      throw new CollectionUnavailableError();
     };
     assert.deepEqual(await management.collections(actor, "", undefined, own), {
       collections: [],
@@ -992,6 +995,66 @@ test(
     await assert.rejects(
       management.collections(actor, "", id),
       /setup_expired_or_changed/,
+    );
+  },
+);
+
+test(
+  "active group setup can replace a missing destination without swallowing authority or upstream faults",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const { management, registration, pool } = await fixture(t);
+    const old = "a".repeat(32),
+      next = "b".repeat(32);
+    await registration.begin(group, line);
+    const g = (
+      await pool.query(
+        "UPDATE groups SET state='active',active_from=now(),revision=revision+1,sharing_enabled=true,collection_id=$1,acl_revision=1,binding_generation=1 RETURNING id",
+        [old],
+      )
+    ).rows[0];
+    const { AssetClient } = await import("../src/providers/asset.ts");
+    let status = 503,
+      code = "AST_UNAVAILABLE";
+    const client = new AssetClient(
+      "https://asset.invalid",
+      "fixture",
+      async () => Response.json({ error: { code } }, { status }),
+    );
+    registration.ports.collection = (id) => client.collection(id);
+    for (const [s, c] of [
+      [503, "AST_UNAVAILABLE"],
+      [403, "AST_FORBIDDEN"],
+      [404, "OTHER"],
+    ] as const) {
+      status = s;
+      code = c;
+      await assert.rejects(
+        management.startSetup(actor, g.id),
+        /dependency_unavailable/,
+      );
+    }
+    status = 404;
+    code = "AST_NOT_FOUND";
+    const setup = await management.startSetup(actor, g.id);
+    assert.equal(setup.state, "bootstrap");
+    registration.ports.collection = async (id) => ({
+      id,
+      name: "新的資料夾",
+      aclRevision: 1,
+      bindingGeneration: 1,
+      audience: [],
+    });
+    const draft = await management.configure(actor, setup.id, {
+      sharing: true,
+      collectionId: next,
+      expectedRevision: setup.revision!,
+    });
+    assert.equal(draft.collectionId, next);
+    assert.equal(
+      (await pool.query("SELECT collection_id FROM groups WHERE id=$1", [g.id]))
+        .rows[0].collection_id,
+      old,
     );
   },
 );
