@@ -67,6 +67,9 @@ export interface SearchResult {
   items: SearchItem[];
   gaps: string[];
 }
+const currentIndexJoins = `LEFT JOIN source_indexes i ON i.source_id=s.id AND i.source_revision=s.revision AND i.runtime_generation=$3
+  LEFT JOIN jobs j ON j.source_id=s.id AND j.kind='index' AND j.source_revision=s.revision AND j.runtime_generation=$3`;
+
 export class Search {
   readonly store: Store;
   readonly member: (group: string, actor: string) => Promise<boolean>;
@@ -167,7 +170,7 @@ export class Search {
         await c.query(
           `SELECT s.*,coalesce(i.state,CASE WHEN j.state='failed' THEN 'failed' END) AS index_state,coalesce(i.code,CASE WHEN j.state='failed' THEN 'index_failed' END) AS code,i.extracted_text,
     (SELECT count(*) FROM unnest(i.terms) term WHERE term=ANY($4::text[])) AS score
-    FROM sources s LEFT JOIN source_indexes i ON i.source_id=s.id AND i.source_revision=s.revision AND i.runtime_generation=$3 LEFT JOIN jobs j ON j.source_id=s.id AND j.kind='index'
+    FROM sources s ${currentIndexJoins}
     WHERE s.group_id=$1 AND s.id IS DISTINCT FROM $9::uuid AND s.state NOT IN ('revoked','expired','failed') AND s.expires_at>$2
     AND ($5::text IS NULL OR s.author_id=$5) AND ($6::text IS NULL OR s.kind=$6)
     AND ($7::timestamptz IS NULL OR s.published_at>=$7) AND ($8::timestamptz IS NULL OR s.published_at<$8)
@@ -189,9 +192,8 @@ export class Search {
       ).rows;
       const coverage = (
         await c.query(
-          `SELECT count(*) AS pending,count(*) FILTER(WHERE i.state='failed' OR j.state='failed') AS failed FROM sources s
-        LEFT JOIN source_indexes i ON i.source_id=s.id AND i.source_revision=s.revision AND i.runtime_generation=$3
-        LEFT JOIN jobs j ON j.source_id=s.id AND j.kind='index'
+          `SELECT count(*) AS pending,count(*) FILTER(WHERE i.state='failed' OR (i.source_id IS NULL AND j.state='failed')) AS failed FROM sources s
+        ${currentIndexJoins}
         WHERE s.group_id=$1 AND s.expires_at>$2 AND s.state NOT IN ('revoked','expired','failed') AND (i.source_id IS NULL OR i.state IN ('failed','incomplete'))`,
           [groupId, this.store.now(), first.generation],
         )
