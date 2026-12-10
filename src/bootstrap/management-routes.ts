@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { timingSafeEqual } from "node:crypto";
-import type { Management } from "../domain/management.ts";
+import type { Management, SetupStage } from "../domain/management.ts";
 import { object } from "../domain/events.ts";
 export function managementRoutes(
   app: FastifyInstance,
@@ -59,6 +59,8 @@ export function managementRoutes(
               .code(400)
               .send({ error: "invalid_management_request" });
           }
+        let setupStage: SetupStage | undefined;
+        const started = performance.now();
         try {
           if (url === `${prefix}/files/search`)
             return await management.files.search(actor, body);
@@ -75,7 +77,13 @@ export function managementRoutes(
           if (url === `${prefix}/groups/:id/setup`) {
             if (Object.keys(body).length)
               throw Error("invalid_management_request");
-            return await management.startSetup(actor, request.params.id!);
+            return await management.startSetup(
+              actor,
+              request.params.id!,
+              (stage) => {
+                setupStage = stage;
+              },
+            );
           }
           if (url === `${prefix}/retained-groups/search`)
             return await management.retainedGroups(actor, body);
@@ -232,6 +240,20 @@ export function managementRoutes(
                 : code === "invalid_management_request"
                   ? 400
                   : 503;
+          if (status === 503 && setupStage) {
+            const requestId = request.headers["x-hhc-request-id"];
+            console.warn(
+              JSON.stringify({
+                event: "management_setup_unavailable",
+                stage: setupStage,
+                elapsedMs: Math.round(performance.now() - started),
+                ...(typeof requestId === "string" &&
+                /^[0-9a-f]{32}$/.test(requestId)
+                  ? { requestId }
+                  : {}),
+              }),
+            );
+          }
           return reply
             .code(status)
             .send({ error: status === 503 ? "management_unavailable" : code });

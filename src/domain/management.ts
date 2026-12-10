@@ -24,6 +24,14 @@ const retainedRequest = z
     expectedRevision: retainedRevision,
   })
   .strict();
+export type SetupStage =
+  | "account_authority"
+  | "group_lookup"
+  | "binding_authority"
+  | "line_membership"
+  | "begin_intent"
+  | "read_draft"
+  | "seed_draft";
 export class Management {
   readonly store: Store;
   readonly registration: Registration;
@@ -311,11 +319,17 @@ export class Management {
     if (!g) throw Error("management_changed");
     return g;
   }
-  async startSetup(actor: string, id: string) {
+  async startSetup(
+    actor: string,
+    id: string,
+    onStage?: (stage: SetupStage) => void,
+  ) {
+    onStage?.("account_authority");
     const a = await this.admin(actor);
     if (!a.bound || !/^U[0-9a-f]{32}$/.test(a.lineUserId ?? ""))
       throw Error("admin_binding_required");
     if (!uuid(id)) throw Error("invalid_management_request");
+    onStage?.("group_lookup");
     const g = (
       await this.store.pool.query(
         "SELECT line_group_id,state,revision,sharing_enabled,collection_id FROM groups WHERE id=$1 AND channel_id=$2",
@@ -324,6 +338,7 @@ export class Management {
     ).rows[0];
     if (!g || ["deleting", "deleted", "left"].includes(g.state))
       throw Error("management_changed");
+    onStage?.("binding_authority");
     const lineAuthority = await this.registration.admin(a.lineUserId!);
     if (
       lineAuthority.actorUserId !== actor ||
@@ -331,17 +346,27 @@ export class Management {
       lineAuthority.adminAuthorizationRevision !== a.adminAuthorizationRevision
     )
       throw Error("admin_binding_required");
-    if (!(await this.registration.ports.member(g.line_group_id, a.lineUserId!)))
+    onStage?.("line_membership");
+    if (
+      !(await this.registration.ports.member(
+        g.line_group_id,
+        a.lineUserId!,
+        true,
+      ))
+    )
       throw Error("group_membership_required");
+    onStage?.("begin_intent");
     const intent = await this.registration.begin(
       g.line_group_id,
       a.lineUserId!,
       undefined,
       g.revision,
     );
+    onStage?.("read_draft");
     const setup = await this.setup(actor, intent);
     // Seed only a new draft; reopening must preserve unsaved-in-group choices.
     if (setup.state === "bootstrap" && g.state !== "pending") {
+      onStage?.("seed_draft");
       return this.configure(actor, intent, {
         sharing: g.sharing_enabled,
         ...(g.sharing_enabled ? { collectionId: g.collection_id } : {}),

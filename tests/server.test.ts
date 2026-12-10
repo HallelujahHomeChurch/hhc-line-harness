@@ -355,3 +355,62 @@ test("management requires verified Gateway user, ignores no identity input and r
   );
   await app.close();
 });
+
+test("setup 503 reports only its stage, elapsed time and a valid gateway request ID", async (t) => {
+  const log = t.mock.method(console, "warn", () => {});
+  let failure = "private dependency details";
+  const service = {
+    startSetup: async (
+      _actor: string,
+      _id: string,
+      stage: (value: string) => void,
+    ) => {
+      stage("line_membership");
+      throw Error(failure);
+    },
+  } as unknown as import("../src/domain/management.ts").Management;
+  const app = createServer({
+    channelSecret: secret,
+    checkDatabase: async () => {},
+    management: { service, token: "d".repeat(64) },
+  });
+  t.after(() => app.close());
+  for (const id of ["e".repeat(32), "private-invalid"]) {
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/line/harness/admin/groups/id/setup",
+      payload: {},
+      headers: {
+        "x-hhc-harness-gateway-token": "d".repeat(64),
+        "x-hhc-principal-type": "user",
+        "x-hhc-auth-provider": "account-api",
+        "x-hhc-user-id": "private-user",
+        "x-hhc-request-id": id,
+      },
+    });
+    assert.equal(response.statusCode, 503);
+    assert.deepEqual(response.json(), { error: "management_unavailable" });
+    const record = JSON.parse(log.mock.calls.at(-1)!.arguments[0]);
+    assert.ok(Number.isInteger(record.elapsedMs) && record.elapsedMs >= 0);
+    assert.deepEqual(record, {
+      event: "management_setup_unavailable",
+      stage: "line_membership",
+      elapsedMs: record.elapsedMs,
+      ...(id === "private-invalid" ? {} : { requestId: id }),
+    });
+  }
+  failure = "group_membership_required";
+  const denied = await app.inject({
+    method: "POST",
+    url: "/api/line/harness/admin/groups/id/setup",
+    payload: {},
+    headers: {
+      "x-hhc-harness-gateway-token": "d".repeat(64),
+      "x-hhc-principal-type": "user",
+      "x-hhc-auth-provider": "account-api",
+      "x-hhc-user-id": "private-user",
+    },
+  });
+  assert.equal(denied.statusCode, 403);
+  assert.equal(log.mock.callCount(), 2);
+});
