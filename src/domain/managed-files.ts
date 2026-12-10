@@ -29,7 +29,7 @@ const search = z
 const position = z.tuple([z.iso.datetime(), z.uuid()]);
 const write = z
   .object({
-    operationId: z.uuidv4(),
+    operationId: z.uuidv4().toLowerCase(),
     expectedRevision: z.string().regex(/^[1-9][0-9]{0,18}$/),
   })
   .strict();
@@ -40,7 +40,7 @@ const conflict = () => Error("management_changed");
 // The download job is created in the receipt transaction, including for unsuccessful originals.
 const sourceRows = `
   SELECT s.id, g.id AS "groupId", g.display_name AS "groupName", s.publication_collection_id AS "collectionId",
-    CASE WHEN s.expires_at <= $2 OR s.state IN ('expired','revoked') THEN '附件'
+    CASE WHEN g.state IN ('deleting','deleted') OR s.expires_at <= $2 OR s.state IN ('expired','revoked') THEN '附件'
       ELSE coalesce(nullif(s.file_name,''),s.upload_file_name,CASE s.kind WHEN 'image' THEN '圖片' WHEN 'audio' THEN '音訊' WHEN 'video' THEN '影片' ELSE '附件' END) END AS name,
     coalesce(d.created_at,s.published_at) AS received, s.expires_at AS expires,
     (s.asset_id IS NOT NULL AND s.asset_etag IS NOT NULL) AS original_ready, s.revision AS source_revision,s.state AS source_state,g.revision AS group_revision,
@@ -67,7 +67,8 @@ const sourceRows = `
   AND s.publication_collection_id IS NOT NULL`;
 const projection = `
   SELECT f.*,
-    CASE WHEN expires<=$2 OR source_state='expired' THEN 'expired'
+    CASE WHEN group_state IN ('deleting','deleted') THEN 'removed'
+         WHEN expires<=$2 OR source_state='expired' THEN 'expired'
          WHEN source_state='revoked' OR pub_state='revoked' THEN 'removed'
          WHEN mode<>'open' OR group_state<>'active' OR NOT current_binding OR pending THEN 'paused'
          WHEN source_state='failed' OR download_state='failed' OR publish_state='failed'
@@ -135,7 +136,8 @@ function failureReason(row: Row, now: Date) {
     case "expired":
       return "source_expired";
     case "removed":
-      return row.source_state === "revoked"
+      return row.source_state === "revoked" ||
+        ["deleting", "deleted"].includes(row.group_state)
         ? "source_revoked"
         : "sharing_removed";
     case "paused":
@@ -254,13 +256,15 @@ export class ManagedFiles {
   }
   async mutate(
     actor: string,
-    id: string,
+    sourceId: string,
     action: "retry" | "remove",
     input: unknown,
   ) {
     await this.admin(actor);
     const parsed = write.safeParse(input);
-    if (!z.uuid().safeParse(id).success || !parsed.success) throw invalid();
+    if (!z.uuid().safeParse(sourceId).success || !parsed.success)
+      throw invalid();
+    const id = sourceId.toLowerCase();
     const { operationId, expectedRevision } = parsed.data;
     const audit =
       action === "retry" ? "line.source.retry" : "line.source.unshare";

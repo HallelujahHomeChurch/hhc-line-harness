@@ -256,9 +256,9 @@ test("management requires verified Gateway user, ignores no identity input and r
         action,
       }),
     },
-    groups: async (id: string) => {
+    searchGroups: async (id: string) => {
       actor = id;
-      return [];
+      return { groups: [], hasMore: false };
     },
     setup: async () => ({ state: "draft" }),
     startSetup: async () => ({ state: "bootstrap" }),

@@ -32,6 +32,14 @@ export type SetupStage =
   | "begin_intent"
   | "read_draft"
   | "seed_draft";
+const groupSearch = z
+  .object({
+    cursor: z.union([z.literal(""), z.uuid()]).optional(),
+    groupId: z.uuid().optional(),
+    collectionId: z.string().refine(isAssetId).optional(),
+    pendingOnly: z.boolean().optional(),
+  })
+  .strict();
 export class Management {
   readonly store: Store;
   readonly registration: Registration;
@@ -287,22 +295,61 @@ export class Management {
     return result;
   }
   async groups(actor: string, cursor = "", limit = 100) {
-    await this.admin(actor);
+    return (await this.searchGroups(actor, { cursor }, limit)).groups;
+  }
+  async searchGroups(actor: string, input: unknown, limit = 100) {
+    const auth = await this.admin(actor);
+    const parsed = groupSearch.safeParse(input);
     if (
-      (cursor && !uuid(cursor)) ||
+      !parsed.success ||
       !Number.isSafeInteger(limit) ||
       limit < 1 ||
       limit > 100
     )
       throw Error("invalid_management_request");
-    const r = await this.store.pool.query(
-      `SELECT g.id,g.display_name,g.state,g.revision,g.booking_only AS "bookingOnly",g.sharing_enabled,g.collection_id,
-   count(s.id)::int AS source_count,count(s.id) FILTER(WHERE s.state='failed')::int AS failed_count
-   FROM (SELECT * FROM groups WHERE channel_id=$1 AND ($3::uuid IS NULL OR id>$3) ORDER BY id LIMIT $4) g LEFT JOIN sources s ON s.group_id=g.id AND s.state NOT IN ('revoked','expired') AND s.expires_at>$2
-   WHERE g.channel_id=$1 GROUP BY g.id,g.display_name,g.state,g.revision,g.booking_only,g.sharing_enabled,g.collection_id ORDER BY g.id`,
-      [this.store.channelId, this.store.now(), cursor || null, limit],
+    const { cursor, groupId, collectionId, pendingOnly } = parsed.data;
+    const page = await this.store.pool.query(
+      `WITH candidates AS (
+        SELECT g.id,g.display_name,g.state,g.revision,g.booking_only AS "bookingOnly",g.sharing_enabled,g.collection_id,
+          EXISTS (
+            SELECT 1 FROM setup_intents i CROSS JOIN runtime_state r
+            WHERE i.group_id=g.id AND g.state NOT IN ('deleted','deleting','left') AND r.mode='open'
+              AND i.line_actor_id=$6 AND i.group_revision=g.revision AND i.runtime_generation=r.generation AND i.expires_at>$2
+              AND (i.state='bootstrap' OR (i.state IN ('draft','preview') AND i.account_actor_id=$7 AND i.account_binding_generation=$8 AND i.admin_authorization_revision=$9))
+          ) AS "pendingSetup"
+        FROM groups g WHERE channel_id=$1 AND ($3::uuid IS NULL OR g.id>$3)
+          AND ($4::uuid IS NULL OR g.id=$4) AND ($5::text IS NULL OR g.collection_id=$5)
+      ), page AS (
+        SELECT * FROM candidates WHERE NOT $10::boolean OR "pendingSetup" ORDER BY id LIMIT $11
+      )
+      SELECT page.*,counts.source_count,counts.failed_count FROM page
+      CROSS JOIN LATERAL (
+        SELECT count(*)::int AS source_count,count(*) FILTER(WHERE s.state='failed')::int AS failed_count
+        FROM sources s WHERE s.group_id=page.id AND s.state NOT IN ('revoked','expired') AND s.expires_at>$2
+      ) counts ORDER BY page.id`,
+      [
+        this.store.channelId,
+        this.store.now(),
+        cursor || null,
+        groupId ?? null,
+        collectionId ?? null,
+        auth.bound && /^U[0-9a-f]{32}$/.test(auth.lineUserId ?? "")
+          ? auth.lineUserId
+          : null,
+        actor,
+        auth.bindingGeneration ?? null,
+        auth.adminAuthorizationRevision,
+        pendingOnly ?? false,
+        limit + 1,
+      ],
     );
-    return r.rows;
+    const groups = page.rows.slice(0, limit),
+      hasMore = page.rows.length > limit;
+    return {
+      groups,
+      hasMore,
+      ...(hasMore ? { cursor: groups.at(-1)!.id as string } : {}),
+    };
   }
   async group(actor: string, id: string) {
     await this.admin(actor);

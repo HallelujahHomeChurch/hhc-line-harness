@@ -663,12 +663,15 @@ test(
       [failed],
     );
     const retry = {
-      operationId: "11111111-1111-4111-8111-111111111113",
+      operationId: "abcd1111-1111-4111-8111-111111111113",
       expectedRevision: a.revision,
     };
     await Promise.all([
       management.files.mutate(actor, failed, "retry", retry),
-      management.files.mutate(actor, failed, "retry", retry),
+      management.files.mutate(actor, failed.toUpperCase(), "retry", {
+        ...retry,
+        operationId: retry.operationId.toUpperCase(),
+      }),
     ]);
     assert.equal(
       (await pool.query("SELECT state FROM sources WHERE id=$1", [failed]))
@@ -715,6 +718,29 @@ test(
       ).rows.map((r) => r.action),
       ["line.source.retry", "line.source.unshare"],
     );
+    for (const state of ["deleting", "deleted"]) {
+      await pool.query("UPDATE groups SET state=$2 WHERE id=$1", [g, state]);
+      const listing = await management.files.search(actor, { groupId: g });
+      assert.ok(
+        listing.files.every(
+          (f) =>
+            f.name === "附件" &&
+            f.itemId === null &&
+            f.status === "removed" &&
+            !f.canRemove &&
+            !f.canRetry,
+        ),
+      );
+      assert.equal(
+        (
+          await management.files.search(actor, {
+            groupId: g,
+            query: "slides.pdf",
+          })
+        ).files.length,
+        0,
+      );
+    }
     change(false, false, 2);
     await assert.rejects(management.files.search(actor, {}), /admin_required/);
     await assert.rejects(
@@ -787,6 +813,96 @@ test(
     await assert.rejects(
       management.files.search(actor, { cursor: "bad" }),
       /invalid_management_request/,
+    );
+  },
+);
+
+test(
+  "group search finds the current actor's valid active-group draft before paging",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const { pool, management, registration, change } = await fixture(t);
+    const intent = await registration.begin(group, line);
+    const id = (
+      await pool.query("SELECT group_id FROM setup_intents WHERE id=$1", [
+        intent,
+      ])
+    ).rows[0].group_id;
+    await pool.query(
+      "UPDATE groups SET state='active',active_from=$2,collection_id='active-folder' WHERE id=$1",
+      [id, now],
+    );
+    await registration.configure(intent, line, { sharing: false });
+    await pool.query(
+      "INSERT INTO groups(id,channel_id,line_group_id) SELECT ('00000000-0000-4000-8000-'||lpad(n::text,12,'0'))::uuid,'channel','C'||lpad(n::text,32,'0') FROM generate_series(1,105) n",
+    );
+    const query = { pendingOnly: true, collectionId: "active-folder" };
+    const result = await management.searchGroups(actor, query);
+    assert.deepEqual(
+      result.groups.map((g) => [g.id, g.state, g.pendingSetup]),
+      [[id, "active", true]],
+    );
+    assert.equal(result.hasMore, false);
+    const first = await management.searchGroups(actor, {});
+    assert.equal(first.groups.length, 100);
+    assert.ok(first.cursor);
+    const next = await management.searchGroups(actor, {
+      cursor: first.cursor!,
+    });
+    assert.equal(next.groups.length, 6);
+    assert.equal(
+      (await management.searchGroups(actor, { groupId: id })).groups[0]
+        ?.pendingSetup,
+      true,
+    );
+    change(true, true, 2);
+    assert.equal(
+      (await management.searchGroups(actor, query)).groups.length,
+      0,
+    );
+    change(true, false, 1);
+    assert.equal(
+      (await management.searchGroups(actor, query)).groups.length,
+      0,
+    );
+    change(true, true, 1);
+    const originalAuthority = management.ports.authority;
+    management.ports.authority = async (actor) => ({
+      ...(await originalAuthority(actor)),
+      lineUserId: "U" + "f".repeat(32),
+    });
+    assert.equal(
+      (await management.searchGroups(actor, query)).groups.length,
+      0,
+    );
+    management.ports.authority = originalAuthority;
+    await pool.query(
+      "UPDATE setup_intents SET group_revision=group_revision+1 WHERE id=$1",
+      [intent],
+    );
+    assert.equal(
+      (await management.searchGroups(actor, query)).groups.length,
+      0,
+    );
+    await pool.query(
+      "UPDATE setup_intents SET group_revision=group_revision-1,runtime_generation=runtime_generation+1 WHERE id=$1",
+      [intent],
+    );
+    assert.equal(
+      (await management.searchGroups(actor, query)).groups.length,
+      0,
+    );
+    await pool.query(
+      "UPDATE setup_intents SET runtime_generation=runtime_generation-1 WHERE id=$1",
+      [intent],
+    );
+    await pool.query("UPDATE setup_intents SET expires_at=$2 WHERE id=$1", [
+      intent,
+      now,
+    ]);
+    assert.equal(
+      (await management.searchGroups(actor, query)).groups.length,
+      0,
     );
   },
 );

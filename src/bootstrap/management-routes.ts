@@ -89,19 +89,8 @@ export function managementRoutes(
             return await management.retainedGroups(actor, body);
           if (url === `${prefix}/retained-groups/revalidate`)
             return await management.revalidateRetainedGroup(actor, body);
-          if (url === `${prefix}/groups/search`) {
-            if (
-              Object.keys(body).some((k) => k !== "cursor") ||
-              (body.cursor !== undefined && typeof body.cursor !== "string")
-            )
-              throw Error("invalid_management_request");
-            return {
-              groups: await management.groups(
-                actor,
-                body.cursor as string | undefined,
-              ),
-            };
-          }
+          if (url === `${prefix}/groups/search`)
+            return await management.searchGroups(actor, body);
           if (url === `${prefix}/subjects/search`) {
             if (
               Object.keys(body).some(
@@ -165,7 +154,7 @@ export function managementRoutes(
           if (method === "GET")
             return request.params.id
               ? await management.setup(actor, request.params.id)
-              : { groups: await management.groups(actor) };
+              : await management.searchGroups(actor, {});
           if (method === "PUT") {
             if (
               Object.keys(body).some(
