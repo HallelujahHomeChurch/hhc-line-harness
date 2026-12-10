@@ -27,7 +27,10 @@ export function createServer(options: {
   sourceAccess?: {
     token: string;
     check: (input: unknown) => Promise<unknown>;
-    checkBatch: (input: unknown) => Promise<unknown>;
+    checkBatch: (
+      input: unknown,
+      includeGroupName?: boolean,
+    ) => Promise<unknown>;
     checkRetained?: (input: unknown) => Promise<unknown>;
   };
 }) {
@@ -136,7 +139,11 @@ export function createServer(options: {
     const sourceAccess = options.sourceAccess;
     if (!/^[0-9a-f]{64}$/.test(sourceAccess.token))
       throw new Error("invalid_source_credential");
-    const routes: [string, number, (input: unknown) => Promise<unknown>][] = [
+    const routes: [
+      string,
+      number,
+      (input: unknown, includeGroupName?: boolean) => Promise<unknown>,
+    ][] = [
       ["/priv/source/check", 8192, sourceAccess.check],
       ["/priv/source/check-batch", 65536, sourceAccess.checkBatch],
     ];
@@ -164,7 +171,11 @@ export function createServer(options: {
           return reply.code(400).send({ error: "invalid_source_request" });
         }
         try {
-          return await check(input);
+          return await check(
+            input,
+            path === "/priv/source/check-batch" &&
+              request.headers["x-hhc-source-group-name"] === "1",
+          );
         } catch (error) {
           if (
             error instanceof Error &&

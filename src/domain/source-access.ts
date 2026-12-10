@@ -1,12 +1,14 @@
 import type { Store } from "../persistence/store.ts";
 import { object } from "./events.ts";
 interface Decision {
+  sourceGroupName?: string;
   version: 1;
   state: "active" | "paused" | "revoked" | "expired";
   policyRevision: number;
   revocationRevision: number;
 }
 interface AccessRow {
+  group_display_name: string | null;
   runtime_mode: string;
   asset_source_revision: string | null;
   published_at: Date | null;
@@ -103,7 +105,7 @@ export class SourceAccess {
       })
     ).decisions[0]!.decision;
   }
-  async checkBatch(input: unknown) {
+  async checkBatch(input: unknown, includeGroupName = false) {
     const batch = object(input);
     if (
       batch.version !== 1 ||
@@ -124,7 +126,7 @@ export class SourceAccess {
     });
     const { rows } = await this.store.pool.query<AccessRow>(
       `
-    SELECT s.*,r.mode AS runtime_mode,g.state AS group_state,g.revision AS policy_revision,g.revocation_revision,g.collection_id,g.sharing_enabled,g.acl_revision,g.binding_generation,
+    SELECT s.*,r.mode AS runtime_mode,g.display_name AS group_display_name,g.state AS group_state,g.revision AS policy_revision,g.revocation_revision,g.collection_id,g.sharing_enabled,g.acl_revision,g.binding_generation,
       p.id AS publication_id,p.source_revision AS publication_source_revision,p.acl_revision AS publication_acl_revision,p.binding_generation AS publication_binding_generation,p.state AS publication_state,p.item_id AS publication_item_id
     FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY q(request,ordinal)
     CROSS JOIN runtime_state r
@@ -140,10 +142,20 @@ export class SourceAccess {
     if (rows.length !== requests.length) throw new Error("source_unavailable");
     return {
       version: 1,
-      decisions: requests.map((v, i) => ({
-        id: v.id,
-        decision: this.evaluate(v.r, v.source, rows[i]!),
-      })),
+      decisions: requests.map((v, i) => {
+        const row = rows[i]!;
+        const decision = this.evaluate(v.r, v.source, row);
+        if (
+          includeGroupName &&
+          !v.source &&
+          v.r.mode === "control" &&
+          decision.state === "active" &&
+          row.group_display_name
+        ) {
+          decision.sourceGroupName = row.group_display_name;
+        }
+        return { id: v.id, decision };
+      }),
     };
   }
   private evaluate(

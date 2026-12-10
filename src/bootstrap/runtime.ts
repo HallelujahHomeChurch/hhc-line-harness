@@ -204,7 +204,8 @@ export function createRuntime(
     sourceAccess: {
       token: config.sourceAccessToken,
       check: (input: unknown) => sourceAccess.check(input),
-      checkBatch: (input: unknown) => sourceAccess.checkBatch(input),
+      checkBatch: (input: unknown, includeGroupName?: boolean) =>
+        sourceAccess.checkBatch(input, includeGroupName),
       checkRetained: (input: unknown) => retainedAccess.checkBatch(input),
     },
     initialize: async () => {
