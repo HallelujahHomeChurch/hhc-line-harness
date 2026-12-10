@@ -251,7 +251,8 @@ export class Management {
   async collectionLabel(id: string) {
     try {
       const folder = await this.registration.approval(id);
-      return folder.name ? { id: folder.id, name: folder.name } : undefined;
+      if (!folder.name) throw Error("dependency_unavailable");
+      return { id: folder.id, name: folder.name };
     } catch (error) {
       if (error instanceof CollectionUnavailableError) return undefined;
       throw error;
@@ -323,10 +324,7 @@ export class Management {
       intent.collection_id &&
       !reserved.has(intent.collection_id)
     ) {
-      // An unavailable former destination must not prevent choosing a replacement.
-      selectedCollection = await this.collectionLabel(
-        intent.collection_id,
-      ).catch(() => undefined);
+      selectedCollection = await this.collectionLabel(intent.collection_id);
     }
     return {
       ...page,
@@ -528,6 +526,7 @@ export class Management {
       return {
         id,
         state: "binding_required",
+        bookingOnly: intent.booking_only,
         expiresAt: intent.expires_at.toISOString(),
       };
     if (!a.allowed || a.actorUserId !== actor) throw Error("admin_required");

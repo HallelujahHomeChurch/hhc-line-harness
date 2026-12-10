@@ -982,6 +982,29 @@ test(
       hasMore: true,
       cursor: "next",
     });
+    const { AssetClient } = await import("../src/providers/asset.ts");
+    for (const status of [403, 503, 404]) {
+      const client = new AssetClient(
+        "https://asset.invalid",
+        "fixture",
+        async () => Response.json({ error: { code: "OTHER" } }, { status }),
+      );
+      registration.ports.collection = (folder) => client.collection(folder);
+      await assert.rejects(management.collections(actor, "", id), {
+        message: "dependency_unavailable",
+        status,
+      });
+    }
+    registration.ports.collection = async (id) => ({
+      id,
+      aclRevision: 1,
+      bindingGeneration: 1,
+      audience: [],
+    });
+    await assert.rejects(
+      management.collections(actor, "", id),
+      /dependency_unavailable/,
+    );
     await assert.rejects(
       management.collections(actor, "", id, own),
       /invalid_management_request/,
@@ -1056,5 +1079,46 @@ test(
         .rows[0].collection_id,
       old,
     );
+  },
+);
+
+test(
+  "unbound setup response identifies the binding bot without exposing group details",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const { pool, registration, management, change } = await fixture(t);
+    const id = await registration.begin(group, line);
+    const intent = await registration.read(id, line);
+    const { default: Fastify } = await import("fastify");
+    const { managementRoutes } =
+      await import("../src/bootstrap/management-routes.ts");
+    const app = Fastify();
+    const credential = "a".repeat(64);
+    managementRoutes(app, management, credential);
+    t.after(() => app.close());
+    change(true, false, 2);
+    for (const bookingOnly of [true, false]) {
+      await pool.query("UPDATE groups SET booking_only=$1 WHERE id=$2", [
+        bookingOnly,
+        intent.group_id,
+      ]);
+      const response = await app.inject({
+        method: "GET",
+        url: `/api/line/harness/admin/setups/${id}`,
+        headers: {
+          "x-hhc-harness-gateway-token": credential,
+          "x-hhc-principal-type": "user",
+          "x-hhc-auth-provider": "account-api",
+          "x-hhc-user-id": actor,
+        },
+      });
+      assert.equal(response.statusCode, 200);
+      assert.deepEqual(response.json(), {
+        id,
+        state: "binding_required",
+        expiresAt: intent.expires_at.toISOString(),
+        bookingOnly,
+      });
+    }
   },
 );
