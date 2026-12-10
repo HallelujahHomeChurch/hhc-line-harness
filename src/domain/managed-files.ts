@@ -51,6 +51,7 @@ const sourceRows = `
     EXISTS(SELECT 1 FROM setup_intents i WHERE i.group_id=g.id AND i.group_revision=g.revision AND i.state IN ('announcing','unknown')) AS pending,
     p.id AS pub_id,p.state AS pub_state,p.item_id,
     (p.source_revision=s.revision AND p.acl_revision=g.acl_revision AND p.binding_generation=g.binding_generation) AS live_pub,
+    coalesce(idx.state,CASE WHEN index_job.state='failed' THEN 'failed' END) AS index_state,
     c.id AS cleanup_id,
     (s.upload_state='none' AND s.asset_id IS NULL OR coalesce(c.attempts,0)=0)
       AND NOT EXISTS(SELECT 1 FROM orphan_assets o WHERE o.source_id=s.id) AS recoverable_original,
@@ -59,6 +60,9 @@ const sourceRows = `
     j.id AS publish_id,j.state AS publish_state,j.fence AS publish_fence,j.failure_code AS publish_failure,
     j.source_revision=s.revision AND j.runtime_generation=r.generation AS current_publish
   FROM sources s JOIN groups g ON g.id=s.group_id CROSS JOIN runtime_state r
+  LEFT JOIN source_indexes idx ON idx.source_id=s.id AND idx.source_revision=s.revision AND idx.runtime_generation=r.generation
+  LEFT JOIN jobs index_job ON index_job.source_id=s.id AND index_job.kind='index'
+    AND index_job.source_revision=s.revision AND index_job.runtime_generation=r.generation
   LEFT JOIN jobs c ON c.source_id=s.id AND c.kind='cleanup'
   LEFT JOIN jobs d ON d.source_id=s.id AND d.kind='download'
   LEFT JOIN jobs j ON j.source_id=s.id AND j.kind='publish'
@@ -76,7 +80,9 @@ const projection = `
          WHEN source_state='ready' AND original_ready AND pub_state='active' AND item_id IS NOT NULL AND live_pub THEN 'available'
          ELSE 'processing' END AS status
   FROM candidates f`;
-const view = `SELECT v.*, to_char(received AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS stamp FROM classified v`;
+const visibleIndexFailure =
+  "index_state='failed' AND status IN ('available','processing','failed')";
+const view = `SELECT v.*, (${visibleIndexFailure}) AS index_failed, to_char(received AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS stamp FROM classified v`;
 type Row = {
   id: string;
   groupId: string;
@@ -88,6 +94,7 @@ type Row = {
   expires: Date;
   status: z.infer<typeof status>;
   item_id: string | null;
+  index_failed: boolean | null;
   cleanup_id: string | null;
   recoverable_original: boolean;
   source_state: string;
@@ -186,6 +193,7 @@ function file(row: Row, now: Date) {
     receivedAt: row.received.toISOString(),
     expiresAt: row.expires.toISOString(),
     status: row.status,
+    ...(row.index_failed ? { indexStatus: "failed" as const } : {}),
     reason: failureReason(row, now),
     revision,
     canRetry: Boolean(retryJob(row, now)),
@@ -222,7 +230,7 @@ export class ManagedFiles {
         `WITH candidates AS (${sourceRows}
       AND ($3::uuid IS NULL OR g.id=$3) AND ($4::text IS NULL OR s.publication_collection_id=$4)),
       classified AS (${projection}) ${view} WHERE ($5::text IS NULL OR status=$5)
-      AND (NOT $6::boolean OR status='failed' OR (status='expired' AND item_id IS NULL))
+      AND (NOT $6::boolean OR status='failed' OR (${visibleIndexFailure}) OR (status='expired' AND item_id IS NULL AND source_state<>'revoked' AND pub_state IS DISTINCT FROM 'revoked'))
       AND ($7::text IS NULL OR position(lower($7) in lower(name))>0)
       AND ($8::timestamptz IS NULL OR (received,id)<($8::timestamptz,$9::uuid))
       ORDER BY received DESC,id DESC LIMIT 41`,

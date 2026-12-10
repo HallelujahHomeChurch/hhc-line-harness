@@ -1122,3 +1122,103 @@ test(
     }
   },
 );
+
+test(
+  "attention includes current index failures without changing publication access or retry eligibility",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const { management, pool } = await fixture(t);
+    const destination = "index-folder";
+    const g = (
+      await pool.query(
+        "INSERT INTO groups(channel_id,line_group_id,state,active_from,sharing_enabled,collection_id,acl_revision,binding_generation) VALUES('channel',$1,'active',$2,true,$3,1,1) RETURNING id",
+        [group, now, destination],
+      )
+    ).rows[0].id;
+    const id = (
+      await pool.query(
+        "INSERT INTO sources(group_id,message_id,kind,file_name,state,published_at,expires_at,publication_collection_id,publication_acl_revision,publication_binding_generation,asset_id,asset_etag) VALUES($1,'index-file','file','slides.pdf','ready',$2,$2::timestamptz+interval '2160 hours',$3,1,1,'asset','etag') RETURNING id",
+        [g, now, destination],
+      )
+    ).rows[0].id;
+    await pool.query(
+      "INSERT INTO publications(source_id,collection_id,item_id,source_revision,group_revision,acl_revision,binding_generation,state,created_at) VALUES($1,$2,'active-item',1,1,1,1,'active',$3)",
+      [id, destination, now],
+    );
+    await pool.query(
+      "INSERT INTO jobs(source_id,kind,state,runtime_generation,source_revision,created_at) VALUES($1,'index','failed',1,1,$2)",
+      [id, now],
+    );
+    const attention = async () =>
+      (await management.files.search(actor, { attentionOnly: true })).files;
+    const [failed] = await attention();
+    assert.ok(failed);
+    assert.equal(failed.indexStatus, "failed");
+    assert.equal(failed.status, "available");
+    assert.equal(failed.itemId, "active-item");
+    assert.equal(failed.canRemove, true);
+    assert.equal(failed.canRetry, false);
+    await assert.rejects(
+      management.files.mutate(actor, id, "retry", {
+        operationId: "abcde123-1111-4111-8111-111111111111",
+        expectedRevision: failed.revision,
+      }),
+      /management_changed/,
+    );
+    for (const [runtime, revision] of [
+      [2, 1],
+      [1, 2],
+    ]) {
+      await pool.query(
+        "UPDATE jobs SET runtime_generation=$2,source_revision=$3 WHERE source_id=$1",
+        [id, runtime, revision],
+      );
+      assert.deepEqual(await attention(), []);
+    }
+    await pool.query(
+      "UPDATE jobs SET state='completed',runtime_generation=1,source_revision=1 WHERE source_id=$1",
+      [id],
+    );
+    await pool.query(
+      "INSERT INTO source_indexes(source_id,source_revision,runtime_generation,extractor_version,state,code,terms,indexed_at) VALUES($1,1,1,'v1','failed','internal_failure',ARRAY[]::text[],$2)",
+      [id, now],
+    );
+    assert.equal((await attention())[0]?.indexStatus, "failed");
+    for (const [runtime, revision] of [
+      [2, 1],
+      [1, 2],
+    ]) {
+      await pool.query(
+        "UPDATE source_indexes SET runtime_generation=$2,source_revision=$3 WHERE source_id=$1",
+        [id, runtime, revision],
+      );
+      assert.deepEqual(await attention(), []);
+    }
+    await pool.query(
+      "UPDATE source_indexes SET runtime_generation=1,source_revision=1 WHERE source_id=$1",
+      [id],
+    );
+    await pool.query("UPDATE jobs SET state='failed' WHERE source_id=$1", [id]);
+    await pool.query(
+      "UPDATE source_indexes SET state='ready' WHERE source_id=$1",
+      [id],
+    );
+    assert.deepEqual(await attention(), []);
+    await pool.query(
+      "UPDATE source_indexes SET state='failed' WHERE source_id=$1",
+      [id],
+    );
+    await pool.query("UPDATE groups SET state='paused' WHERE id=$1", [g]);
+    assert.deepEqual(await attention(), []);
+    await pool.query("UPDATE groups SET state='active' WHERE id=$1", [g]);
+    await pool.query(
+      "UPDATE publications SET state='revoked' WHERE source_id=$1",
+      [id],
+    );
+    assert.deepEqual(await attention(), []);
+    await pool.query("UPDATE groups SET state='deleting' WHERE id=$1", [g]);
+    assert.deepEqual(await attention(), []);
+    const [removed] = (await management.files.search(actor, {})).files;
+    assert.ok(removed && !("indexStatus" in removed));
+  },
+);
