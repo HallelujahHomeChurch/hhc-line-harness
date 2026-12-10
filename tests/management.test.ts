@@ -1222,3 +1222,69 @@ test(
     assert.ok(removed && !("indexStatus" in removed));
   },
 );
+
+test(
+  "group readers response identifies the ACL destination during rebinding",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const { pool, registration, management } = await fixture(t);
+    const id = (
+      await pool.query(
+        "INSERT INTO groups(channel_id,line_group_id,state,active_from,sharing_enabled,collection_id,acl_revision,binding_generation) VALUES('channel',$1,'active',$2,true,'folder-a',1,1) RETURNING id",
+        [group, now],
+      )
+    ).rows[0].id;
+    registration.ports.collection = async (folder) => {
+      const subject = folder === "folder-a" ? "reader-a" : "reader-b";
+      return {
+        id: folder,
+        bindingGeneration: 1,
+        aclRevision: 1,
+        audience: [subject],
+        readers: [{ id: folder + "-acl", type: "role", subjectId: subject }],
+      };
+    };
+    registration.ports.subject = async (_actor, type, subject) => {
+      if (subject === "reader-a")
+        await pool.query(
+          "UPDATE groups SET collection_id='folder-b', revision=revision+1 WHERE id=$1",
+          [id],
+        );
+      return { id: subject, type, label: subject };
+    };
+    const { default: Fastify } = await import("fastify");
+    const { managementRoutes } =
+      await import("../src/bootstrap/management-routes.ts");
+    const app = Fastify();
+    const token = "a".repeat(64);
+    managementRoutes(app, management, token);
+    t.after(() => app.close());
+    for (const [folder, reader] of [
+      ["folder-a", "reader-a"],
+      ["folder-b", "reader-b"],
+    ] as const) {
+      const res = await app.inject({
+        method: "GET",
+        url: `/api/line/harness/admin/groups/${id}/readers`,
+        headers: {
+          "x-hhc-harness-gateway-token": token,
+          "x-hhc-user-id": actor,
+          "x-hhc-principal-type": "user",
+          "x-hhc-auth-provider": "account-api",
+        },
+      });
+      assert.equal(res.statusCode, 200);
+      assert.deepEqual(res.json(), {
+        collectionId: folder,
+        readers: [
+          {
+            id: folder + "-acl",
+            type: "role",
+            subjectId: reader,
+            label: reader,
+          },
+        ],
+      });
+    }
+  },
+);

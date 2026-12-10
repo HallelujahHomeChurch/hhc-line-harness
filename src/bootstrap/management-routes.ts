@@ -141,7 +141,10 @@ export function managementRoutes(
               actor,
               request.params.id!,
             );
-            return { readers: collection.readers ?? [] };
+            return {
+              collectionId: collection.id,
+              readers: collection.readers ?? [],
+            };
           }
           if (url.endsWith("/revoke-preview")) {
             if (

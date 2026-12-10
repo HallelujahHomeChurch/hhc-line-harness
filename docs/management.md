@@ -37,3 +37,5 @@ Group lookup uses POST `/groups/search` with optional `groupId`, `collectionId`,
 
 
 POST `/collections/search` lists the ordinary folder directory by cursor. For a setup picker, pass the current `setupId` with each page request. Each page omits live reservations belonging to another group and includes `selectedCollection: {id,name}` when the saved folder still resolves, even if it is outside that page. Follow the continuation cursor when `hasMore` is true, including after an empty filtered page. Saving the selection revalidates the folder and atomically claims the reservation. For an individual folder label outside setup, pass `collectionId` alone to return a single matching entry or an empty page.
+
+GET `/groups/:id/readers` returns `collectionId` and `readers` from the same Asset collection snapshot. A folder view must match the returned ID to its selected folder before displaying that audience.
