@@ -274,7 +274,7 @@ async function settleJobs(store: Store): Promise<void> {
       await c.query(
         `INSERT INTO jobs(source_id,kind,runtime_generation,source_revision,created_at,available_at)
       SELECT s.id,'cleanup',$1,s.revision,$2,$2 FROM sources s JOIN groups g ON g.id=s.group_id
-      WHERE g.channel_id=$3 AND s.state='failed' AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.source_id=s.id AND j.kind='cleanup') ORDER BY s.id LIMIT 50
+      WHERE g.channel_id=$3 AND s.state='failed' AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.source_id=s.id AND j.kind='cleanup') ORDER BY s.id LIMIT 50 FOR UPDATE OF s SKIP LOCKED
       ON CONFLICT DO NOTHING RETURNING id`,
         [runtime.generation, store.now(), store.channelId],
       )

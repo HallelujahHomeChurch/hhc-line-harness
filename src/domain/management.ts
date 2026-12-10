@@ -1,3 +1,4 @@
+import { ManagedFiles } from "./managed-files.ts";
 import { z } from "zod";
 import type { Pool, PoolClient } from "pg";
 import { isAssetId } from "./asset-id.ts";
@@ -26,6 +27,7 @@ const retainedRequest = z
 export class Management {
   readonly store: Store;
   readonly registration: Registration;
+  readonly files: ManagedFiles;
   readonly ports: {
     authority: (userId: string) => Promise<AdminAuthority>;
     collections?: (cursor: string) => Promise<{
@@ -64,6 +66,7 @@ export class Management {
     this.store = store;
     this.registration = registration;
     this.ports = ports;
+    this.files = new ManagedFiles(store, (actor) => this.admin(actor));
   }
   async admin(actor: string) {
     if (!uuid(actor)) throw Error("admin_required");

@@ -75,7 +75,11 @@ export function createRuntime(
     fetcher,
   );
   const asset = new AssetClient(config.assetOrigin, config.assetToken, fetcher);
-  const line = new LineClient(config.lineAccessToken, fetcher);
+  const line = new LineClient(
+    config.lineAccessToken,
+    fetcher,
+    config.adminOrigin,
+  );
   const registration = new Registration(store, {
     subject: (actor, type, id) => account.subject(actor, type, id),
     addReader: (collection, subject, expected, operation, actor) =>

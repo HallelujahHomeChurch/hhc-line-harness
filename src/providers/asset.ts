@@ -183,6 +183,9 @@ export class AssetClient {
     if (readers.length > 128) throw new Error("dependency_unavailable");
     return {
       id,
+      ...(typeof c.name === "string" && c.name.trim() && c.name.length <= 255
+        ? { name: c.name }
+        : {}),
       aclRevision: Number(c.aclRevision),
       bindingGeneration: Number(c.bindingGeneration),
       audience,

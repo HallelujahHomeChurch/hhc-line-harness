@@ -809,27 +809,53 @@ export class Interactions {
           text = preview.text;
           actions = [
             {
-              label: "確認並啟用",
+              label: setup.booking_only ? "確認並啟用" : "確認並公告",
+              ...(!setup.booking_only ? { setupCard: true as const } : {}),
               data: `setup:confirm:${intent}:${preview.token}`,
             },
           ];
         } else {
-          text = `設定此群組：${this.ports.adminOrigin}/line-harness#intent=${intent}\n儲存後回本群組 @小哈 設定，即可確認啟用。`;
+          const uri = this.ports.adminOrigin + "/line-harness#intent=" + intent;
+          if (setup.booking_only) {
+            text = `設定此群組：${uri}\n儲存後回本群組 @小哈 設定，即可確認啟用。`;
+          } else {
+            text = `開啟後台設定：${uri}\n儲存後回到本群組的這則訊息，點「查看最新設定」；也可輸入 @小哈 設定。`;
+            actions = [
+              { label: "開啟後台設定", uri, setupCard: true },
+              {
+                label: "查看最新設定",
+                data: "setup:preview:" + intent,
+                setupCard: true,
+              },
+            ];
+          }
         }
       } else if (row.kind === "preview") {
-        const preview = await this.registration.preview(
+        const intent = await this.registration.read(
           payload.intent!,
           row.actor_id,
-          row.scope_id,
-          row,
         );
-        text = preview.text;
-        actions = [
-          {
-            label: "確認並公告",
-            data: `setup:confirm:${payload.intent}:${preview.token}`,
-          },
-        ];
+        if (intent.line_group_id !== row.scope_id)
+          throw Error("setup_expired_or_changed");
+        if (intent.state === "bootstrap") {
+          text =
+            "尚未儲存設定。請先開啟後台，儲存資料夾與讀者，再回到原群組查看最新設定。";
+        } else {
+          const preview = await this.registration.preview(
+            payload.intent!,
+            row.actor_id,
+            row.scope_id,
+            row,
+          );
+          text = preview.text;
+          actions = [
+            {
+              label: "確認並公告",
+              ...(!row.booking_only ? { setupCard: true as const } : {}),
+              data: `setup:confirm:${payload.intent}:${preview.token}`,
+            },
+          ];
+        }
       } else if (row.kind === "confirm") {
         if (!row.delivery_id) throw new Error("reply_expired");
         await this.registration.confirm(

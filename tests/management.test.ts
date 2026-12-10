@@ -592,3 +592,186 @@ for (const inFlight of [false, true]) {
     },
   );
 }
+
+test(
+  "file management includes failed originals, retries once and unshares only the approved publication",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const { pool, management, change } = await fixture(t);
+    const destination = "room-test";
+    const g = (
+      await pool.query(
+        "INSERT INTO groups(channel_id,line_group_id,state,active_from,sharing_enabled,collection_id,acl_revision,binding_generation) VALUES('channel',$1,'active',$2,true,$3,1,1) RETURNING id",
+        [group, now, destination],
+      )
+    ).rows[0].id;
+    const add = async (
+      message: string,
+      state: string,
+      collection: string | null = destination,
+    ) =>
+      (
+        await pool.query(
+          "INSERT INTO sources(group_id,message_id,kind,file_name,state,published_at,expires_at,publication_collection_id,publication_acl_revision,publication_binding_generation) VALUES($1,$2,'file','slides.pdf',$3,$4,$4::timestamptz+interval '2160 hours',$5,1,1) RETURNING id",
+          [g, message, state, now, collection],
+        )
+      ).rows[0].id;
+    const failed = await add("one", "failed"),
+      active = await add("two", "ready"),
+      other = await add("three", "ready");
+    await add("private", "ready", null);
+    await pool.query(
+      "INSERT INTO jobs(source_id,kind,state,runtime_generation,source_revision,created_at,deadline,attempts,failure_code) VALUES($1,'download','failed',1,1,$2,$2::timestamptz+interval '10 minutes',5,'dependency_unavailable')",
+      [failed, now],
+    );
+    await pool.query(
+      "UPDATE sources SET asset_id=id::text,asset_etag='etag' WHERE id=ANY($1::uuid[])",
+      [[active, other]],
+    );
+    for (const s of [active, other])
+      await pool.query(
+        "INSERT INTO publications(source_id,collection_id,item_id,source_revision,group_revision,acl_revision,binding_generation,state,created_at) VALUES($1::uuid,$2,$1::uuid::text,1,1,1,1,'active',$3)",
+        [s, destination, now],
+      );
+    const { files } = await management.files.search(actor, {
+      query: "slides.pdf",
+    });
+    assert.equal(files.length, 3);
+    const a = files.find((f) => f.id === failed)!,
+      b = files.find((f) => f.id === active)!;
+    assert.equal(a.canRetry, true);
+    assert.equal(b.canRemove, true);
+    assert.deepEqual(
+      (await management.files.search(actor, { attentionOnly: true })).files.map(
+        (f) => f.id,
+      ),
+      [failed],
+    );
+    const retry = {
+      operationId: "11111111-1111-4111-8111-111111111113",
+      expectedRevision: a.revision,
+    };
+    await Promise.all([
+      management.files.mutate(actor, failed, "retry", retry),
+      management.files.mutate(actor, failed, "retry", retry),
+    ]);
+    assert.equal(
+      (await pool.query("SELECT state FROM sources WHERE id=$1", [failed]))
+        .rows[0].state,
+      "queued",
+    );
+    await assert.rejects(
+      management.files.mutate(actor, failed, "retry", {
+        ...retry,
+        operationId: "11111111-1111-4111-8111-111111111116",
+      }),
+      /management_changed/,
+    );
+    const remove = {
+      operationId: "11111111-1111-4111-8111-111111111114",
+      expectedRevision: b.revision,
+    };
+    await management.files.mutate(actor, active, "remove", remove);
+    await management.files.mutate(actor, active, "remove", remove);
+    assert.equal(
+      (
+        await pool.query("SELECT state FROM publications WHERE source_id=$1", [
+          active,
+        ])
+      ).rows[0].state,
+      "revoked",
+    );
+    assert.equal(
+      (await pool.query("SELECT state FROM sources WHERE id=$1", [active]))
+        .rows[0].state,
+      "ready",
+    );
+    assert.equal(
+      (
+        await pool.query("SELECT state FROM publications WHERE source_id=$1", [
+          other,
+        ])
+      ).rows[0].state,
+      "active",
+    );
+    assert.deepEqual(
+      (
+        await pool.query("SELECT action FROM audit_outbox ORDER BY action")
+      ).rows.map((r) => r.action),
+      ["line.source.retry", "line.source.unshare"],
+    );
+    change(false, false, 2);
+    await assert.rejects(management.files.search(actor, {}), /admin_required/);
+    await assert.rejects(
+      management.files.mutate(actor, active, "remove", remove),
+      /admin_required/,
+    );
+  },
+);
+
+test(
+  "file pagination is stable across equal receipt times, redacts expired names, and rejects stale or unsafe retries",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const { pool, management } = await fixture(t);
+    const g = (
+      await pool.query(
+        "INSERT INTO groups(channel_id,line_group_id,state,active_from,sharing_enabled,collection_id,acl_revision,binding_generation) VALUES('channel',$1,'active',$2,true,'folder_a',1,1) RETURNING id",
+        [group, now],
+      )
+    ).rows[0].id;
+    await pool.query(
+      "INSERT INTO sources(group_id,message_id,kind,state,file_name,published_at,expires_at,publication_collection_id,publication_acl_revision,publication_binding_generation) SELECT $1,n::text,'file','queued','same.pdf',$2,$2::timestamptz+interval '2160 hours','folder_a',1,1 FROM generate_series(1,42) n",
+      [g, now],
+    );
+    const filters = { groupId: g, collectionId: "folder_a", query: "same" };
+    const first = await management.files.search(actor, filters);
+    const second = await management.files.search(actor, {
+      ...filters,
+      cursor: first.cursor,
+    });
+    assert.equal(first.files.length, 40);
+    assert.equal(second.files.length, 2);
+    assert.equal(
+      new Set([...first.files, ...second.files].map((f) => f.id)).size,
+      42,
+    );
+    const id = first.files[0]!.id;
+    await pool.query(
+      "UPDATE sources SET state='failed',upload_state='intent' WHERE id=$1",
+      [id],
+    );
+    await pool.query(
+      "INSERT INTO jobs(source_id,kind,state,runtime_generation,source_revision,created_at,attempts,failure_code) VALUES($1,'download','failed',1,1,$2,5,'dependency_unavailable'),($1,'cleanup','leased',1,1,$2,1,NULL)",
+      [id, now],
+    );
+    let row = (await management.files.search(actor, { status: "failed" }))
+      .files[0]!;
+    assert.equal(row.canRetry, false);
+    await assert.rejects(
+      management.files.mutate(actor, id, "retry", {
+        operationId: "55d9a2df-0075-4cfb-ba9d-9eee9892f3aa",
+        expectedRevision: row.revision,
+      }),
+      /management_changed/,
+    );
+    await pool.query("UPDATE sources SET state='expired' WHERE id=$1", [id]);
+    row = (await management.files.search(actor, { attentionOnly: true }))
+      .files[0]!;
+    assert.equal(row.name, "附件");
+    assert.equal(row.itemId, null);
+    assert.equal(
+      (
+        await management.files.search(actor, {
+          status: "expired",
+          query: "same.pdf",
+        })
+      ).files.length,
+      0,
+    );
+    await assert.rejects(
+      management.files.search(actor, { cursor: "bad" }),
+      /invalid_management_request/,
+    );
+  },
+);

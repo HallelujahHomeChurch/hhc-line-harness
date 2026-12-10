@@ -11,6 +11,9 @@ export function managementRoutes(
     throw Error("invalid_management_credential");
   const prefix = "/api/line/harness/admin";
   const routes = [
+    ["POST", `${prefix}/files/search`],
+    ["POST", `${prefix}/files/:id/retry`],
+    ["POST", `${prefix}/files/:id/remove`],
     ["GET", `${prefix}/groups`],
     ["POST", `${prefix}/groups/search`],
     ["POST", `${prefix}/groups/:id/setup`],
@@ -57,6 +60,18 @@ export function managementRoutes(
               .send({ error: "invalid_management_request" });
           }
         try {
+          if (url === `${prefix}/files/search`)
+            return await management.files.search(actor, body);
+          if (
+            url === `${prefix}/files/:id/retry` ||
+            url === `${prefix}/files/:id/remove`
+          )
+            return await management.files.mutate(
+              actor,
+              request.params.id!,
+              url.endsWith("/retry") ? "retry" : "remove",
+              body,
+            );
           if (url === `${prefix}/groups/:id/setup`) {
             if (Object.keys(body).length)
               throw Error("invalid_management_request");

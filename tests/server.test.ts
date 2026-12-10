@@ -248,6 +248,14 @@ test("management requires verified Gateway user, ignores no identity input and r
   const { Management } = await import("../src/domain/management.ts");
   let actor = "";
   const service = {
+    files: {
+      search: async (id: string) => ({ actor: id }),
+      mutate: async (id: string, source: string, action: string) => ({
+        actor: id,
+        source,
+        action,
+      }),
+    },
     groups: async (id: string) => {
       actor = id;
       return [];
@@ -292,6 +300,21 @@ test("management requires verified Gateway user, ignores no identity input and r
     ).statusCode,
     200,
   );
+  for (const path of [
+    "files/search",
+    "files/source/retry",
+    "files/source/remove",
+  ]) {
+    const request = {
+      method: "POST" as const,
+      url: "/api/line/harness/admin/" + path,
+      payload: {},
+    };
+    assert.equal((await app.inject(request)).statusCode, 403);
+    const result = await app.inject({ ...request, headers });
+    assert.equal(result.statusCode, 200);
+    assert.equal(result.json().actor, headers["x-hhc-user-id"]);
+  }
   assert.equal(actor, headers["x-hhc-user-id"]);
   for (const [payload, status] of [
     [{}, 200],

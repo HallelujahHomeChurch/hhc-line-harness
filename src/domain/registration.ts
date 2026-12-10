@@ -12,6 +12,7 @@ export interface AdminAuthority {
   adminAuthorizationRevision?: number;
 }
 export interface CollectionApproval {
+  name?: string;
   id: string;
   aclRevision: number;
   bindingGeneration: number;
@@ -43,6 +44,7 @@ export interface RegistrationPorts {
   send: (token: string, text: string) => Promise<void>;
 }
 interface Intent {
+  group_name?: string;
   id: string;
   group_id: string;
   booking_only: boolean;
@@ -192,7 +194,7 @@ export class Registration {
     if (!uuid(id)) conflict();
     const row = (
       await this.store.pool.query<Intent>(
-        "SELECT i.*,g.line_group_id,g.booking_only FROM setup_intents i JOIN groups g ON g.id=i.group_id WHERE i.id=$1 AND g.channel_id=$2",
+        "SELECT i.*,g.line_group_id,g.booking_only,g.display_name AS group_name FROM setup_intents i JOIN groups g ON g.id=i.group_id WHERE i.id=$1 AND g.channel_id=$2",
         [id, this.store.channelId],
       )
     ).rows[0];
@@ -468,7 +470,12 @@ export class Registration {
       intent.account_actor_id,
       intent.audience ?? [],
     );
+    const folder =
+      intent.sharing_enabled && intent.collection_id
+        ? await this.approval(intent.collection_id)
+        : null;
     const text = `群組啟用確認
+• 來源群組：${intent.group_name ?? "本群組"}。${folder ? `同步資料夾：${folder.name ?? folder.id}。` : ""}
 • 收錄全體成員的新訊息與附件，保存 90 天；現在與未來成員均可查詢。
 • 附件不掃描病毒、不轉檔；不辨識圖片或影音，只讀 PDF 內嵌文字與試算表值。查詢可能交由 OpenAI／Azure 處理。
 • ${intent.sharing_enabled ? `Presenter 分享對象：${audience.join("、") || "尚無讀者"}；角色成員變更會影響存取。切換資料夾不搬移舊素材。` : "不分享至 Presenter。"}${intent.add_reader ? `確認後新增讀取權限：${intent.add_reader.label}。` : ""}
