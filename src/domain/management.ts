@@ -244,11 +244,92 @@ export class Management {
       };
     });
   }
-  async collections(actor: string, cursor = "") {
-    await this.admin(actor);
-    if (cursor.length > 1024 || !this.ports.collections)
+  async collectionLabel(id: string) {
+    try {
+      const folder = await this.registration.approval(id);
+      return folder.name ? { id: folder.id, name: folder.name } : undefined;
+    } catch (error) {
+      if (error instanceof Error && "status" in error && error.status === 404)
+        return undefined;
+      throw error;
+    }
+  }
+  async collections(
+    actor: string,
+    cursor = "",
+    setupId?: string,
+    collectionId?: string,
+  ) {
+    const auth = await this.admin(actor);
+    if (
+      cursor.length > 1024 ||
+      (setupId !== undefined && !uuid(setupId)) ||
+      (collectionId !== undefined &&
+        (!isAssetId(collectionId) || setupId !== undefined || cursor))
+    )
       throw Error("invalid_management_request");
-    return this.ports.collections(cursor);
+    if (collectionId) {
+      const folder = await this.collectionLabel(collectionId);
+      return { collections: folder ? [folder] : [], hasMore: false };
+    }
+    if (!this.ports.collections) throw Error("management_unavailable");
+    if (!setupId) return this.ports.collections(cursor);
+    if (
+      !auth.bound ||
+      !/^U[0-9a-f]{32}$/.test(auth.lineUserId ?? "") ||
+      !Number.isSafeInteger(auth.bindingGeneration) ||
+      Number(auth.bindingGeneration) <= 0
+    )
+      throw Error("admin_binding_required");
+    const intent = (
+      await this.store.pool.query<{
+        group_id: string;
+        collection_id: string | null;
+      }>(
+        `SELECT i.group_id,i.collection_id FROM setup_intents i JOIN groups g ON g.id=i.group_id CROSS JOIN runtime_state rt
+       WHERE i.id=$1 AND g.channel_id=$2 AND i.line_actor_id=$3 AND i.expires_at>$4 AND i.group_revision=g.revision
+       AND rt.mode='open' AND i.runtime_generation=rt.generation AND NOT g.booking_only AND g.state NOT IN ('deleted','deleting','left')
+       AND (i.state='bootstrap' OR (i.state IN ('draft','preview') AND i.account_actor_id=$5 AND i.account_binding_generation=$6 AND i.admin_authorization_revision=$7))`,
+        [
+          setupId,
+          this.store.channelId,
+          auth.lineUserId,
+          this.store.now(),
+          actor,
+          auth.bindingGeneration,
+          auth.adminAuthorizationRevision,
+        ],
+      )
+    ).rows[0];
+    if (!intent) throw Error("setup_expired_or_changed");
+    const page = await this.ports.collections(cursor);
+    const ids = page.collections.map((folder) => folder.id);
+    if (intent.collection_id) ids.push(intent.collection_id);
+    const reserved = await this.registration.reservedByOtherGroups(
+      intent.group_id,
+      ids,
+    );
+    const collections = page.collections.filter(
+      (folder) => !reserved.has(folder.id),
+    );
+    let selectedCollection = collections.find(
+      (folder) => folder.id === intent.collection_id,
+    );
+    if (
+      !selectedCollection &&
+      intent.collection_id &&
+      !reserved.has(intent.collection_id)
+    ) {
+      // An unavailable former destination must not prevent choosing a replacement.
+      selectedCollection = await this.collectionLabel(
+        intent.collection_id,
+      ).catch(() => undefined);
+    }
+    return {
+      ...page,
+      collections,
+      ...(selectedCollection ? { selectedCollection } : {}),
+    };
   }
   async subjects(
     actor: string,

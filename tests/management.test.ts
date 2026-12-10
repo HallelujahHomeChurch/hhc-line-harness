@@ -906,3 +906,92 @@ test(
     );
   },
 );
+
+test(
+  "setup collection pages respect live reservations and include the selected name across pages",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const { management, registration, change, pool } = await fixture(t);
+    const own = "a".repeat(32),
+      other = "b".repeat(32),
+      free = "c".repeat(32);
+    registration.ports.collection = async (id) => ({
+      id,
+      name: id === own ? "已選資料夾" : "其他資料夾",
+      aclRevision: 1,
+      bindingGeneration: 1,
+      audience: [],
+    });
+    const id = await registration.begin(group, line);
+    await registration.configure(id, line, {
+      sharing: true,
+      collectionId: own,
+    });
+    const otherSetup = await registration.begin("C" + "d".repeat(32), line);
+    await registration.configure(otherSetup, line, {
+      sharing: true,
+      collectionId: other,
+    });
+    const choices = [
+      { id: other, name: "其他資料夾" },
+      { id: free, name: "可選資料夾" },
+    ];
+    management.ports.collections = async (cursor) => ({
+      collections: cursor ? [{ id: own, name: "已選資料夾" }] : choices,
+      hasMore: !cursor,
+      ...(!cursor ? { cursor: "next" } : {}),
+    });
+    assert.deepEqual(await management.collections(actor, "", id), {
+      collections: [choices[1]],
+      selectedCollection: { id: own, name: "已選資料夾" },
+      hasMore: true,
+      cursor: "next",
+    });
+    assert.equal(
+      (await management.collections(actor, "next", id)).collections.length,
+      1,
+    );
+    assert.deepEqual(
+      (await management.collections(actor)).collections,
+      choices,
+    );
+    assert.deepEqual(
+      (await management.collections(actor, "", undefined, own)).collections,
+      [{ id: own, name: "已選資料夾" }],
+    );
+    await pool.query("UPDATE setup_intents SET expires_at=$2 WHERE id=$1", [
+      otherSetup,
+      new Date(now.getTime() - 1),
+    ]);
+    assert.deepEqual(
+      (await management.collections(actor, "", id)).collections,
+      choices,
+    );
+    registration.ports.collection = async () => {
+      throw Object.assign(Error("dependency_unavailable"), { status: 404 });
+    };
+    assert.deepEqual(await management.collections(actor, "", undefined, own), {
+      collections: [],
+      hasMore: false,
+    });
+    assert.deepEqual(await management.collections(actor, "", id), {
+      collections: choices,
+      hasMore: true,
+      cursor: "next",
+    });
+    await assert.rejects(
+      management.collections(actor, "", id, own),
+      /invalid_management_request/,
+    );
+    change(true, false, 1);
+    await assert.rejects(
+      management.collections(actor, "", id),
+      /admin_binding_required/,
+    );
+    change(true, true, 2);
+    await assert.rejects(
+      management.collections(actor, "", id),
+      /setup_expired_or_changed/,
+    );
+  },
+);

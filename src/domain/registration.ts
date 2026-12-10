@@ -83,6 +83,12 @@ const uuid = (value: string) =>
 function conflict(): never {
   throw new Error("setup_expired_or_changed");
 }
+const reservationIsUnused = `NOT EXISTS(SELECT 1 FROM groups g WHERE g.id=r.group_id AND g.collection_id=r.collection_id)
+      AND NOT EXISTS(SELECT 1 FROM setup_intents i JOIN groups g ON g.id=i.group_id CROSS JOIN runtime_state rt WHERE i.group_id=r.group_id AND i.collection_id=r.collection_id AND
+        (i.state IN ('announcing','unknown','active') OR i.expires_at>$2 AND i.group_revision=g.revision AND i.runtime_generation=rt.generation))
+      AND NOT EXISTS(SELECT 1 FROM publications p WHERE p.collection_id=r.collection_id AND p.removed_at IS NULL)
+      AND NOT EXISTS(SELECT 1 FROM sources s WHERE s.group_id=r.group_id AND s.publication_collection_id=r.collection_id)`;
+
 export class Registration {
   readonly store: Store;
   readonly ports: RegistrationPorts;
@@ -317,6 +323,14 @@ export class Registration {
       conflict();
     return row;
   }
+  async reservedByOtherGroups(groupId: string, ids: string[]) {
+    const result = await this.store.pool.query<{ collection_id: string }>(
+      `SELECT r.collection_id FROM collection_reservations r
+       WHERE r.collection_id=ANY($1::text[]) AND r.group_id<>$3 AND NOT (${reservationIsUnused})`,
+      [ids, this.store.now(), groupId],
+    );
+    return new Set(result.rows.map((row) => row.collection_id));
+  }
   async reservationLock(c: PoolClient, collectionId: string) {
     // Serialize reclamation with draft changes and the start of external effects.
     await c.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
@@ -324,11 +338,7 @@ export class Registration {
     ]);
     await c.query(
       `DELETE FROM collection_reservations r WHERE r.collection_id=$1
-      AND NOT EXISTS(SELECT 1 FROM groups g WHERE g.id=r.group_id AND g.collection_id=r.collection_id)
-      AND NOT EXISTS(SELECT 1 FROM setup_intents i JOIN groups g ON g.id=i.group_id CROSS JOIN runtime_state rt WHERE i.group_id=r.group_id AND i.collection_id=r.collection_id AND
-        (i.state IN ('announcing','unknown','active') OR i.expires_at>$2 AND i.group_revision=g.revision AND i.runtime_generation=rt.generation))
-      AND NOT EXISTS(SELECT 1 FROM publications p WHERE p.collection_id=r.collection_id AND p.removed_at IS NULL)
-      AND NOT EXISTS(SELECT 1 FROM sources s WHERE s.group_id=r.group_id AND s.publication_collection_id=r.collection_id)`,
+      AND ${reservationIsUnused}`,
       [collectionId, this.store.now()],
     );
   }
@@ -385,13 +395,17 @@ export class Registration {
       )
         conflict();
     }
-    await this.notice({
-      ...intent,
-      account_actor_id: a.actorUserId,
-      sharing_enabled: config.sharing,
-      audience: collection?.audience ?? [],
-      add_reader: reader,
-    });
+    await this.notice(
+      {
+        ...intent,
+        account_actor_id: a.actorUserId,
+        sharing_enabled: config.sharing,
+        collection_id: collection?.id ?? null,
+        audience: collection?.audience ?? [],
+        add_reader: reader,
+      },
+      collection,
+    );
     await this.store.transaction(async (c) => {
       await this.locked(c, intent);
       const group = (
@@ -466,7 +480,7 @@ export class Registration {
       }),
     );
   }
-  async notice(intent: Intent) {
+  async notice(intent: Intent, approved?: CollectionApproval) {
     if (intent.booking_only)
       return "群組預約服務確認\n本群可查詢資源空檔、送出本人預約及查詢本人預約狀態。成員明確呼叫時，系統可透過模型理解本次預約問題。一般聊天與附件不收錄，資源審核由有權限的同工在 Admin Console 處理。";
 
@@ -476,7 +490,7 @@ export class Registration {
     );
     const folder =
       intent.sharing_enabled && intent.collection_id
-        ? await this.approval(intent.collection_id)
+        ? (approved ?? (await this.approval(intent.collection_id)))
         : null;
     const text = `群組啟用確認
 • 來源群組：${intent.group_name ?? "本群組"}。${folder ? `同步資料夾：${folder.name ?? folder.id}。` : ""}

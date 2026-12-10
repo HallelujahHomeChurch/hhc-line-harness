@@ -110,13 +110,21 @@ export function managementRoutes(
           }
           if (url === `${prefix}/collections/search`) {
             if (
-              Object.keys(body).some((k) => k !== "cursor") ||
-              (body.cursor !== undefined && typeof body.cursor !== "string")
+              Object.keys(body).some(
+                (k) => !["cursor", "setupId", "collectionId"].includes(k),
+              ) ||
+              (body.cursor !== undefined && typeof body.cursor !== "string") ||
+              (body.setupId !== undefined &&
+                typeof body.setupId !== "string") ||
+              (body.collectionId !== undefined &&
+                typeof body.collectionId !== "string")
             )
               throw Error("invalid_management_request");
             return await management.collections(
               actor,
               body.cursor as string | undefined,
+              body.setupId as string | undefined,
+              body.collectionId as string | undefined,
             );
           }
           if (url === `${prefix}/collections`) {

@@ -620,3 +620,58 @@ test(
     );
   },
 );
+
+test(
+  "switching a draft validates the actual LINE notice using the newly approved folder",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const { registration, intent } = await fixture(t);
+    const old = "a".repeat(32),
+      next = "b".repeat(32),
+      name = "新".repeat(100);
+    await registration.configure(intent, line, {
+      sharing: true,
+      collectionId: old,
+    });
+    const draft = await registration.read(intent, line);
+    const calls: string[] = [];
+    let audience: string[] = [];
+    registration.ports.collection = async (id) => {
+      calls.push(id);
+      if (id !== next) throw Error("old_folder_gone");
+      return { id, name, aclRevision: 1, bindingGeneration: 1, audience };
+    };
+    const baseline = (
+      await registration.notice({
+        ...draft,
+        collection_id: next,
+        audience: ["x"],
+      })
+    ).length;
+    const length = 4500 - baseline + 2;
+    audience = Array.from({ length: 20 }, (_, i) =>
+      "x".repeat(
+        Math.floor((length - 19) / 20) + (i < (length - 19) % 20 ? 1 : 0),
+      ),
+    );
+    calls.length = 0;
+    await assert.rejects(
+      registration.configure(intent, line, {
+        sharing: true,
+        collectionId: next,
+      }),
+      /audience_too_large/,
+    );
+    assert.deepEqual(calls, [next]);
+    audience[0] = audience[0]!.slice(1);
+    calls.length = 0;
+    await registration.configure(intent, line, {
+      sharing: true,
+      collectionId: next,
+    });
+    assert.deepEqual(calls, [next]);
+    const { text } = await registration.preview(intent, line, group);
+    assert.equal(text.length, 4500);
+    assert.ok(text.includes(name));
+  },
+);
