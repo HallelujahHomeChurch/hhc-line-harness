@@ -38,7 +38,11 @@ export interface RegistrationPorts {
   ) => Promise<void>;
   groupName?: (groupId: string) => Promise<string>;
   authority: (lineId: string) => Promise<AdminAuthority>;
-  member: (groupId: string, lineId: string) => Promise<boolean>;
+  member: (
+    groupId: string,
+    lineId: string,
+    retryTransient?: boolean,
+  ) => Promise<boolean>;
   collection: (collectionId: string) => Promise<CollectionApproval>;
   send: (token: string, text: string) => Promise<void>;
 }

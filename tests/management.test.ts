@@ -78,6 +78,21 @@ test(
       (await pool.query("SELECT count(*)::int n FROM deliveries")).rows[0].n,
       0,
     );
+    const stages: string[] = [];
+    const before = await pool.query("SELECT count(*) AS n FROM setup_intents");
+    registration.ports.member = async (_group, _user, retryTransient) => {
+      assert.equal(retryTransient, true);
+      throw Error("fixture_dependency_failure");
+    };
+    await assert.rejects(
+      management.startSetup(actor, groupId, (stage) => stages.push(stage)),
+      /fixture_dependency_failure/,
+    );
+    assert.equal(stages.at(-1), "line_membership");
+    assert.deepEqual(
+      (await pool.query("SELECT count(*) AS n FROM setup_intents")).rows,
+      before.rows,
+    );
     registration.ports.member = async () => false;
     await assert.rejects(
       management.startSetup(actor, groupId),

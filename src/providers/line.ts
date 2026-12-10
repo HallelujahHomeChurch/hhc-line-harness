@@ -1,4 +1,4 @@
-import { ServiceClient } from "./http.ts";
+import { DependencyError, ServiceClient } from "./http.ts";
 export interface ReplyReceipt {
   messageIds: string[];
 }
@@ -91,13 +91,31 @@ export class LineClient {
       throw Error("dependency_unavailable");
     return r.groupName;
   }
-  async member(group: string, user: string): Promise<boolean> {
+  async member(
+    group: string,
+    user: string,
+    retryTransient = false,
+  ): Promise<boolean> {
     if (!/^C[0-9a-f]{32}$/.test(group) || !/^U[0-9a-f]{32}$/.test(user))
       throw new Error("invalid_line_identity");
-    const result = await this.http.json(
-      `/v2/bot/group/${group}/member/${user}`,
-      "GET",
-    );
+    const path = `/v2/bot/group/${group}/member/${user}`;
+    const deadline = performance.now() + 2000;
+    let result;
+    try {
+      result = await this.http.json(path, "GET");
+    } catch (error) {
+      const remaining = Math.floor(deadline - performance.now());
+      if (
+        !retryTransient ||
+        !(error instanceof DependencyError) ||
+        ![502, 503, 504].includes(error.status) ||
+        remaining <= 0
+      )
+        throw error;
+      result = await this.http.json(path, "GET", undefined, {
+        timeoutMs: remaining,
+      });
+    }
     return result.userId === user;
   }
   async linkToken(user: string): Promise<string> {
