@@ -476,3 +476,28 @@ test("setup membership can recover one transient upstream status within its read
     }
   }
 });
+
+test("setup membership retries at most once using only the remaining budget", async (t) => {
+  const group = "C" + "b".repeat(32);
+  const user = "U" + "a".repeat(32);
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const timeouts: number[] = [];
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    timeouts.push(ms);
+    return new AbortController().signal;
+  });
+  for (const [retry, elapsed, expected] of [
+    [true, 750, [2000, 1250]],
+    [true, 2000, [2000]],
+    [false, 750, [2000]],
+  ] as const) {
+    timeouts.length = 0;
+    const client = new LineClient("fixture", async () => {
+      now += elapsed;
+      return new Response(null, { status: 503 });
+    });
+    await assert.rejects(client.member(group, user, retry));
+    assert.deepEqual(timeouts, expected);
+  }
+});
