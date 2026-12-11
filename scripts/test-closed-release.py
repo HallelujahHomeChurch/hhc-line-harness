@@ -20,8 +20,9 @@ class ReleaseTest(unittest.TestCase):
         serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1','EMBEDDING_CLIENT_ID':'11111111-1111-4111-8111-111111111111'}
         # Last fully deployed helper, source e0efc00, Release Harness run 46952102180.
         old = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
-        def check(mutation=None):
-            apps = {s:release.render(s,old,secrets,serving)['resources'][0] for s in ['api','worker','embedding']}
+        def check(mutation=None, application=False):
+            old_image = release.APPLICATION_BASE_IMAGE if application else old
+            apps = {s:release.render(s,old_image,secrets,serving)['resources'][0] for s in ['api','worker','embedding']}
             api = apps['api']['properties']
             api.update({'latestRevisionName':'ready','latestReadyRevisionName':'ready','runningStatus':'Running'})
             revisions = [{'name':'ready','properties':{'active':True,'healthState':'Healthy','template':api['template']}}]
@@ -34,8 +35,15 @@ class ReleaseTest(unittest.TestCase):
                 if 'execution' in args: return executions[args[args.index('-n')+1].split('-')[-1]]
                 raise AssertionError('unexpected write')
             with patch.object(release,'az',fake):
-                release.verify_booking_writers(IMAGE,secrets,serving)
+                release.verify_serving_writers(IMAGE,secrets,serving, release.APPLICATION_BASE_IMAGE if application else release.BOOKING_BASE_IMAGE)
         check()
+        check(application=True)
+        def old_booking_writer(apps, revisions, executions):
+            apps["worker"]["properties"]["template"]["containers"][0]["image"] = old
+        with self.assertRaisesRegex(ValueError, "unverified writer image"):
+            check(old_booking_writer, application=True)
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            release.deploy("api", IMAGE, secrets, serving, True, True)
         def mixed_rollout(apps, revisions, executions):
             apps['api']['properties']['template']['containers'][0]['image'] = IMAGE
             apps['worker']['properties']['template']['containers'][0]['image'] = IMAGE
@@ -58,7 +66,26 @@ class ReleaseTest(unittest.TestCase):
             with self.assertRaises(ValueError): check(change)
         for settings in [None, dict(serving,BOOKING_VEHICLE_CONFIG='{}')]:
             with self.assertRaisesRegex(ValueError,'admission'):
-                release.verify_booking_writers(IMAGE,secrets,settings)
+                release.verify_serving_writers(IMAGE,secrets,settings,release.BOOKING_BASE_IMAGE)
+
+    def test_application_rollout_runs_only_read_only_schema_check(self):
+        serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1'}
+        calls = []
+        def fake_az(*args):
+            calls.append(args)
+            if args == ('account','show'): return {'id':release.SUBSCRIPTION}
+            if 'list' in args: return []
+            if 'what-if' in args:
+                manifest = json.loads(Path(args[args.index('--template-file')+1]).read_text())
+                command = manifest['resources'][0]['properties']['template']['containers'][0]['command']
+                self.assertEqual(command, ['node','dist/src/tools/migrate.js','verify-applied'])
+                raise ValueError('checked preview')
+            raise AssertionError(args)
+        with patch.object(release,'az',fake_az), patch.object(release,'verify_serving_writers') as writers:
+            with self.assertRaisesRegex(ValueError,'checked preview'):
+                release.deploy('migrate', IMAGE, SECRETS, serving, application_only=True)
+            writers.assert_called_once_with(IMAGE, SECRETS, serving, release.APPLICATION_BASE_IMAGE)
+        self.assertFalse(any('create' in args or 'start' in args for args in calls))
 
     def test_booking_allowlist_is_dark_and_requires_a_dedicated_api_credential(self):
         keys = ['api-database-url','channel-secret','api-line-token','reply-key','source-gate-token','account-token','gateway-token','audit-token','openai-key','openai-proxy','worker-database-url','download-token']

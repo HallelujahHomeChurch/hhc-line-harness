@@ -99,3 +99,22 @@ test(
     await assert.rejects(migrate(pool), /migration_history_mismatch/);
   },
 );
+
+test(
+  "serving release requires the exact applied ledger without changing it",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const pool = await database(t);
+    await migrate(pool, undefined, "verify-applied");
+    await pool.query("DELETE FROM schema_migrations WHERE name LIKE '034_%'");
+    await assert.rejects(
+      migrate(pool, undefined, "verify-applied"),
+      /applied_schema_mismatch/,
+    );
+    assert.equal(
+      (await pool.query("SELECT count(*) FROM schema_migrations")).rows[0]
+        .count,
+      "33",
+    );
+  },
+);

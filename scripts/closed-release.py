@@ -213,10 +213,13 @@ def verify(actual, expected):
 # Source e0efc00d00b2d7c515750ad4326b954c8eec5069, attested by release 46952102180.
 BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
 
-def verify_booking_writers(image, secrets, serving):
+# Source dd25e2eccf3239268267fd99dcb3dec18447bbbd, attested by release 48713644815.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:e04f15ac5dbd699f722b1697a33107192d411a0127a1161403f54f3c498263bb'
+
+def verify_serving_writers(image, secrets, serving, base_image):
     if not serving or any(k.startswith('BOOKING_') for k in serving):
-        raise ValueError('booking expansion requires unchanged helper-only admission')
-    allowed = {BOOKING_BASE_IMAGE, image}
+        raise ValueError('serving release requires unchanged helper-only admission')
+    allowed = {base_image, image}
     def check_template(template):
         containers = template['containers']
         if len(containers) != 1 or containers[0]['image'] not in allowed:
@@ -244,16 +247,19 @@ def verify_booking_writers(image, secrets, serving):
                 if execution['properties']['status'] not in ['Succeeded','Stopped','Failed']:
                     check_template(execution['properties']['template'])
 
-def deploy(stage, image, secrets, serving=None, booking_online=False):
+def deploy(stage, image, secrets, serving=None, booking_online=False, application_only=False):
+    if booking_online and application_only:
+        raise ValueError('release modes are mutually exclusive')
+    online = booking_online or application_only
     if az('account', 'show')['id'] != SUBSCRIPTION:
         raise ValueError('wrong subscription')
     manifest = render(stage, image, secrets, serving)
-    if booking_online:
-        verify_booking_writers(image, secrets, serving)
+    if online:
+        verify_serving_writers(image, secrets, serving, APPLICATION_BASE_IMAGE if application_only else BOOKING_BASE_IMAGE)
         if stage == 'migrate':
-            manifest['resources'][0]['properties']['template']['containers'][0]['command'].append('booking-expand-034')
+            manifest['resources'][0]['properties']['template']['containers'][0]['command'].append('verify-applied' if application_only else 'booking-expand-034')
     for app in az('containerapp', 'list', '-g', GROUP):
-        if app['name'] == 'hhc-line-harness-api' and (stage == 'migrate' or serving is None) and not booking_online:
+        if app['name'] == 'hhc-line-harness-api' and (stage == 'migrate' or serving is None) and not online:
             entries = app['properties']['template']['containers'][0]['env']
             if {x['name']: x.get('value') for x in entries}.get('HARNESS_ENABLED') != 'false':
                 raise ValueError('closed bootstrap cannot migrate an admitted runtime')
@@ -267,7 +273,7 @@ def deploy(stage, image, secrets, serving=None, booking_online=False):
     name = expected['name']
     command = ['containerapp'] + (['job'] if stage != 'api' else [])
     resources = az(*command, 'list', '-g', GROUP)
-    if stage == 'migrate' and not booking_online:
+    if stage == 'migrate' and not online:
         for job in resources:
             if job['name'] in ['hhc-line-harness-worker', 'hhc-line-harness-embedding']:
                 entries = job['properties']['template']['containers'][0]['env']
@@ -329,6 +335,6 @@ if __name__ == '__main__':
         if os.environ.get('SERVING') == 'true':
             secrets.update(json.loads(os.environ['RUNTIME_SECRET_URIS']))
             serving = json.loads(os.environ['LINE_RUNTIME_IDENTITIES'])
-        deploy(sys.argv[1], sys.argv[2], secrets, serving, os.environ.get('BOOKING_EXPAND_034') == 'true')
+        deploy(sys.argv[1], sys.argv[2], secrets, serving, os.environ.get('BOOKING_EXPAND_034') == 'true', os.environ.get('APPLICATION_ONLY') == 'true')
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         sys.exit('Closed release failed: ' + type(error).__name__)

@@ -20,6 +20,13 @@ assert.equal(
   }).trim(),
   "e0efc00d00b2d7c515750ad4326b954c8eec5069",
 );
+const deployed = resolve(process.argv[4]);
+assert.equal(
+  execFileSync("git", ["-C", deployed, "rev-parse", "HEAD"], {
+    encoding: "utf8",
+  }).trim(),
+  "dd25e2eccf3239268267fd99dcb3dec18447bbbd",
+);
 const url = new URL(process.env.TEST_DATABASE_URL);
 assert.ok(
   ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) &&
@@ -196,6 +203,27 @@ try {
     assert.equal(
       (await pool.query("SELECT count(*) FROM " + table)).rows[0].count,
       "8",
+      table,
+    );
+  const deployedHelper = await endpoint(deployed);
+  await Promise.all([
+    migrate(pool, undefined, "verify-applied"),
+    deployedHelper("during-check"),
+    next("after-check"),
+  ]);
+  await deployedHelper("after-check"); // Candidate event replayed by the rollback image.
+  assert.deepEqual(
+    (await pool.query("SELECT * FROM schema_migrations ORDER BY name")).rows,
+    before,
+  );
+  assert.equal(
+    (await pool.query("SELECT mode FROM runtime_state")).rows[0].mode,
+    "open",
+  );
+  for (const table of ["event_receipts", "sources", "jobs", "job_wakes"])
+    assert.equal(
+      (await pool.query("SELECT count(*) FROM " + table)).rows[0].count,
+      "10",
       table,
     );
   await pool.query("DELETE FROM schema_migrations WHERE name LIKE '034_%'");
