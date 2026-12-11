@@ -44,6 +44,9 @@ async function main() {
         throw new Error("journal_limit");
       const journal = JSON.parse(await readFile(args[0]!, "utf8"));
       await recovery.restore(journal, new Date(args[2]!), args[1]!);
+    } else if (command === "check-outbox" && args.length === 2) {
+      const counts = await recovery.checkRestoredOutbox(args[0]!, args[1]!);
+      process.stdout.write(JSON.stringify(counts) + "\n");
     } else if (
       command === "admit" &&
       args.length === 3 &&

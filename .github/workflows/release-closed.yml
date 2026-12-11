@@ -6,6 +6,10 @@ on:
         description: Configure the API and its isolated queue worker; database admission and webhook remain separate.
         type: boolean
         default: false
+      application_only:
+        description: Verify the deployed helper and exact applied schema before rolling out the application with admission unchanged.
+        type: boolean
+        default: false
       booking_expand_034:
         description: Migrate the reviewed booking 032–034 expansion while the verified helper continues serving.
         type: boolean
@@ -79,6 +83,7 @@ jobs:
     env:
       IMAGE: ${{ needs.publish.outputs.image }}
       SERVING: ${{ inputs.serving }}
+      APPLICATION_ONLY: ${{ inputs.application_only }}
       BOOKING_EXPAND_034: ${{ inputs.booking_expand_034 }}
       RUNTIME_SECRET_URIS: ${{ vars.RUNTIME_SECRET_URIS }}
       LINE_RUNTIME_IDENTITIES: ${{ vars.LINE_RUNTIME_IDENTITIES }}
@@ -94,6 +99,9 @@ jobs:
           client-id: ${{ vars.AZURE_DEPLOY_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Require the Gateway file writes to be closed
+        if: inputs.application_only
+        run: python3 scripts/serving-cutover.py gateway-closed
       - name: Deploy and verify bounded migration
         shell: bash
         run: python3 scripts/closed-release.py migrate "$IMAGE" | tee migration-receipt.json
@@ -108,6 +116,10 @@ jobs:
         if: inputs.serving
         shell: bash
         run: python3 scripts/closed-release.py embedding "$IMAGE" | tee embedding-receipt.json
+      - name: Verify the old API audit dispatcher has retired
+        if: inputs.application_only
+        shell: bash
+        run: python3 scripts/serving-cutover.py dispatchers-retired "$IMAGE" | tee dispatcher-receipt.json
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:

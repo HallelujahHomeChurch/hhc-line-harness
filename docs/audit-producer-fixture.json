@@ -183,6 +183,46 @@
       "metadataClassification": "internal",
       "retentionClass": "security",
       "metadataSchema": "line_source_revision"
+    },
+    {
+      "action": "line.source.retry",
+      "sourceService": "hhc-line-harness",
+      "category": "line",
+      "resourceOwnerService": "hhc-line-harness",
+      "resourceType": "line_source",
+      "resourceIdGrammar": "retained_source_uuid",
+      "actorTypes": [
+        "user"
+      ],
+      "actorIdGrammar": "user=account_uuid; anonymous=empty; service=servicePrincipals",
+      "servicePrincipals": [],
+      "eventIdGrammar": "uuid",
+      "identityStrategy": "mutation_uuid_v4",
+      "outcome": "success",
+      "severity": "info",
+      "metadataClassification": "internal",
+      "retentionClass": "security",
+      "metadataSchema": "line_source_revision"
+    },
+    {
+      "action": "line.source.unshare",
+      "sourceService": "hhc-line-harness",
+      "category": "line",
+      "resourceOwnerService": "hhc-line-harness",
+      "resourceType": "line_source",
+      "resourceIdGrammar": "retained_source_uuid",
+      "actorTypes": [
+        "user"
+      ],
+      "actorIdGrammar": "user=account_uuid; anonymous=empty; service=servicePrincipals",
+      "servicePrincipals": [],
+      "eventIdGrammar": "uuid",
+      "identityStrategy": "mutation_uuid_v4",
+      "outcome": "success",
+      "severity": "info",
+      "metadataClassification": "internal",
+      "retentionClass": "security",
+      "metadataSchema": "line_source_revision"
     }
   ],
   "metadataSchemas": {
@@ -536,5 +576,5 @@
     ]
   },
   "identityFixtures": [],
-  "checksum": "sha256:a1f230f0a8694be19eb208e2152d8ccef586d6b3aa1aac49f65a3721e389de94"
+  "checksum": "sha256:ad818a9f18d877a73cda95b2fbe038a0fc64a82932a1432e3eaac04fe076086e"
 }

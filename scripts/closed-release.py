@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from serving_replicas import replica_count
 
 SUBSCRIPTION = '3765a72c-2c30-492c-8b88-7a26522903f8'
 GROUP = 'hhc-line-harness'
@@ -186,7 +187,50 @@ def check_preview(preview, stage):
 def az(*args):
     return json.loads(subprocess.check_output(['az', *args, '--only-show-errors', '-o', 'json']))
 
+def verify_entrypoint(template, expected):
+    def array(obj, key):
+        value = obj.get(key)
+        return [] if value is None else value
+    if array(template,'initContainers') != array(expected,'initContainers') or len(template['containers']) != 1:
+        raise ValueError('container entrypoint differs from reviewed manifest')
+    for key in ('command','args'):
+        if array(template['containers'][0],key) != array(expected['containers'][0],key):
+            raise ValueError('container entrypoint differs from reviewed manifest')
+
+
+def verify_writer_env(template, expected, execution_stage=None):
+    def indexed(entries):
+        values = {}
+        if not isinstance(entries, list):
+            raise ValueError('writer environment unavailable')
+        for entry in entries:
+            keys = {k for k, v in entry.items() if v is not None}
+            name = entry.get('name')
+            if name in values or keys not in ({'name','value'}, {'name','secretRef'}):
+                raise ValueError('ambiguous writer environment')
+            values[name] = {k:entry[k] for k in keys}
+        return values
+
+    wanted = indexed(expected['containers'][0]['env'])
+    seen = indexed(template['containers'][0].get('env'))
+    if execution_stage and set(seen) != set(wanted):
+        # ACA injects the environment's seven telemetry bindings into job
+        # executions. Verify their non-secret values and reject other overrides.
+        name = 'hhc-line-harness-' + execution_stage
+        endpoint = 'http://k8se-otel.k8se-apps.svc.cluster.local:4317'
+        platform = {'CONTAINERAPP_OTEL_TRACING_GRPC_ENDPOINT': endpoint+'/v1/traces',
+            'CONTAINERAPP_OTEL_LOGGING_GRPC_ENDPOINT': endpoint+'/v1/logs',
+            'CONTAINERAPP_OTEL_METRIC_GRPC_ENDPOINT': endpoint+'/v1/metrics', 'OTEL_EXPORTER_OTLP_ENDPOINT': endpoint}
+        platform.update(OTEL_EXPORTER_OTLP_PROTOCOL='grpc', OTEL_SERVICE_NAME=name,
+            OTEL_RESOURCE_ATTRIBUTES='service.instance.id=$(CONTAINER_APP_JOB_EXECUTION_NAME),service.namespace=alive-env,service.version='+name)
+        wanted.update({k:{'name':k, 'value':v} for k,v in platform.items()})
+    if seen != wanted:
+        raise ValueError('writer environment configuration differs from reviewed stage')
+
+
 def verify(actual, expected):
+    verify_entrypoint(actual['properties']['template'], expected['properties']['template'])
+    verify_writer_env(actual['properties']['template'], expected['properties']['template'])
     # Azure normalizes resource ID casing in identity readback.
     if actual['identity']['type'] != 'UserAssigned' or {key.lower() for key in actual['identity']['userAssignedIdentities']} != {key.lower() for key in expected['identity']['userAssignedIdentities']}:
         raise ValueError('runtime identity mismatch')
@@ -213,47 +257,149 @@ def verify(actual, expected):
 # Source e0efc00d00b2d7c515750ad4326b954c8eec5069, attested by release 46952102180.
 BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
 
-def verify_booking_writers(image, secrets, serving):
+# Source dd25e2eccf3239268267fd99dcb3dec18447bbbd, attested by release 48713644815.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:e04f15ac5dbd699f722b1697a33107192d411a0127a1161403f54f3c498263bb'
+
+def verify_failed_candidate(actual, revisions, image, secrets, serving):
+    # Only the same workflow attempt's retained publish output and the pinned prior image
+    # may participate. Check the effective traffic on each revision, not the latest alias.
+    props = actual['properties']
+    ready, failed = props['latestReadyRevisionName'], props['latestRevisionName']
+    if ready == failed or props['template']['containers'][0]['image'] != image:
+        raise ValueError('unexpected failed candidate template')
+    checked = set()
+    for revision in revisions:
+        p = revision['properties']
+        name = revision['name']
+        if p['trafficWeight'] != (100 if name == ready else 0):
+            raise ValueError('ambiguous failed candidate traffic')
+        if name not in (ready, failed):
+            if p['active'] or p['replicas'] != 0:
+                raise ValueError('another serving or draining revision exists')
+            continue
+        if name == ready:
+            if not p['active'] or p['healthState'] != 'Healthy' or p['replicas'] < 1:
+                raise ValueError('previous serving revision not healthy')
+            expected_image = APPLICATION_BASE_IMAGE
+        else:
+            if p.get('provisioningState') != 'Failed' and p.get('runningState') not in ('Failed', 'ActivationFailed'):
+                raise ValueError('candidate has not reached a terminal failure')
+            expected_image = image
+        revision_actual = dict(actual, properties=dict(props, template=p['template']))
+        verify(revision_actual, render('api', expected_image, secrets, serving)['resources'][0])
+        checked.add(name)
+    if checked != {ready, failed}:
+        raise ValueError('incomplete failed candidate evidence')
+
+
+def verify_serving_writers(image, secrets, serving, base_image, recover=False):
     if not serving or any(k.startswith('BOOKING_') for k in serving):
-        raise ValueError('booking expansion requires unchanged helper-only admission')
-    allowed = {BOOKING_BASE_IMAGE, image}
-    def check_template(template):
+        raise ValueError('serving release requires unchanged helper-only admission')
+    stranded = False
+    allowed = {base_image, image}
+    def check_template(stage, template, execution=False):
         containers = template['containers']
         if len(containers) != 1 or containers[0]['image'] not in allowed:
             raise ValueError('unverified writer image')
+        expected = render(stage, containers[0]['image'], secrets, serving)['resources'][0]
+        verify_entrypoint(template, expected['properties']['template'])
+        verify_writer_env(template, expected['properties']['template'], stage if execution else None)
         return containers[0]['image']
     for stage in ['api','worker','embedding']:
         name = 'hhc-line-harness-' + stage
         command = ['containerapp'] + ([] if stage == 'api' else ['job'])
         actual = az(*command, 'show', '-g', GROUP, '-n', name)
         props = actual['properties']
-        current = check_template(props['template'])
+        current = check_template(stage, props['template'])
         verify(actual, render(stage, current, secrets, serving)['resources'][0])
         if stage == 'api':
-            if props['latestRevisionName'] != props['latestReadyRevisionName'] or props['runningStatus'] != 'Running':
-                raise ValueError('serving revision not ready')
             revisions = az(*command, 'revision','list','-g',GROUP,'-n',name,'--all')
+            for revision in revisions:
+                replica_count(revision, az(*command,'replica','list','-g',GROUP,'-n',name,'--revision',revision['name']))
+            if props['latestRevisionName'] != props['latestReadyRevisionName']:
+                if not recover:
+                    raise ValueError('serving revision not ready')
+                verify_failed_candidate(actual, revisions, image, secrets, serving)
+                stranded = True
+                continue
+            if props['runningStatus'] != 'Running':
+                raise ValueError('serving revision not ready')
             active = [r for r in revisions if r['properties']['active']]
-            if len(active) != 1 or active[0]['name'] != props['latestReadyRevisionName'] or active[0]['properties']['healthState'] != 'Healthy':
+            if (len(active) != 1 or active[0]['name'] != props['latestReadyRevisionName'] or
+                    active[0]['properties']['healthState'] != 'Healthy' or active[0]['properties']['replicas'] < 1):
                 raise ValueError('single healthy serving revision required')
             for revision in revisions:
-                if revision['properties']['active'] or revision['properties'].get('replicas',0):
-                    check_template(revision['properties']['template'])
+                if revision['properties']['active'] or revision['properties']['replicas']:
+                    check_template(stage, revision['properties']['template'])
         else:
             for execution in az(*command,'execution','list','-g',GROUP,'-n',name):
                 if execution['properties']['status'] not in ['Succeeded','Stopped','Failed']:
-                    check_template(execution['properties']['template'])
+                    detail = az(*command,'execution','show','-g',GROUP,'-n',name,'--job-execution-name',execution['name'])
+                    if detail['name'] != execution['name']:
+                        raise ValueError('unexpected writer execution')
+                    check_template(stage, detail['properties']['template'], execution=True)
+    return stranded
 
-def deploy(stage, image, secrets, serving=None, booking_online=False):
+def verify_schema_job(image, secrets, serving):
+    name = 'hhc-line-harness-migrate'
+    actual = az('containerapp', 'job', 'show', '-g', GROUP, '-n', name)
+    container = actual['properties']['template']['containers'][0]
+    current = container['image']
+    if current not in {APPLICATION_BASE_IMAGE, image}:
+        raise ValueError('unverified schema verifier image')
+    expected = render('migrate', current, secrets, serving)['resources'][0]
+    mode = 'booking-expand-034' if current == APPLICATION_BASE_IMAGE else 'verify-applied'
+    expected['properties']['template']['containers'][0]['command'].append(mode)
+    if actual['id'].lower() != resource_id('migrate').lower() or actual['location'].replace(' ', '').lower() != expected['location']:
+        raise ValueError('unexpected schema verifier resource')
+    verify(actual, expected)
+
+
+def check_schema_preview(preview, image):
+    change = next(c for c in preview['changes'] if c['resourceId'].lower() == resource_id('migrate').lower())
+    if change['changeType'] not in ('Modify','NoChange'):
+        raise ValueError('schema verifier must already exist')
+    # FullResourcePayloads normalizes ARM's nested Array/Create/Delete deltas.
+    # Compare the complete provider resources after allowing the exact command and image transition.
+    before = json.loads(json.dumps(change.get('before')))
+    after = change.get('after')
+    if not before or not after:
+        raise ValueError('schema verifier requires before and after evidence')
+    containers = before['properties']['template']['containers']
+    if len(containers) != 1 or containers[0]['image'] not in (APPLICATION_BASE_IMAGE,image):
+        raise ValueError('unexpected schema verifier baseline')
+    previous = 'booking-expand-034' if containers[0]['image'] == APPLICATION_BASE_IMAGE else 'verify-applied'
+    if containers[0]['command'] != ['node','dist/src/tools/migrate.js',previous]:
+        raise ValueError('unexpected schema verifier baseline command')
+    containers[0].update(image=image, command=['node','dist/src/tools/migrate.js','verify-applied'])
+    if before != after:
+        raise ValueError('schema verifier preview exceeds exact image and command')
+
+
+
+def deploy(stage, image, secrets, serving=None, booking_online=False, application_only=False):
+    if booking_online and application_only:
+        raise ValueError('release modes are mutually exclusive')
+    online = booking_online or application_only
     if az('account', 'show')['id'] != SUBSCRIPTION:
         raise ValueError('wrong subscription')
     manifest = render(stage, image, secrets, serving)
-    if booking_online:
-        verify_booking_writers(image, secrets, serving)
+    if application_only and stage == 'migrate':
+        verify_schema_job(image, secrets, serving)
+    if online:
+        retry = os.environ.get('GITHUB_RUN_ATTEMPT', '')
+        recover = application_only and stage in ('api','migrate') and retry.isdecimal() and int(retry) > 1
+        stranded = verify_serving_writers(image, secrets, serving, APPLICATION_BASE_IMAGE if application_only else BOOKING_BASE_IMAGE, recover)
+        if stranded and stage == 'api':
+            run = os.environ.get('GITHUB_RUN_ID','')
+            if not re.fullmatch('[0-9]{1,16}', run) or not re.fullmatch('[0-9]{1,4}', retry):
+                raise ValueError('invalid retained run identity')
+            # Changing only the suffix asks ACA to provision the same verified digest again.
+            manifest['resources'][0]['properties']['template']['revisionSuffix'] = 'retry-' + run + '-' + retry
         if stage == 'migrate':
-            manifest['resources'][0]['properties']['template']['containers'][0]['command'].append('booking-expand-034')
+            manifest['resources'][0]['properties']['template']['containers'][0]['command'].append('verify-applied' if application_only else 'booking-expand-034')
     for app in az('containerapp', 'list', '-g', GROUP):
-        if app['name'] == 'hhc-line-harness-api' and (stage == 'migrate' or serving is None) and not booking_online:
+        if app['name'] == 'hhc-line-harness-api' and (stage == 'migrate' or serving is None) and not online:
             entries = app['properties']['template']['containers'][0]['env']
             if {x['name']: x.get('value') for x in entries}.get('HARNESS_ENABLED') != 'false':
                 raise ValueError('closed bootstrap cannot migrate an admitted runtime')
@@ -267,7 +413,7 @@ def deploy(stage, image, secrets, serving=None, booking_online=False):
     name = expected['name']
     command = ['containerapp'] + (['job'] if stage != 'api' else [])
     resources = az(*command, 'list', '-g', GROUP)
-    if stage == 'migrate' and not booking_online:
+    if stage == 'migrate' and not online:
         for job in resources:
             if job['name'] in ['hhc-line-harness-worker', 'hhc-line-harness-embedding']:
                 entries = job['properties']['template']['containers'][0]['env']
@@ -289,6 +435,8 @@ def deploy(stage, image, secrets, serving=None, booking_online=False):
         path.write_text(json.dumps(manifest))
         preview = az('deployment', 'group', 'what-if', '-g', GROUP, '--template-file', str(path), '--result-format', 'FullResourcePayloads', '--no-pretty-print')
         check_preview(preview, stage)
+        if application_only and stage == 'migrate':
+            check_schema_preview(preview, image)
         az('deployment', 'group', 'create', '-g', GROUP, '-n', 'harness-closed-' + stage,
            '--mode', 'Incremental', '--template-file', str(path))
     actual = az(*command, 'show', '-g', GROUP, '-n', name)
@@ -329,6 +477,6 @@ if __name__ == '__main__':
         if os.environ.get('SERVING') == 'true':
             secrets.update(json.loads(os.environ['RUNTIME_SECRET_URIS']))
             serving = json.loads(os.environ['LINE_RUNTIME_IDENTITIES'])
-        deploy(sys.argv[1], sys.argv[2], secrets, serving, os.environ.get('BOOKING_EXPAND_034') == 'true')
+        deploy(sys.argv[1], sys.argv[2], secrets, serving, os.environ.get('BOOKING_EXPAND_034') == 'true', os.environ.get('APPLICATION_ONLY') == 'true')
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         sys.exit('Closed release failed: ' + type(error).__name__)

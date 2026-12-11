@@ -23,6 +23,8 @@ export const auditActions = [
   "line.group.delete",
   "line.group.acl_revoke_requested",
   "line.group.acl_revoke",
+  "line.source.retry",
+  "line.source.unshare",
   "line.source.description",
   "line.source.delete",
   "line.source.retained_revalidate",
@@ -67,7 +69,11 @@ export const auditEventSchema = z
     )
       return false;
     if (
-      e.action === "line.source.retained_revalidate" &&
+      [
+        "line.source.retry",
+        "line.source.unshare",
+        "line.source.retained_revalidate",
+      ].includes(e.action) &&
       (e.actorType !== "user" ||
         !("actorKind" in e.metadata) ||
         e.metadata.actorKind !== "website_admin")

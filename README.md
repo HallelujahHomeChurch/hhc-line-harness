@@ -6,7 +6,7 @@ API 與 worker 分開啟動。PostgreSQL 保存唯一工作真相；Azure Queue 
 
 ## 本機檢查
 
-Node.js 26.14.0 LTS、pnpm 11.25.0。使用本任務獨立的 PostgreSQL 測試資料庫，名稱以 `_test` 結尾；測試使用各自 schema，禁止連接正式或舊 Bot DB。
+Node.js 26.15.0 LTS、pnpm 11.25.0。使用本任務獨立的 PostgreSQL 測試資料庫，名稱以 `_test` 結尾；測試使用各自 schema，禁止連接正式或舊 Bot DB。
 
 ```sh
 pnpm install --frozen-lockfile
