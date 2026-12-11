@@ -342,10 +342,38 @@ try {
   await assert.rejects(new OldRecovery(store, "a".repeat(64)).exportJournal(), {
     name: "ZodError",
   });
-  const snapshot = JSON.parse((await currentRecovery.exportJournal()).payload);
+  const archived = await currentRecovery.exportJournal();
+  const snapshot = JSON.parse(archived.payload);
   assert.deepEqual(
     snapshot.audit.map((fact) => fact.event.action).sort(),
     actions,
+  );
+  const { Retention } = await import("../dist/src/domain/retention.js");
+  const late = new Store(
+    pool,
+    undefined,
+    bot,
+    () => new Date(now + 122 * 86400000),
+  );
+  await new Retention(late).sweep();
+  assert.deepEqual(await states(), []);
+  assert.equal(drain().status, 0);
+  // The backup owner retained the authenticated journal outside the database.
+  // The pre-file recovery executable still cannot restore it after normal retention.
+  const cutoff = new Date(snapshot.asOf);
+  await assert.rejects(
+    new OldRecovery(late, "a".repeat(64)).restore(archived, cutoff, "2"),
+    { name: "ZodError" },
+  );
+  const compatibleRecovery = new Recovery(late, "a".repeat(64));
+  await compatibleRecovery.restore(archived, cutoff, "2");
+  assert.deepEqual(
+    await states(),
+    actions.map(() => ({ state: "delivered", error_code: null })),
+  );
+  assert.equal(
+    (await pool.query("SELECT mode FROM runtime_state")).rows[0].mode,
+    "closed",
   );
   await pool.query("DELETE FROM schema_migrations WHERE name LIKE '034_%'");
   await assert.rejects(expand(), /unreviewed_online_baseline/);

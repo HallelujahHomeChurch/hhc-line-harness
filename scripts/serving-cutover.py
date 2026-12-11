@@ -1,5 +1,6 @@
 """Check the two Gateway write routes and retire the previous API audit dispatcher."""
 import json
+import os
 import re
 import subprocess
 import sys
@@ -50,6 +51,15 @@ def dispatchers_retired(image):
     return ready
 
 
+def dispatcher_receipt(ready, image):
+    source = os.environ['GITHUB_SHA']
+    run, attempt = os.environ['GITHUB_RUN_ID'], os.environ['GITHUB_RUN_ATTEMPT']
+    if not re.fullmatch('[0-9a-f]{40}', source) or not re.fullmatch('[1-9][0-9]*', run) or not re.fullmatch('[1-9][0-9]*', attempt):
+        raise ValueError('missing release provenance for recovery tool')
+    return {'servingRevision': ready, 'servingImage': image, 'oldApiReplicas': 0, 'fileWrites': 'closed',
+            'recoveryImage': image, 'sourceSha': source, 'releaseRun': run, 'releaseAttempt': attempt}
+
+
 if __name__ == '__main__':
     if sys.argv[1:] == ['gateway-closed']:
         gateway_closed()
@@ -61,7 +71,7 @@ if __name__ == '__main__':
             ready = dispatchers_retired(sys.argv[2])
             if ready:
                 gateway_closed()
-                print(json.dumps({'servingRevision': ready, 'servingImage': sys.argv[2], 'oldApiReplicas': 0, 'fileWrites': 'closed'}))
+                print(json.dumps(dispatcher_receipt(ready, sys.argv[2])))
                 break
             if i < 47:
                 time.sleep(5)

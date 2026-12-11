@@ -28,7 +28,12 @@ class ReleaseTest(unittest.TestCase):
             revisions = [{'name':'ready','properties':{'active':True,'healthState':'Healthy','template':api['template']}}]
             executions = {s:[{'properties':{'status':'Running','template':apps[s]['properties']['template']}}] for s in ['worker','embedding']}
             if mutation: mutation(apps,revisions,executions)
+            for stage, rows in executions.items():
+                for index, row in enumerate(rows):
+                    row['name'] = 'hhc-line-harness-'+stage+'-'+str(index)
             def fake(*args):
+                if 'execution' in args and 'show' in args:
+                    return next(e for rows in executions.values() for e in rows if e['name'] == args[-1])
                 if 'show' in args:
                     return apps[args[args.index('-n')+1].split('-')[-1]]
                 if 'revision' in args: return revisions
@@ -47,8 +52,13 @@ class ReleaseTest(unittest.TestCase):
         def mixed_rollout(apps, revisions, executions):
             apps['api']['properties']['template']['containers'][0]['image'] = IMAGE
             apps['worker']['properties']['template']['containers'][0]['image'] = IMAGE
-            executions['worker'] = [{'properties':{'status':'Running','template':{'containers':[{'image':old,'command':['node','dist/src/worker.js']}]}}}]
-            revisions.append({'properties':{'active':False,'replicas':1,'template':{'containers':[{'image':old}]}}})
+            import copy
+            old_worker = copy.deepcopy(apps['worker']['properties']['template'])
+            old_worker['containers'][0]['image'] = old
+            executions['worker'] = [{'properties':{'status':'Running','template':old_worker}}]
+            old_api = copy.deepcopy(apps['api']['properties']['template'])
+            old_api['containers'][0]['image'] = old
+            revisions.append({'properties':{'active':False,'replicas':1,'template':old_api}})
         check(mixed_rollout)
         retired = 'alive.azurecr.io/hhc-line-harness@sha256:8a0e17ccf6b65c047a8f0167666e03b055a2e2b4713d8b5c06a28899c31cb614'
         def retired_worker(apps, revisions, executions):
@@ -81,6 +91,27 @@ class ReleaseTest(unittest.TestCase):
                     obj[key] = override
                 with self.subTest(source=source,key=key), self.assertRaisesRegex(ValueError,'entrypoint'):
                     check(override_entry, application=True)
+        for writer in ('draining','worker','embedding'):
+            for mutation in ('secretRef','value','extra','missing','duplicate','both'):
+                def drift(apps,revisions,executions):
+                    import copy
+                    stage = 'api' if writer == 'draining' else writer
+                    t = copy.deepcopy(apps[stage]['properties']['template'])
+                    env = t['containers'][0]['env']
+                    ref = next(e for e in env if 'secretRef' in e)
+                    value = next(e for e in env if 'value' in e)
+                    if mutation == 'secretRef': ref['secretRef'] = 'unreviewed-slot'
+                    if mutation == 'value': value['value'] = 'unexpected'
+                    if mutation == 'extra': env.append({'name':'EXTRA','value':'x'})
+                    if mutation == 'missing': env.pop()
+                    if mutation == 'duplicate': env.append(ref)
+                    if mutation == 'both': ref['value'] = 'unreviewed'
+                    if writer == 'draining':
+                        revisions.append({'properties':{'active':False,'replicas':1,'template':t}})
+                    else:
+                        executions[writer][0]['properties']['template']=t
+                with self.subTest(writer=writer,mutation=mutation),self.assertRaisesRegex(ValueError,'environment'):
+                    check(drift,application=True)
         for empty in (None, []):
             def normalized(apps,revisions,executions):
                 t=revisions[0]['properties']['template']
@@ -90,6 +121,21 @@ class ReleaseTest(unittest.TestCase):
         for settings in [None, dict(serving,BOOKING_VEHICLE_CONFIG='{}')]:
             with self.assertRaisesRegex(ValueError,'admission'):
                 release.verify_serving_writers(IMAGE,secrets,settings,release.BOOKING_BASE_IMAGE)
+
+    def test_execution_platform_additions_are_bounded_to_actual_provider_bindings(self):
+        import copy
+        template = {'containers':[{'env':[{'name':'DATABASE_URL','secretRef':'worker-database-url'}]}]}
+        current = copy.deepcopy(template)
+        endpoint = 'http://k8se-otel.k8se-apps.svc.cluster.local:4317'
+        extra = {'CONTAINERAPP_OTEL_TRACING_GRPC_ENDPOINT':endpoint+'/v1/traces',
+            'CONTAINERAPP_OTEL_LOGGING_GRPC_ENDPOINT':endpoint+'/v1/logs','CONTAINERAPP_OTEL_METRIC_GRPC_ENDPOINT':endpoint+'/v1/metrics',
+            'OTEL_EXPORTER_OTLP_ENDPOINT':endpoint,'OTEL_EXPORTER_OTLP_PROTOCOL':'grpc','OTEL_SERVICE_NAME':'hhc-line-harness-worker',
+            'OTEL_RESOURCE_ATTRIBUTES':'service.instance.id=$(CONTAINER_APP_JOB_EXECUTION_NAME),service.namespace=alive-env,service.version=hhc-line-harness-worker'}
+        current['containers'][0]['env'] += [{'name':k,'value':v} for k,v in extra.items()]
+        release.verify_writer_env(current,template,'worker')
+        with self.assertRaisesRegex(ValueError,'environment'): release.verify_writer_env(current,template,'embedding')
+        current['containers'][0]['env'][1]['value']='unexpected'
+        with self.assertRaisesRegex(ValueError,'environment'): release.verify_writer_env(current,template,'worker')
 
     def test_application_rollout_runs_only_read_only_schema_check(self):
         serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1'}

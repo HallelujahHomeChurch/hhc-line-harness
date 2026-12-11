@@ -16,12 +16,12 @@ WITH api AS (
          count(*) FILTER (WHERE state = 'delivered') AS delivered
   FROM audit_outbox WHERE action IN ('line.source.retry', 'line.source.unshare')
 )
-SELECT pending, leased, dead_letter, delivered, retained, in_flight, (retained = 0 AND in_flight = 0) AS compatible FROM facts, api
+SELECT pending, leased, dead_letter, delivered, retained, in_flight, (retained = 0 AND in_flight = 0) AS live_clear FROM facts, api
 \gset
 \echo file_audit_pending :pending leased :leased dead_letter :dead_letter delivered :delivered retained :retained api_transactions :in_flight
 COMMIT;
-\if :compatible
-\echo No retained file audit actions or earlier API transactions
+\if :live_clear
+\echo Live snapshot clear. External recovery evidence still requires its pinned recovery image.
 \else
 \echo Keep a compatible dispatcher and recovery tool for all retained facts.
 DO $$ BEGIN RAISE EXCEPTION 'file audit history or active API transaction requires compatible runtime'; END $$;

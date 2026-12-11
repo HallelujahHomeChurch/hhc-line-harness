@@ -21,6 +21,15 @@ class CutoverTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         cutover.gateway_closed()
 
+    def test_recovery_pin_uses_serving_digest_and_successful_run_provenance(self):
+        image = 'alive.azurecr.io/hhc-line-harness@sha256:'+'1'*64
+        with patch.dict(cutover.os.environ,{'GITHUB_SHA':'a'*40, 'GITHUB_RUN_ID':'123', 'GITHUB_RUN_ATTEMPT':'2'}):
+            receipt = cutover.dispatcher_receipt('revision', image)
+            self.assertEqual((receipt['recoveryImage'],receipt['sourceSha'],receipt['releaseRun'],receipt['releaseAttempt']),
+                             (image,'a'*40,'123','2'))
+        with patch.dict(cutover.os.environ,{'GITHUB_SHA':'main', 'GITHUB_RUN_ID':'123','GITHUB_RUN_ATTEMPT':'2'}), self.assertRaises(ValueError):
+            cutover.dispatcher_receipt('revision',image)
+
     def test_draining_inactive_replica_blocks_receipt(self):
         image = 'candidate'
         def check(old_replicas, new_replicas):

@@ -18,6 +18,14 @@ Journal version 2 additionally carries immutable legacy lifecycle identities and
 
 No old Reply, model/tool step, encrypted result or vector document is replayed. Old model calls are settlement-fenced: aggregate charged/reserved costs cannot decrease or be charged twice by a late pre-restore response. Unknown cost remains reserved pending provider billing reconciliation. The journal does not reconstruct original content or arbitrary post-backup business data. Actual billing reconciliation and remote publication cleanup need separate owner evidence.
 
+### Recovery tool custody after enabling file writes
+
+Before admitting the two file writes, the recovery owner records the successful application release's `dispatcher-receipt.json` with the authorized backup and external signed-journal inventory. Retrieve it from the exact successful run and attempt (`closed-release-receipt-<source SHA>-<attempt>`). The receipt binds the compatible recovery image digest, source SHA, run ID and attempt. Preserve the receipt and the retrievable image by digest for the life of these backups and journals, beyond Actions artifact retention. Keep the HMAC key in its separate custody. With no verified compatible image, keep recovery closed.
+
+Once the actions have been enabled, this recovery tool pin survives API rollback, live outbox cleanup and the 120-day retention sweep. The old #26 executable cannot parse an external signed journal containing either action. Use the pinned recovery image's `node dist/src/tools/recovery.js` command for export, restore and admission. A replacement pin requires a separately verified, journal-compatible image. The live outbox check covers active database facts and transactions only.
+
+For a recovery, verify the receipt's run/source and the pullable ACR digest first. With all writers stopped, rehearse the signed journal against an **isolated copy of the authorized backup** using that exact CLI, the independently recorded minimum timestamp, generation and the separately held HMAC key. Inspect reconciliation and keep admission closed throughout the rehearsal. Then use the same pinned tool and inputs on the intended isolated restore target following steps 4–7. A failed signature, stale journal or incompatible backup leaves recovery closed.
+
 ## Retention
 
 Each sweep has bounded batches. Reply/interaction payloads use their expiry, conversation checkpoints use 30-minute idle expiry, query results/tool content use their short TTL (24 hours for model steps), and acknowledged Audit/terminal metadata use a 120-day horizon. Durable unknown operations and cost records remain for reconciliation. Registration/configuration ownership metadata is not conversation content.

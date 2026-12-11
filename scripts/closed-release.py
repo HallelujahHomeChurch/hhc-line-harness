@@ -197,8 +197,39 @@ def verify_entrypoint(template, expected):
             raise ValueError('container entrypoint differs from reviewed manifest')
 
 
+def verify_writer_env(template, expected, execution_stage=None):
+    def indexed(entries):
+        values = {}
+        if not isinstance(entries, list):
+            raise ValueError('writer environment unavailable')
+        for entry in entries:
+            keys = {k for k, v in entry.items() if v is not None}
+            name = entry.get('name')
+            if name in values or keys not in ({'name','value'}, {'name','secretRef'}):
+                raise ValueError('ambiguous writer environment')
+            values[name] = {k:entry[k] for k in keys}
+        return values
+
+    wanted = indexed(expected['containers'][0]['env'])
+    seen = indexed(template['containers'][0].get('env'))
+    if execution_stage and set(seen) != set(wanted):
+        # ACA injects the environment's seven telemetry bindings into job
+        # executions. Verify their non-secret values and reject other overrides.
+        name = 'hhc-line-harness-' + execution_stage
+        endpoint = 'http://k8se-otel.k8se-apps.svc.cluster.local:4317'
+        platform = {'CONTAINERAPP_OTEL_TRACING_GRPC_ENDPOINT': endpoint+'/v1/traces',
+            'CONTAINERAPP_OTEL_LOGGING_GRPC_ENDPOINT': endpoint+'/v1/logs',
+            'CONTAINERAPP_OTEL_METRIC_GRPC_ENDPOINT': endpoint+'/v1/metrics', 'OTEL_EXPORTER_OTLP_ENDPOINT': endpoint}
+        platform.update(OTEL_EXPORTER_OTLP_PROTOCOL='grpc', OTEL_SERVICE_NAME=name,
+            OTEL_RESOURCE_ATTRIBUTES='service.instance.id=$(CONTAINER_APP_JOB_EXECUTION_NAME),service.namespace=alive-env,service.version='+name)
+        wanted.update({k:{'name':k, 'value':v} for k,v in platform.items()})
+    if seen != wanted:
+        raise ValueError('writer environment configuration differs from reviewed stage')
+
+
 def verify(actual, expected):
     verify_entrypoint(actual['properties']['template'], expected['properties']['template'])
+    verify_writer_env(actual['properties']['template'], expected['properties']['template'])
     # Azure normalizes resource ID casing in identity readback.
     if actual['identity']['type'] != 'UserAssigned' or {key.lower() for key in actual['identity']['userAssignedIdentities']} != {key.lower() for key in expected['identity']['userAssignedIdentities']}:
         raise ValueError('runtime identity mismatch')
@@ -265,12 +296,13 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
         raise ValueError('serving release requires unchanged helper-only admission')
     stranded = False
     allowed = {base_image, image}
-    def check_template(stage, template):
+    def check_template(stage, template, execution=False):
         containers = template['containers']
         if len(containers) != 1 or containers[0]['image'] not in allowed:
             raise ValueError('unverified writer image')
         expected = render(stage, containers[0]['image'], secrets, serving)['resources'][0]
         verify_entrypoint(template, expected['properties']['template'])
+        verify_writer_env(template, expected['properties']['template'], stage if execution else None)
         return containers[0]['image']
     for stage in ['api','worker','embedding']:
         name = 'hhc-line-harness-' + stage
@@ -298,7 +330,10 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
         else:
             for execution in az(*command,'execution','list','-g',GROUP,'-n',name):
                 if execution['properties']['status'] not in ['Succeeded','Stopped','Failed']:
-                    check_template(stage, execution['properties']['template'])
+                    detail = az(*command,'execution','show','-g',GROUP,'-n',name,'--job-execution-name',execution['name'])
+                    if detail['name'] != execution['name']:
+                        raise ValueError('unexpected writer execution')
+                    check_template(stage, detail['properties']['template'], execution=True)
     return stranded
 
 def verify_schema_job(image, secrets, serving):
