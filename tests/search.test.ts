@@ -190,6 +190,39 @@ test(
     );
     const metadata = await search.query(f.group, actor, { query: "synthetic" });
     assert.equal(metadata.items[0]?.indexState, "failed");
+    await f.pool.query("UPDATE runtime_state SET generation=2");
+    await f.pool.query("UPDATE sources SET revision=2 WHERE id=$1", [id]);
+    for (const [generation, revision] of [
+      [2, 1],
+      [1, 2],
+    ]) {
+      await f.pool.query(
+        "UPDATE jobs SET runtime_generation=$2,source_revision=$3 WHERE source_id=$1",
+        [id, generation, revision],
+      );
+      const hit = await search.query(f.group, actor, { query: "synthetic" });
+      assert.equal(hit.items[0]?.indexState, "pending");
+      assert.ok(hit.items[0]?.gaps.includes("pending_index"));
+      const miss = await search.query(f.group, actor, { query: "missing" });
+      assert.equal(miss.status, "pending_index");
+    }
+    await f.pool.query(
+      "UPDATE jobs SET runtime_generation=2,source_revision=2 WHERE source_id=$1",
+      [id],
+    );
+    await f.pool.query(
+      "INSERT INTO source_indexes(source_id,source_revision,runtime_generation,extractor_version,state,code,terms,indexed_at) VALUES($1,2,2,'v1','incomplete','no_embedded_text',ARRAY[]::text[],$2)",
+      [id, now],
+    );
+    assert.equal(
+      (await search.query(f.group, actor, { query: "synthetic" })).items[0]
+        ?.indexState,
+      "incomplete",
+    );
+    assert.equal(
+      (await search.query(f.group, actor, { query: "missing" })).status,
+      "pending_index",
+    );
   },
 );
 

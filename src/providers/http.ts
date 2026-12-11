@@ -99,7 +99,8 @@ export async function readJson(
   if (!response.ok && publicErrors && response.body) {
     let code: unknown;
     try {
-      code = (await boundedJson(response.body, 1024)).error;
+      const error = (await boundedJson(response.body, 1024)).error;
+      code = typeof error === "string" ? error : object(error).code;
     } catch {
       /* An upstream body is optional. Only expose recognized status/code pairs. */
     }

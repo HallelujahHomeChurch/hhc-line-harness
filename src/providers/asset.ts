@@ -1,12 +1,15 @@
+import { z } from "zod";
 import { assetHeaders, type AssetCredential } from "./asset-auth.ts";
 import { isAssetId } from "../domain/asset-id.ts";
 import { inspectLineUploadPolicy } from "./asset-policy.ts";
-import { ServiceClient } from "./http.ts";
+import { ServiceClient, DependencyError } from "./http.ts";
 import { object } from "../domain/events.ts";
+import { CollectionUnavailableError } from "../domain/registration.ts";
 import type {
   CollectionApproval,
   ReaderSubject,
 } from "../domain/registration.ts";
+const assetTimestamp = z.iso.datetime({ offset: true });
 export class AssetClient {
   readonly http: ServiceClient;
   constructor(
@@ -139,18 +142,37 @@ export class AssetClient {
   }
   async collection(id: string): Promise<CollectionApproval> {
     if (!isAssetId(id)) throw new Error("invalid_collection");
-    const r = await this.http.json(
-      `/priv/assets/collections/${id}`,
-      "GET",
-      undefined,
-      { maxBytes: 128 * 1024 },
-    );
+    const r = await this.http
+      .json(`/priv/assets/collections/${id}`, "GET", undefined, {
+        maxBytes: 128 * 1024,
+        publicErrors: new Map([["AST_NOT_FOUND", 404]]),
+      })
+      .catch((error) => {
+        if (
+          error instanceof DependencyError &&
+          error.publicCode === "AST_NOT_FOUND"
+        )
+          throw new CollectionUnavailableError();
+        throw error;
+      });
     const c = object(r.collection);
     if (
       c.id !== id ||
+      !Number.isSafeInteger(c.sourcePolicyVersion) ||
+      Number(c.sourcePolicyVersion) < 1 ||
+      typeof c.namespace !== "string" ||
+      !c.namespace.trim() ||
+      (c.deletedAt !== undefined &&
+        !assetTimestamp.safeParse(c.deletedAt).success)
+    )
+      throw Error("dependency_unavailable");
+    if (
       c.sourcePolicyVersion !== 1 ||
       c.namespace !== "line.group.media-sync" ||
-      (c.deletedAt !== undefined && c.deletedAt !== "0001-01-01T00:00:00Z") ||
+      (c.deletedAt !== undefined && c.deletedAt !== "0001-01-01T00:00:00Z")
+    )
+      throw new CollectionUnavailableError();
+    if (
       !Number.isSafeInteger(c.aclRevision) ||
       Number(c.aclRevision) <= 0 ||
       !Number.isSafeInteger(c.bindingGeneration) ||
@@ -183,6 +205,9 @@ export class AssetClient {
     if (readers.length > 128) throw new Error("dependency_unavailable");
     return {
       id,
+      ...(typeof c.name === "string" && c.name.trim() && c.name.length <= 255
+        ? { name: c.name }
+        : {}),
       aclRevision: Number(c.aclRevision),
       bindingGeneration: Number(c.bindingGeneration),
       audience,

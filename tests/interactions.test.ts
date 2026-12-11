@@ -75,6 +75,13 @@ test(
     );
     const intent = (await pool.query("SELECT id FROM setup_intents")).rows[0]
       .id;
+    const launch = sent[0]!.actions!;
+    assert.equal(
+      launch[0]?.uri,
+      "https://admin.invalid/line-harness#intent=" + intent,
+    );
+    assert.equal(launch[1]?.data, "setup:preview:" + intent);
+    assert.equal(launch[1]?.setupCard, true);
     await registration.configure(intent, line, { sharing: false });
     for (const [id, data] of [
       ["preview", `setup:preview:${intent}`],
@@ -84,12 +91,9 @@ test(
       const next = {
         ...event,
         id,
-        type: id === "preview" ? ("message" as const) : ("postback" as const),
-        message:
-          id === "preview"
-            ? { ...event.message!, text: "@小哈 設定" }
-            : undefined,
-        postback: id === "preview" ? undefined : postback,
+        type: "postback" as const,
+        message: undefined,
+        postback,
       };
       await store.ingest(next, (c, e, g) => interactions.record(c, e, g));
       await interactions.processOne();

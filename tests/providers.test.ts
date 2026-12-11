@@ -457,6 +457,55 @@ test("booking binding links remain on the public Account site of the configured 
   }
 });
 
+test("setup actions are persistent Flex buttons scoped to the configured admin origin", async () => {
+  const intent = "13b1e010-4123-4901-be2d-0181bcf02080";
+  let sent:
+    | {
+        messages: {
+          type: string;
+          contents: { footer: { contents: { action: { uri: string } }[] } };
+        }[];
+      }
+    | undefined;
+  const client = new LineClient(
+    "synthetic",
+    async (_url, init) => {
+      sent = JSON.parse(String(init?.body));
+      return Response.json({ sentMessages: [{ id: "one" }, { id: "two" }] });
+    },
+    "https://admin.invalid",
+  );
+  const actions = [
+    {
+      label: "開啟後台設定",
+      uri: "https://admin.invalid/line-harness#intent=" + intent,
+      setupCard: true as const,
+    },
+    {
+      label: "查看最新設定",
+      data: "setup:preview:" + intent,
+      setupCard: true as const,
+    },
+  ];
+  await client.reply("token", "設定說明", actions);
+  assert.equal(sent!.messages.at(-1)!.type, "flex");
+  assert.equal(
+    sent!.messages.at(-1)!.contents.footer.contents[0]!.action.uri,
+    actions[0]!.uri,
+  );
+  await assert.rejects(
+    client.reply("token", "設定說明", [
+      {
+        label: "開啟後台設定",
+        setupCard: true,
+        uri: "https://other.invalid/line-harness#intent=" + intent,
+      },
+      actions[1]!,
+    ]),
+    /invalid_reply/,
+  );
+});
+
 test("setup membership can recover one transient upstream status within its read budget", async () => {
   const group = "C" + "b".repeat(32);
   const user = "U" + "a".repeat(32);

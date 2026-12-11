@@ -75,7 +75,11 @@ export function createRuntime(
     fetcher,
   );
   const asset = new AssetClient(config.assetOrigin, config.assetToken, fetcher);
-  const line = new LineClient(config.lineAccessToken, fetcher);
+  const line = new LineClient(
+    config.lineAccessToken,
+    fetcher,
+    config.adminOrigin,
+  );
   const registration = new Registration(store, {
     subject: (actor, type, id) => account.subject(actor, type, id),
     addReader: (collection, subject, expected, operation, actor) =>
@@ -205,7 +209,8 @@ export function createRuntime(
     sourceAccess: {
       token: config.sourceAccessToken,
       check: (input: unknown) => sourceAccess.check(input),
-      checkBatch: (input: unknown) => sourceAccess.checkBatch(input),
+      checkBatch: (input: unknown, includeGroupName?: boolean) =>
+        sourceAccess.checkBatch(input, includeGroupName),
       checkRetained: (input: unknown) => retainedAccess.checkBatch(input),
     },
     initialize: async () => {

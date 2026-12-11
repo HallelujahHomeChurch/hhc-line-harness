@@ -2,12 +2,87 @@ import { DependencyError, ServiceClient } from "./http.ts";
 export interface ReplyReceipt {
   messageIds: string[];
 }
-export type ReplyAction =
+export type ReplyAction = (
   | { label: string; data: string; uri?: never }
-  | { label: string; uri: string; data?: never };
+  | { label: string; uri: string; data?: never }
+) & { setupCard?: true };
+// A setup card stays with the original group message after other participants post.
+function setupMessage(actions: ReplyAction[], adminOrigin: string | undefined) {
+  if (
+    !adminOrigin ||
+    !actions.every(
+      (a) => a.setupCard && a.label.length > 0 && a.label.length <= 20,
+    )
+  )
+    throw Error("invalid_reply");
+  const launch = actions.length === 2;
+  const postback = actions.at(-1)?.data;
+  const match =
+    postback &&
+    (launch
+      ? /^setup:preview:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(
+          postback,
+        )
+      : /^setup:confirm:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):[A-Za-z0-9_-]{43}$/.exec(
+          postback,
+        ));
+  if (
+    !match ||
+    actions.length > 2 ||
+    actions.at(-1)?.uri !== undefined ||
+    (launch &&
+      (actions[0]?.uri !== adminOrigin + "/line-harness#intent=" + match[1] ||
+        actions[0].data !== undefined))
+  )
+    throw Error("invalid_reply");
+  const title = launch ? "設定群組收錄" : "確認群組收錄";
+  return {
+    type: "flex",
+    altText: title,
+    contents: {
+      type: "bubble",
+      body: {
+        type: "box",
+        layout: "vertical",
+        contents: [
+          { type: "text", text: title, weight: "bold" },
+          {
+            type: "text",
+            wrap: true,
+            text: launch
+              ? "儲存草稿後回到這則訊息，查看最新設定。"
+              : "請核對上方完整說明。公告送達並完成授權後才開始收錄。",
+          },
+        ],
+      },
+      footer: {
+        type: "box",
+        layout: "vertical",
+        contents: actions.map((a) => ({
+          type: "button",
+          action: a.uri
+            ? { type: "uri", label: a.label, uri: a.uri }
+            : { type: "postback", label: a.label, data: a.data },
+        })),
+      },
+    },
+  };
+}
 export class LineClient {
   readonly http: ServiceClient;
-  constructor(token: string, fetcher: typeof fetch = fetch) {
+  readonly adminOrigin?: string;
+  constructor(
+    token: string,
+    fetcher: typeof fetch = fetch,
+    adminOrigin?: string,
+  ) {
+    if (
+      adminOrigin &&
+      (new URL(adminOrigin).origin !== adminOrigin ||
+        !adminOrigin.startsWith("https://"))
+    )
+      throw Error("invalid_admin_origin");
+    this.adminOrigin = adminOrigin;
     if (!token || token.length > 4096 || /[\s\x00-\x1f]/.test(token))
       throw new Error("invalid_line_credential");
     this.http = new ServiceClient(
@@ -22,12 +97,16 @@ export class LineClient {
     actions?: ReplyAction[],
     options?: { quoteToken?: string },
   ): Promise<ReplyReceipt> {
+    const card = actions?.some((a) => a.setupCard)
+      ? setupMessage(actions, this.adminOrigin)
+      : undefined;
     if (
       !token ||
       token.length > 512 ||
       !text.trim() ||
       text.length > 5000 ||
       (actions &&
+        !card &&
         (actions.length > 13 ||
           actions.some(
             (a) =>
@@ -50,7 +129,7 @@ export class LineClient {
           type: "text",
           text,
           ...(options?.quoteToken ? { quoteToken: options.quoteToken } : {}),
-          ...(actions?.length
+          ...(!card && actions?.length
             ? {
                 quickReply: {
                   items: actions.map((a) => ({
@@ -64,6 +143,7 @@ export class LineClient {
               }
             : {}),
         },
+        ...(card ? [card] : []),
       ],
     });
     const ids = Array.isArray(response.sentMessages)

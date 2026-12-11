@@ -1,9 +1,14 @@
+import { ManagedFiles } from "./managed-files.ts";
 import { z } from "zod";
 import type { Pool, PoolClient } from "pg";
 import { isAssetId } from "./asset-id.ts";
 import { createHash, randomBytes } from "node:crypto";
 import type { Store, InteractionFence } from "../persistence/store.ts";
-import type { AdminAuthority, Registration } from "./registration.ts";
+import {
+  CollectionUnavailableError,
+  type AdminAuthority,
+  type Registration,
+} from "./registration.ts";
 const uuid = (s: string) =>
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
     s,
@@ -31,9 +36,18 @@ export type SetupStage =
   | "begin_intent"
   | "read_draft"
   | "seed_draft";
+const groupSearch = z
+  .object({
+    cursor: z.union([z.literal(""), z.uuid()]).optional(),
+    groupId: z.uuid().optional(),
+    collectionId: z.string().refine(isAssetId).optional(),
+    pendingOnly: z.boolean().optional(),
+  })
+  .strict();
 export class Management {
   readonly store: Store;
   readonly registration: Registration;
+  readonly files: ManagedFiles;
   readonly ports: {
     authority: (userId: string) => Promise<AdminAuthority>;
     collections?: (cursor: string) => Promise<{
@@ -72,6 +86,7 @@ export class Management {
     this.store = store;
     this.registration = registration;
     this.ports = ports;
+    this.files = new ManagedFiles(store, (actor) => this.admin(actor));
   }
   async admin(actor: string) {
     if (!uuid(actor)) throw Error("admin_required");
@@ -233,11 +248,89 @@ export class Management {
       };
     });
   }
-  async collections(actor: string, cursor = "") {
-    await this.admin(actor);
-    if (cursor.length > 1024 || !this.ports.collections)
+  async collectionLabel(id: string) {
+    try {
+      const folder = await this.registration.approval(id);
+      if (!folder.name) throw Error("dependency_unavailable");
+      return { id: folder.id, name: folder.name };
+    } catch (error) {
+      if (error instanceof CollectionUnavailableError) return undefined;
+      throw error;
+    }
+  }
+  async collections(
+    actor: string,
+    cursor = "",
+    setupId?: string,
+    collectionId?: string,
+  ) {
+    const auth = await this.admin(actor);
+    if (
+      cursor.length > 1024 ||
+      (setupId !== undefined && !uuid(setupId)) ||
+      (collectionId !== undefined &&
+        (!isAssetId(collectionId) || setupId !== undefined || cursor))
+    )
       throw Error("invalid_management_request");
-    return this.ports.collections(cursor);
+    if (collectionId) {
+      const folder = await this.collectionLabel(collectionId);
+      return { collections: folder ? [folder] : [], hasMore: false };
+    }
+    if (!this.ports.collections) throw Error("management_unavailable");
+    if (!setupId) return this.ports.collections(cursor);
+    if (
+      !auth.bound ||
+      !/^U[0-9a-f]{32}$/.test(auth.lineUserId ?? "") ||
+      !Number.isSafeInteger(auth.bindingGeneration) ||
+      Number(auth.bindingGeneration) <= 0
+    )
+      throw Error("admin_binding_required");
+    const intent = (
+      await this.store.pool.query<{
+        group_id: string;
+        collection_id: string | null;
+      }>(
+        `SELECT i.group_id,i.collection_id FROM setup_intents i JOIN groups g ON g.id=i.group_id CROSS JOIN runtime_state rt
+       WHERE i.id=$1 AND g.channel_id=$2 AND i.line_actor_id=$3 AND i.expires_at>$4 AND i.group_revision=g.revision
+       AND rt.mode='open' AND i.runtime_generation=rt.generation AND NOT g.booking_only AND g.state NOT IN ('deleted','deleting','left')
+       AND (i.state='bootstrap' OR (i.state IN ('draft','preview') AND i.account_actor_id=$5 AND i.account_binding_generation=$6 AND i.admin_authorization_revision=$7))`,
+        [
+          setupId,
+          this.store.channelId,
+          auth.lineUserId,
+          this.store.now(),
+          actor,
+          auth.bindingGeneration,
+          auth.adminAuthorizationRevision,
+        ],
+      )
+    ).rows[0];
+    if (!intent) throw Error("setup_expired_or_changed");
+    const page = await this.ports.collections(cursor);
+    const ids = page.collections.map((folder) => folder.id);
+    if (intent.collection_id) ids.push(intent.collection_id);
+    const reserved = await this.registration.reservedByOtherGroups(
+      intent.group_id,
+      ids,
+    );
+    const collections = page.collections.filter(
+      (folder) => !reserved.has(folder.id),
+    );
+    let selectedCollection = collections.find(
+      (folder) => folder.id === intent.collection_id,
+    );
+    if (
+      !selectedCollection &&
+      intent.collection_id &&
+      !reserved.has(intent.collection_id)
+    ) {
+      selectedCollection = await this.collectionLabel(intent.collection_id);
+    }
+    return {
+      ...page,
+      collections,
+      ...(selectedCollection ? { selectedCollection } : {}),
+    };
   }
   async subjects(
     actor: string,
@@ -284,22 +377,61 @@ export class Management {
     return result;
   }
   async groups(actor: string, cursor = "", limit = 100) {
-    await this.admin(actor);
+    return (await this.searchGroups(actor, { cursor }, limit)).groups;
+  }
+  async searchGroups(actor: string, input: unknown, limit = 100) {
+    const auth = await this.admin(actor);
+    const parsed = groupSearch.safeParse(input);
     if (
-      (cursor && !uuid(cursor)) ||
+      !parsed.success ||
       !Number.isSafeInteger(limit) ||
       limit < 1 ||
       limit > 100
     )
       throw Error("invalid_management_request");
-    const r = await this.store.pool.query(
-      `SELECT g.id,g.display_name,g.state,g.revision,g.booking_only AS "bookingOnly",g.sharing_enabled,g.collection_id,
-   count(s.id)::int AS source_count,count(s.id) FILTER(WHERE s.state='failed')::int AS failed_count
-   FROM (SELECT * FROM groups WHERE channel_id=$1 AND ($3::uuid IS NULL OR id>$3) ORDER BY id LIMIT $4) g LEFT JOIN sources s ON s.group_id=g.id AND s.state NOT IN ('revoked','expired') AND s.expires_at>$2
-   WHERE g.channel_id=$1 GROUP BY g.id,g.display_name,g.state,g.revision,g.booking_only,g.sharing_enabled,g.collection_id ORDER BY g.id`,
-      [this.store.channelId, this.store.now(), cursor || null, limit],
+    const { cursor, groupId, collectionId, pendingOnly } = parsed.data;
+    const page = await this.store.pool.query(
+      `WITH candidates AS (
+        SELECT g.id,g.display_name,g.state,g.revision,g.booking_only AS "bookingOnly",g.sharing_enabled,g.collection_id,
+          EXISTS (
+            SELECT 1 FROM setup_intents i CROSS JOIN runtime_state r
+            WHERE i.group_id=g.id AND g.state NOT IN ('deleted','deleting','left') AND r.mode='open'
+              AND i.line_actor_id=$6 AND i.group_revision=g.revision AND i.runtime_generation=r.generation AND i.expires_at>$2
+              AND (i.state='bootstrap' OR (i.state IN ('draft','preview') AND i.account_actor_id=$7 AND i.account_binding_generation=$8 AND i.admin_authorization_revision=$9))
+          ) AS "pendingSetup"
+        FROM groups g WHERE channel_id=$1 AND ($3::uuid IS NULL OR g.id>$3)
+          AND ($4::uuid IS NULL OR g.id=$4) AND ($5::text IS NULL OR g.collection_id=$5)
+      ), page AS (
+        SELECT * FROM candidates WHERE NOT $10::boolean OR "pendingSetup" ORDER BY id LIMIT $11
+      )
+      SELECT page.*,counts.source_count,counts.failed_count FROM page
+      CROSS JOIN LATERAL (
+        SELECT count(*)::int AS source_count,count(*) FILTER(WHERE s.state='failed')::int AS failed_count
+        FROM sources s WHERE s.group_id=page.id AND s.state NOT IN ('revoked','expired') AND s.expires_at>$2
+      ) counts ORDER BY page.id`,
+      [
+        this.store.channelId,
+        this.store.now(),
+        cursor || null,
+        groupId ?? null,
+        collectionId ?? null,
+        auth.bound && /^U[0-9a-f]{32}$/.test(auth.lineUserId ?? "")
+          ? auth.lineUserId
+          : null,
+        actor,
+        auth.bindingGeneration ?? null,
+        auth.adminAuthorizationRevision,
+        pendingOnly ?? false,
+        limit + 1,
+      ],
     );
-    return r.rows;
+    const groups = page.rows.slice(0, limit),
+      hasMore = page.rows.length > limit;
+    return {
+      groups,
+      hasMore,
+      ...(hasMore ? { cursor: groups.at(-1)!.id as string } : {}),
+    };
   }
   async group(actor: string, id: string) {
     await this.admin(actor);
@@ -364,11 +496,17 @@ export class Management {
     // Seed only a new draft; reopening must preserve unsaved-in-group choices.
     if (setup.state === "bootstrap" && g.state !== "pending") {
       onStage?.("seed_draft");
-      return this.configure(actor, intent, {
-        sharing: g.sharing_enabled,
-        ...(g.sharing_enabled ? { collectionId: g.collection_id } : {}),
-        expectedRevision: setup.revision!,
-      });
+      try {
+        return await this.configure(actor, intent, {
+          sharing: g.sharing_enabled,
+          ...(g.sharing_enabled ? { collectionId: g.collection_id } : {}),
+          expectedRevision: setup.revision!,
+        });
+      } catch (error) {
+        if (g.sharing_enabled && error instanceof CollectionUnavailableError)
+          return setup;
+        throw error;
+      }
     }
     return setup;
   }
@@ -388,6 +526,7 @@ export class Management {
       return {
         id,
         state: "binding_required",
+        bookingOnly: intent.booking_only,
         expiresAt: intent.expires_at.toISOString(),
       };
     if (!a.allowed || a.actorUserId !== actor) throw Error("admin_required");

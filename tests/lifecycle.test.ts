@@ -420,3 +420,39 @@ test(
     );
   },
 );
+
+test(
+  "collection discovery labels require negotiation and current active binding",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const { pool, access } = await fixture(t);
+    const collectionId = "c".repeat(32);
+    await pool.query(
+      "UPDATE groups SET sharing_enabled=true,collection_id=$1,acl_revision=1,binding_generation=1,display_name='Test Group'",
+      [collectionId],
+    );
+    const request = {
+      version: 1,
+      mode: "control",
+      collectionId,
+      aclRevision: 1,
+      bindingGeneration: 1,
+    };
+    const batch = { version: 1, requests: [{ id: "0", request }] };
+    assert.equal(
+      (await access.checkBatch(batch, true)).decisions[0]?.decision
+        .sourceGroupName,
+      "Test Group",
+    );
+    assert.equal(
+      (await access.checkBatch(batch)).decisions[0]?.decision.sourceGroupName,
+      undefined,
+    );
+    await pool.query("UPDATE groups SET state='paused'");
+    assert.equal(
+      (await access.checkBatch(batch, true)).decisions[0]?.decision
+        .sourceGroupName,
+      undefined,
+    );
+  },
+);

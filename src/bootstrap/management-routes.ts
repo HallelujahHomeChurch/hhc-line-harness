@@ -11,6 +11,9 @@ export function managementRoutes(
     throw Error("invalid_management_credential");
   const prefix = "/api/line/harness/admin";
   const routes = [
+    ["POST", `${prefix}/files/search`],
+    ["POST", `${prefix}/files/:id/retry`],
+    ["POST", `${prefix}/files/:id/remove`],
     ["GET", `${prefix}/groups`],
     ["POST", `${prefix}/groups/search`],
     ["POST", `${prefix}/groups/:id/setup`],
@@ -59,6 +62,18 @@ export function managementRoutes(
         let setupStage: SetupStage | undefined;
         const started = performance.now();
         try {
+          if (url === `${prefix}/files/search`)
+            return await management.files.search(actor, body);
+          if (
+            url === `${prefix}/files/:id/retry` ||
+            url === `${prefix}/files/:id/remove`
+          )
+            return await management.files.mutate(
+              actor,
+              request.params.id!,
+              url.endsWith("/retry") ? "retry" : "remove",
+              body,
+            );
           if (url === `${prefix}/groups/:id/setup`) {
             if (Object.keys(body).length)
               throw Error("invalid_management_request");
@@ -74,19 +89,8 @@ export function managementRoutes(
             return await management.retainedGroups(actor, body);
           if (url === `${prefix}/retained-groups/revalidate`)
             return await management.revalidateRetainedGroup(actor, body);
-          if (url === `${prefix}/groups/search`) {
-            if (
-              Object.keys(body).some((k) => k !== "cursor") ||
-              (body.cursor !== undefined && typeof body.cursor !== "string")
-            )
-              throw Error("invalid_management_request");
-            return {
-              groups: await management.groups(
-                actor,
-                body.cursor as string | undefined,
-              ),
-            };
-          }
+          if (url === `${prefix}/groups/search`)
+            return await management.searchGroups(actor, body);
           if (url === `${prefix}/subjects/search`) {
             if (
               Object.keys(body).some(
@@ -106,13 +110,21 @@ export function managementRoutes(
           }
           if (url === `${prefix}/collections/search`) {
             if (
-              Object.keys(body).some((k) => k !== "cursor") ||
-              (body.cursor !== undefined && typeof body.cursor !== "string")
+              Object.keys(body).some(
+                (k) => !["cursor", "setupId", "collectionId"].includes(k),
+              ) ||
+              (body.cursor !== undefined && typeof body.cursor !== "string") ||
+              (body.setupId !== undefined &&
+                typeof body.setupId !== "string") ||
+              (body.collectionId !== undefined &&
+                typeof body.collectionId !== "string")
             )
               throw Error("invalid_management_request");
             return await management.collections(
               actor,
               body.cursor as string | undefined,
+              body.setupId as string | undefined,
+              body.collectionId as string | undefined,
             );
           }
           if (url === `${prefix}/collections`) {
@@ -129,7 +141,10 @@ export function managementRoutes(
               actor,
               request.params.id!,
             );
-            return { readers: collection.readers ?? [] };
+            return {
+              collectionId: collection.id,
+              readers: collection.readers ?? [],
+            };
           }
           if (url.endsWith("/revoke-preview")) {
             if (
@@ -150,7 +165,7 @@ export function managementRoutes(
           if (method === "GET")
             return request.params.id
               ? await management.setup(actor, request.params.id)
-              : { groups: await management.groups(actor) };
+              : await management.searchGroups(actor, {});
           if (method === "PUT") {
             if (
               Object.keys(body).some(
