@@ -7,6 +7,7 @@ import {
 import { auditEvent, auditEventSchema } from "../audit/outbox.ts";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
+import { isDeepStrictEqual } from "node:util";
 import type { Store } from "../persistence/store.ts";
 import { invalidate } from "./lifecycle.ts";
 const number = z
@@ -489,6 +490,34 @@ export class Recovery {
       );
     });
   }
+  async checkRestoredOutbox(generation: string, signature: string) {
+    positive.parse(generation);
+    return this.store.transaction(async (c) => {
+      await c.query(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+      );
+      const proof = await c.query(
+        "SELECT 1 FROM runtime_state r JOIN recovery_records p ON p.generation=r.generation WHERE r.mode='closed' AND r.generation=$1 AND p.journal_signature=$2 AND p.reconciled_at IS NOT NULL AND p.admitted_at IS NULL",
+        [generation, signature],
+      );
+      if (proof.rowCount !== 1) throw new Error("restore_not_verified");
+      const { rows } = await c.query(
+        "SELECT * FROM audit_outbox WHERE state='pending' OR (state='dead_letter' AND action IN ('line.source.retry','line.source.unshare')) ORDER BY id LIMIT 100001",
+      );
+      if (rows.length > 100000) throw new Error("journal_limit");
+      for (const row of rows) {
+        if (row.state !== "pending" || row.lease_until !== null)
+          throw new Error("restored_audit_not_ready");
+        const event = auditEvent(row);
+        if (
+          row.payload !== null &&
+          !isDeepStrictEqual(event, auditEventSchema.parse(row.payload))
+        )
+          throw new Error("audit_restore_conflict");
+      }
+      return { pending: rows.length };
+    });
+  }
   async admit(generation: string, signature: string) {
     positive.parse(generation);
     await this.store.transaction(async (c) => {
@@ -508,6 +537,10 @@ export class Recovery {
         proof.admitted_at
       )
         throw new Error("restore_not_verified");
+      const fileAudit = await c.query(
+        "SELECT 1 FROM audit_outbox WHERE action IN ('line.source.retry','line.source.unshare') AND state<>'delivered' LIMIT 1",
+      );
+      if (fileAudit.rowCount) throw new Error("restored_file_audit_pending");
       await c.query("UPDATE runtime_state SET mode='open'");
       await c.query(
         "UPDATE recovery_records SET admitted_at=$2 WHERE generation=$1",

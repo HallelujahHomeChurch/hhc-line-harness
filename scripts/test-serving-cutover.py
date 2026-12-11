@@ -30,6 +30,43 @@ class CutoverTest(unittest.TestCase):
         with patch.dict(cutover.os.environ,{'GITHUB_SHA':'main', 'GITHUB_RUN_ID':'123','GITHUB_RUN_ATTEMPT':'2'}), self.assertRaises(ValueError):
             cutover.dispatcher_receipt('revision',image)
 
+    def test_restore_requires_stopped_writers_and_exact_staged_pair(self):
+        import copy
+        image='alive.azurecr.io/hhc-line-harness@sha256:'+'1'*64
+        receipt={'recoveryImage':image,'servingImage':image,'sourceSha':'a'*40,'releaseRun':'123','releaseAttempt':'2'}
+        template=lambda command: {'containers':[{'image':image,'command':command}]}
+        api={'runningStatus':'Stopped','latestRevisionName':'ready','latestReadyRevisionName':'ready','template':template(None)}
+        revision={'name':'ready','properties':{'active':True,'replicas':0,'template':template(None)}}
+        job={'configuration':{'triggerType':'Manual'},'template':template(['node','dist/src/worker.js'])}
+        def run(mutation=None, staged=True):
+            a,r,j=copy.deepcopy((api,revision,job))
+            replicas=[]; executions=[]
+            if mutation: mutation(a,r,j,replicas,executions)
+            def az(*args):
+                if args[0]=='show': return {'properties':a}
+                if args[0]=='revision': return [r]
+                if args[0]=='replica': return replicas
+                if args[1]=='execution': return executions
+                if args[-1].endswith('embedding'):
+                    return {'properties':dict(j,template=template(['node','dist/src/embedding-worker.js']))}
+                return {'properties':j}
+            with patch.object(cutover,'az',az):
+                return cutover.recovery_writers_stopped(receipt, staged)
+        self.assertTrue(run()['stagedPairVerified'])
+        for mutate in [
+            lambda a,r,j,rs,es:a.update(runningStatus='Running'),
+            lambda a,r,j,rs,es:rs.append({}),
+            lambda a,r,j,rs,es:j['configuration'].update(triggerType='Schedule'),
+            lambda a,r,j,rs,es:es.append({'properties':{'status':'Running'}}),
+        ]:
+            with self.assertRaises(ValueError): run(mutate,False)
+        for mutate in [
+            lambda a,r,j,rs,es:r['properties']['template']['containers'][0].update(image='old'),
+            lambda a,r,j,rs,es:j['template']['containers'][0].update(command=['wrong']),
+        ]:
+            self.assertTrue(run(mutate,False)['writersStopped'])
+            with self.assertRaises(ValueError): run(mutate)
+
     def test_draining_inactive_replica_blocks_receipt(self):
         image = 'candidate'
         def check(old_replicas, new_replicas):
@@ -37,7 +74,7 @@ class CutoverTest(unittest.TestCase):
                 if args[0] == 'show':
                     return {'properties':{'runningStatus':'Running','latestRevisionName':'new','latestReadyRevisionName':'new'}}
                 if args[0] == 'revision':
-                    return [{'name': name, 'properties': {'active': name=='new', 'healthState':'Healthy', 'template':{'containers':[{'image':image}]}}} for name in ['old','new']]
+                    return [{'name': name, 'properties': {'active': name=='new', 'replicas':len(new_replicas if name=='new' else old_replicas), 'healthState':'Healthy', 'template':{'containers':[{'image':image}]}}} for name in ['old','new']]
                 if args[0] == 'replica':
                     return new_replicas if args[-1] == 'new' else old_replicas
                 raise AssertionError(args)

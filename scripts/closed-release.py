@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from serving_replicas import replica_count
 
 SUBSCRIPTION = '3765a72c-2c30-492c-8b88-7a26522903f8'
 GROUP = 'hhc-line-harness'
@@ -313,6 +314,8 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
         verify(actual, render(stage, current, secrets, serving)['resources'][0])
         if stage == 'api':
             revisions = az(*command, 'revision','list','-g',GROUP,'-n',name,'--all')
+            for revision in revisions:
+                replica_count(revision, az(*command,'replica','list','-g',GROUP,'-n',name,'--revision',revision['name']))
             if props['latestRevisionName'] != props['latestReadyRevisionName']:
                 if not recover:
                     raise ValueError('serving revision not ready')
@@ -325,7 +328,7 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
             if len(active) != 1 or active[0]['name'] != props['latestReadyRevisionName'] or active[0]['properties']['healthState'] != 'Healthy':
                 raise ValueError('single healthy serving revision required')
             for revision in revisions:
-                if revision['properties']['active'] or revision['properties'].get('replicas',0):
+                if revision['properties']['active'] or revision['properties']['replicas']:
                     check_template(stage, revision['properties']['template'])
         else:
             for execution in az(*command,'execution','list','-g',GROUP,'-n',name):

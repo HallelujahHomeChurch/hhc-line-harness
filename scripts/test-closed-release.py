@@ -25,9 +25,11 @@ class ReleaseTest(unittest.TestCase):
             apps = {s:release.render(s,old_image,secrets,serving)['resources'][0] for s in ['api','worker','embedding']}
             api = apps['api']['properties']
             api.update({'latestRevisionName':'ready','latestReadyRevisionName':'ready','runningStatus':'Running'})
-            revisions = [{'name':'ready','properties':{'active':True,'healthState':'Healthy','template':api['template']}}]
+            revisions = [{'name':'ready','properties':{'active':True,'replicas':1,'healthState':'Healthy','template':api['template']}}]
             executions = {s:[{'properties':{'status':'Running','template':apps[s]['properties']['template']}}] for s in ['worker','embedding']}
             if mutation: mutation(apps,revisions,executions)
+            for index,rev in enumerate(revisions):
+                rev.setdefault('name','old-'+str(index))
             for stage, rows in executions.items():
                 for index, row in enumerate(rows):
                     row['name'] = 'hhc-line-harness-'+stage+'-'+str(index)
@@ -36,6 +38,9 @@ class ReleaseTest(unittest.TestCase):
                     return next(e for rows in executions.values() for e in rows if e['name'] == args[-1])
                 if 'show' in args:
                     return apps[args[args.index('-n')+1].split('-')[-1]]
+                if 'replica' in args:
+                    p = next(r['properties'] for r in revisions if r['name'] == args[-1])
+                    return [{}] * p.get('fixtureInventory',p.get('replicas') or 0)
                 if 'revision' in args: return revisions
                 if 'execution' in args: return executions[args[args.index('-n')+1].split('-')[-1]]
                 raise AssertionError('unexpected write')
@@ -118,6 +123,11 @@ class ReleaseTest(unittest.TestCase):
                 t['initContainers']=empty
                 t['containers'][0].update(command=empty,args=empty)
             check(normalized,application=True)
+        for evidence in ({}, {'replicas':None}, {'replicas':False}, {'replicas':0,'fixtureInventory':1}, {'replicas':1,'fixtureInventory':0}):
+            def uncertain(apps,revisions,executions):
+                revisions.append({'name':'retiring','properties':{'active':False,**evidence,'template':unreviewed}})
+            with self.subTest(evidence=evidence), self.assertRaisesRegex(ValueError,'replica count'):
+                check(uncertain,application=True)
         for settings in [None, dict(serving,BOOKING_VEHICLE_CONFIG='{}')]:
             with self.assertRaisesRegex(ValueError,'admission'):
                 release.verify_serving_writers(IMAGE,secrets,settings,release.BOOKING_BASE_IMAGE)

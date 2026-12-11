@@ -312,6 +312,12 @@ try {
   const leased = drain();
   assert.equal(leased.status, 3);
   assert.match(leased.stdout, /pending 2 leased 2 dead_letter 0/);
+  // Preserve the authenticated journal while delivery is pending. The
+  // compatible recovery/dispatcher pair must handle these same facts on restore.
+  const { Recovery } = await import("../dist/src/domain/recovery.js");
+  const currentRecovery = new Recovery(store, "a".repeat(64));
+  await currentRecovery.quiesce();
+  const pendingJournal = await currentRecovery.exportJournal();
   const delivered = [];
   const afterRetry = new Store(
     pool,
@@ -333,12 +339,9 @@ try {
   const history = drain();
   assert.equal(history.status, 3);
   assert.match(history.stdout, /delivered 2 retained 2/);
-  const { Recovery } = await import("../dist/src/domain/recovery.js");
   const { Recovery: OldRecovery } = await import(
     resolve(deployed, "dist/src/domain/recovery.js")
   );
-  const currentRecovery = new Recovery(store, "a".repeat(64));
-  await currentRecovery.quiesce();
   await assert.rejects(new OldRecovery(store, "a".repeat(64)).exportJournal(), {
     name: "ZodError",
   });
@@ -366,14 +369,56 @@ try {
     { name: "ZodError" },
   );
   const compatibleRecovery = new Recovery(late, "a".repeat(64));
-  await compatibleRecovery.restore(archived, cutoff, "2");
+  await assert.rejects(
+    new OldRecovery(late, "a".repeat(64)).restore(pendingJournal, cutoff, "2"),
+    { name: "ZodError" },
+  );
+  await compatibleRecovery.restore(pendingJournal, cutoff, "2");
+  assert.deepEqual(
+    await states(),
+    actions.map(() => ({ state: "pending", error_code: null })),
+  );
+  await assert.rejects(
+    compatibleRecovery.checkRestoredOutbox("2", "0".repeat(64)),
+    /restore_not_verified/,
+  );
+  assert.deepEqual(
+    await compatibleRecovery.checkRestoredOutbox("2", pendingJournal.signature),
+    { pending: 2 },
+  );
+  await assert.rejects(
+    compatibleRecovery.admit("2", pendingJournal.signature),
+    /restored_file_audit_pending/,
+  );
+  const restored = [];
+  const compatibleDispatcher = new AuditDispatcher(late, async (event) => {
+    restored.push(event.action);
+  });
+  await compatibleDispatcher.processOne();
+  await compatibleDispatcher.processOne();
+  assert.deepEqual(restored.sort(), actions);
   assert.deepEqual(
     await states(),
     actions.map(() => ({ state: "delivered", error_code: null })),
   );
+  assert.deepEqual(
+    await compatibleRecovery.checkRestoredOutbox("2", pendingJournal.signature),
+    { pending: 0 },
+  );
   assert.equal(
     (await pool.query("SELECT mode FROM runtime_state")).rows[0].mode,
     "closed",
+  );
+  // A later restore of the separately held delivered-history journal also
+  // remains compatible and preserves delivered status without dispatch replay.
+  await compatibleRecovery.restore(archived, cutoff, "3");
+  assert.deepEqual(
+    await compatibleRecovery.checkRestoredOutbox("3", archived.signature),
+    { pending: 0 },
+  );
+  assert.deepEqual(
+    await states(),
+    actions.map(() => ({ state: "delivered", error_code: null })),
   );
   await pool.query("DELETE FROM schema_migrations WHERE name LIKE '034_%'");
   await assert.rejects(expand(), /unreviewed_online_baseline/);
