@@ -21,7 +21,7 @@
 
 固定使用 pdfjs-dist 6.5.438、fflate 0.8.3、fast-xml-parser 5.12.0。上限：25 MiB 原件、256 ZIP entries、32 worksheets、8 MiB 實際解壓 XML、64 層 XML、100,000 cells、250,000 文字字元。拒絕 DTD／自訂 entity、畸形 XML、加密或不可解析文件；失敗仍保留原件的可用狀態。
 
-擷取子程序使用 Node 26.14.0 LTS permissions，僅讀指定暫存檔、解析程式及依賴；無憑證環境、網路、寫入、子程序、worker 或 native addon 權限，禁止字串產生程式碼。192 MiB V8 heap、8 秒 wall timeout、2 MiB combined output cap。這些是可信解析器處理不可信資料的限制，**不是能執行惡意程式的安全沙箱**；正式環境仍須採 Task 10 的容器 CPU／記憶體限制。[Node permission model](https://github.com/nodejs/node/blob/v26.14.0/doc/api/permissions.md)
+擷取子程序使用 Node 26.15.0 LTS permissions，僅讀指定暫存檔、解析程式及依賴；無憑證環境、網路、寫入、子程序、worker 或 native addon 權限，禁止字串產生程式碼。192 MiB V8 heap、8 秒 wall timeout、2 MiB combined output cap。這些是可信解析器處理不可信資料的限制，**不是能執行惡意程式的安全沙箱**；正式環境仍須採 Task 10 的容器 CPU／記憶體限制。[Node permission model](https://github.com/nodejs/node/blob/v26.15.0/doc/api/permissions.md)
 
 ## 搜尋結果與證據
 
