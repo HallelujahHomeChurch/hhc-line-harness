@@ -265,6 +265,17 @@ try {
   const oldDispatcher = new OldDispatcher(store, async () => {
     throw new Error("old dispatcher must not send these actions");
   });
+  const openTx = await pool.connect();
+  try {
+    await openTx.query(
+      "BEGIN; SET LOCAL application_name = 'hhc-line-harness'",
+    );
+    assert.equal(drain().status, 3);
+  } finally {
+    await openTx.query("ROLLBACK");
+    openTx.release();
+  }
+  assert.equal(drain().status, 0);
   // Reproduce the unsafe order inside a disposable test schema.
   await writeFacts();
   await oldDispatcher.processOne();
@@ -274,13 +285,16 @@ try {
     actions.map(() => ({ state: "dead_letter", error_code: "invalid_event" })),
   );
   assert.equal(drain().status, 3);
-  await pool.query("DELETE FROM audit_outbox WHERE action=ANY($1)", [actions]);
-  // Closed Gateway, retired old dispatcher, then new writes and delivery.
-  assert.equal(await oldDispatcher.processOne(), false);
-  await writeFacts();
+  // After the old dispatcher retires, replay the exact immutable facts with the compatible dispatcher.
   const unavailable = new AuditDispatcher(store, async () => {
     throw new Error("fixture outage");
   });
+  for (const { id } of (
+    await pool.query("SELECT id FROM audit_outbox WHERE action=ANY($1)", [
+      actions,
+    ])
+  ).rows)
+    await unavailable.retry(id);
   await unavailable.processOne();
   await unavailable.processOne();
   assert.deepEqual(
@@ -316,17 +330,23 @@ try {
     actions.map(() => ({ state: "delivered", error_code: null })),
   );
   assert.equal(await oldDispatcher.processOne(), false);
-  const openTx = await pool.connect();
-  try {
-    await openTx.query(
-      "BEGIN; SET LOCAL application_name = 'hhc-line-harness'",
-    );
-    assert.equal(drain().status, 3);
-  } finally {
-    await openTx.query("ROLLBACK");
-    openTx.release();
-  }
-  assert.equal(drain().status, 0);
+  const history = drain();
+  assert.equal(history.status, 3);
+  assert.match(history.stdout, /delivered 2 retained 2/);
+  const { Recovery } = await import("../dist/src/domain/recovery.js");
+  const { Recovery: OldRecovery } = await import(
+    resolve(deployed, "dist/src/domain/recovery.js")
+  );
+  const currentRecovery = new Recovery(store, "a".repeat(64));
+  await currentRecovery.quiesce();
+  await assert.rejects(new OldRecovery(store, "a".repeat(64)).exportJournal(), {
+    name: "ZodError",
+  });
+  const snapshot = JSON.parse((await currentRecovery.exportJournal()).payload);
+  assert.deepEqual(
+    snapshot.audit.map((fact) => fact.event.action).sort(),
+    actions,
+  );
   await pool.query("DELETE FROM schema_migrations WHERE name LIKE '034_%'");
   await assert.rejects(expand(), /unreviewed_online_baseline/);
   console.log(

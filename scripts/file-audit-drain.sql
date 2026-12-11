@@ -9,18 +9,20 @@ WITH api AS (
   WHERE datname = current_database() AND application_name = 'hhc-line-harness'
     AND (state IS NULL OR xact_start <= transaction_timestamp())
 ), facts AS (
-  SELECT count(*) FILTER (WHERE state = 'pending') AS pending,
+  SELECT count(*) AS retained,
+         count(*) FILTER (WHERE state = 'pending') AS pending,
          count(*) FILTER (WHERE state = 'pending' AND lease_until > now()) AS leased,
-         count(*) FILTER (WHERE state = 'dead_letter') AS dead_letter
+         count(*) FILTER (WHERE state = 'dead_letter') AS dead_letter,
+         count(*) FILTER (WHERE state = 'delivered') AS delivered
   FROM audit_outbox WHERE action IN ('line.source.retry', 'line.source.unshare')
 )
-SELECT pending, leased, dead_letter, in_flight, (pending = 0 AND dead_letter = 0 AND in_flight = 0) AS drained FROM facts, api
+SELECT pending, leased, dead_letter, delivered, retained, in_flight, (retained = 0 AND in_flight = 0) AS compatible FROM facts, api
 \gset
-\echo file_audit_pending :pending leased :leased dead_letter :dead_letter api_transactions :in_flight
+\echo file_audit_pending :pending leased :leased dead_letter :dead_letter delivered :delivered retained :retained api_transactions :in_flight
 COMMIT;
-\if :drained
-\echo File audit drain verified
+\if :compatible
+\echo No retained file audit actions or earlier API transactions
 \else
-\echo Keep the compatible dispatcher serving and reconcile Audit delivery.
-DO $$ BEGIN RAISE EXCEPTION 'file audit not drained'; END $$;
+\echo Keep a compatible dispatcher and recovery tool for all retained facts.
+DO $$ BEGIN RAISE EXCEPTION 'file audit history or active API transaction requires compatible runtime'; END $$;
 \endif

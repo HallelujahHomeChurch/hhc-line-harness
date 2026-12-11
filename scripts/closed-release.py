@@ -186,7 +186,19 @@ def check_preview(preview, stage):
 def az(*args):
     return json.loads(subprocess.check_output(['az', *args, '--only-show-errors', '-o', 'json']))
 
+def verify_entrypoint(template, expected):
+    def array(obj, key):
+        value = obj.get(key)
+        return [] if value is None else value
+    if array(template,'initContainers') != array(expected,'initContainers') or len(template['containers']) != 1:
+        raise ValueError('container entrypoint differs from reviewed manifest')
+    for key in ('command','args'):
+        if array(template['containers'][0],key) != array(expected['containers'][0],key):
+            raise ValueError('container entrypoint differs from reviewed manifest')
+
+
 def verify(actual, expected):
+    verify_entrypoint(actual['properties']['template'], expected['properties']['template'])
     # Azure normalizes resource ID casing in identity readback.
     if actual['identity']['type'] != 'UserAssigned' or {key.lower() for key in actual['identity']['userAssignedIdentities']} != {key.lower() for key in expected['identity']['userAssignedIdentities']}:
         raise ValueError('runtime identity mismatch')
@@ -253,17 +265,19 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
         raise ValueError('serving release requires unchanged helper-only admission')
     stranded = False
     allowed = {base_image, image}
-    def check_template(template):
+    def check_template(stage, template):
         containers = template['containers']
         if len(containers) != 1 or containers[0]['image'] not in allowed:
             raise ValueError('unverified writer image')
+        expected = render(stage, containers[0]['image'], secrets, serving)['resources'][0]
+        verify_entrypoint(template, expected['properties']['template'])
         return containers[0]['image']
     for stage in ['api','worker','embedding']:
         name = 'hhc-line-harness-' + stage
         command = ['containerapp'] + ([] if stage == 'api' else ['job'])
         actual = az(*command, 'show', '-g', GROUP, '-n', name)
         props = actual['properties']
-        current = check_template(props['template'])
+        current = check_template(stage, props['template'])
         verify(actual, render(stage, current, secrets, serving)['resources'][0])
         if stage == 'api':
             revisions = az(*command, 'revision','list','-g',GROUP,'-n',name,'--all')
@@ -280,11 +294,11 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
                 raise ValueError('single healthy serving revision required')
             for revision in revisions:
                 if revision['properties']['active'] or revision['properties'].get('replicas',0):
-                    check_template(revision['properties']['template'])
+                    check_template(stage, revision['properties']['template'])
         else:
             for execution in az(*command,'execution','list','-g',GROUP,'-n',name):
                 if execution['properties']['status'] not in ['Succeeded','Stopped','Failed']:
-                    check_template(execution['properties']['template'])
+                    check_template(stage, execution['properties']['template'])
     return stranded
 
 def verify_schema_job(image, secrets, serving):

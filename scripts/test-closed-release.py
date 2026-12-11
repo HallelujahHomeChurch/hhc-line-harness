@@ -47,7 +47,7 @@ class ReleaseTest(unittest.TestCase):
         def mixed_rollout(apps, revisions, executions):
             apps['api']['properties']['template']['containers'][0]['image'] = IMAGE
             apps['worker']['properties']['template']['containers'][0]['image'] = IMAGE
-            executions['worker'] = [{'properties':{'status':'Running','template':{'containers':[{'image':old}]}}}]
+            executions['worker'] = [{'properties':{'status':'Running','template':{'containers':[{'image':old,'command':['node','dist/src/worker.js']}]}}}]
             revisions.append({'properties':{'active':False,'replicas':1,'template':{'containers':[{'image':old}]}}})
         check(mixed_rollout)
         retired = 'alive.azurecr.io/hhc-line-harness@sha256:8a0e17ccf6b65c047a8f0167666e03b055a2e2b4713d8b5c06a28899c31cb614'
@@ -64,6 +64,29 @@ class ReleaseTest(unittest.TestCase):
         ]
         for change in unsafe:
             with self.assertRaises(ValueError): check(change)
+        for source in ('ready','draining','worker'):
+            for key, override in [('command',['unreviewed']),('args',['unreviewed']),('initContainers',[{'name':'extra'}])]:
+                def override_entry(apps,revisions,executions):
+                    import copy
+                    if source == 'worker':
+                        template = copy.deepcopy(executions['worker'][0]['properties']['template'])
+                        executions['worker'][0]['properties']['template'] = template
+                    else:
+                        template = copy.deepcopy(revisions[0]['properties']['template'])
+                        if source == 'draining':
+                            revisions.append({'properties':{'active':False,'replicas':1,'template':template}})
+                        else:
+                            revisions[0]['properties']['template']=template
+                    obj = template if key == 'initContainers' else template['containers'][0]
+                    obj[key] = override
+                with self.subTest(source=source,key=key), self.assertRaisesRegex(ValueError,'entrypoint'):
+                    check(override_entry, application=True)
+        for empty in (None, []):
+            def normalized(apps,revisions,executions):
+                t=revisions[0]['properties']['template']
+                t['initContainers']=empty
+                t['containers'][0].update(command=empty,args=empty)
+            check(normalized,application=True)
         for settings in [None, dict(serving,BOOKING_VEHICLE_CONFIG='{}')]:
             with self.assertRaisesRegex(ValueError,'admission'):
                 release.verify_serving_writers(IMAGE,secrets,settings,release.BOOKING_BASE_IMAGE)
@@ -109,6 +132,9 @@ class ReleaseTest(unittest.TestCase):
             lambda r: r[1]['properties'].update(trafficWeight=1),
             lambda r: r[1]['properties']['template']['containers'][0].update(image=release.APPLICATION_BASE_IMAGE),
             lambda r: r[0]['properties']['template']['containers'][0]['env'].pop(),
+            lambda r: r[0]['properties']['template']['containers'][0].update(command=['extra']),
+            lambda r: r[1]['properties']['template']['containers'][0].update(args=['extra']),
+            lambda r: r[0]['properties']['template'].update(initContainers=[{'name':'extra'}]),
             lambda r: r.append(revision('unexpected',IMAGE,0)),
             lambda r: r.pop(0)
         ]:
