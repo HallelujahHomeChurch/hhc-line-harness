@@ -1,7 +1,7 @@
 // Runs against the builds of the actual serving commit and the release candidate.
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import pg from "pg";
@@ -226,6 +226,107 @@ try {
       "10",
       table,
     );
+  const { Store } = await import("../dist/src/persistence/store.js");
+  const { AuditDispatcher } = await import("../dist/src/audit/outbox.js");
+  const { AuditDispatcher: OldDispatcher } = await import(
+    resolve(deployed, "dist/src/audit/outbox.js")
+  );
+  const store = new Store(pool, undefined, bot, () => new Date(now));
+  const actions = ["line.source.retry", "line.source.unshare"];
+  const writeFacts = () =>
+    pool.query(
+      "INSERT INTO audit_outbox(action,actor_user_id,target_id,target_revision,occurred_at,next_attempt_at) SELECT action,$1,$2,1,$3,$3 FROM unnest($4::text[]) action",
+      [randomUUID(), randomUUID(), new Date(now), actions],
+    );
+  const drain = () =>
+    spawnSync(
+      "psql",
+      ["-X", "-v", "ON_ERROR_STOP=1", "-f", "scripts/file-audit-drain.sql"],
+      {
+        env: {
+          ...process.env,
+          PGHOST: url.hostname,
+          PGPORT: url.port || "5432",
+          PGDATABASE: url.pathname.slice(1),
+          PGUSER: decodeURIComponent(url.username),
+          PGPASSWORD: decodeURIComponent(url.password),
+          PGOPTIONS: "-c search_path=" + schema + ",public",
+        },
+        encoding: "utf8",
+      },
+    );
+  const states = async () =>
+    (
+      await pool.query(
+        "SELECT state,error_code FROM audit_outbox WHERE action=ANY($1) ORDER BY action",
+        [actions],
+      )
+    ).rows;
+  const oldDispatcher = new OldDispatcher(store, async () => {
+    throw new Error("old dispatcher must not send these actions");
+  });
+  // Reproduce the unsafe order inside a disposable test schema.
+  await writeFacts();
+  await oldDispatcher.processOne();
+  await oldDispatcher.processOne();
+  assert.deepEqual(
+    await states(),
+    actions.map(() => ({ state: "dead_letter", error_code: "invalid_event" })),
+  );
+  assert.equal(drain().status, 3);
+  await pool.query("DELETE FROM audit_outbox WHERE action=ANY($1)", [actions]);
+  // Closed Gateway, retired old dispatcher, then new writes and delivery.
+  assert.equal(await oldDispatcher.processOne(), false);
+  await writeFacts();
+  const unavailable = new AuditDispatcher(store, async () => {
+    throw new Error("fixture outage");
+  });
+  await unavailable.processOne();
+  await unavailable.processOne();
+  assert.deepEqual(
+    await states(),
+    actions.map(() => ({
+      state: "pending",
+      error_code: "dependency_unavailable",
+    })),
+  );
+  assert.equal(drain().status, 3);
+  await pool.query(
+    "UPDATE audit_outbox SET lease_until=now()+interval '10 seconds' WHERE action=ANY($1)",
+    [actions],
+  );
+  const leased = drain();
+  assert.equal(leased.status, 3);
+  assert.match(leased.stdout, /pending 2 leased 2 dead_letter 0/);
+  const delivered = [];
+  const afterRetry = new Store(
+    pool,
+    undefined,
+    bot,
+    () => new Date(Math.max(Date.now(), now) + 60000),
+  );
+  const healthy = new AuditDispatcher(afterRetry, async (event) => {
+    delivered.push(event.action);
+  });
+  await healthy.processOne();
+  await healthy.processOne();
+  assert.deepEqual(delivered.sort(), actions);
+  assert.deepEqual(
+    await states(),
+    actions.map(() => ({ state: "delivered", error_code: null })),
+  );
+  assert.equal(await oldDispatcher.processOne(), false);
+  const openTx = await pool.connect();
+  try {
+    await openTx.query(
+      "BEGIN; SET LOCAL application_name = 'hhc-line-harness'",
+    );
+    assert.equal(drain().status, 3);
+  } finally {
+    await openTx.query("ROLLBACK");
+    openTx.release();
+  }
+  assert.equal(drain().status, 0);
   await pool.query("DELETE FROM schema_migrations WHERE name LIKE '034_%'");
   await assert.rejects(expand(), /unreviewed_online_baseline/);
   console.log(

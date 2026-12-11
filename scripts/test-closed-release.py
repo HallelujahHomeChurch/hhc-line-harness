@@ -81,11 +81,97 @@ class ReleaseTest(unittest.TestCase):
                 self.assertEqual(command, ['node','dist/src/tools/migrate.js','verify-applied'])
                 raise ValueError('checked preview')
             raise AssertionError(args)
-        with patch.object(release,'az',fake_az), patch.object(release,'verify_serving_writers') as writers:
+        with patch.object(release,'az',fake_az), patch.object(release,'verify_schema_job') as schema_job, patch.object(release,'verify_serving_writers') as writers:
             with self.assertRaisesRegex(ValueError,'checked preview'):
                 release.deploy('migrate', IMAGE, SECRETS, serving, application_only=True)
-            writers.assert_called_once_with(IMAGE, SECRETS, serving, release.APPLICATION_BASE_IMAGE)
+            schema_job.assert_called_once_with(IMAGE, SECRETS, serving)
+            writers.assert_called_once_with(IMAGE, SECRETS, serving, release.APPLICATION_BASE_IMAGE, False)
         self.assertFalse(any('create' in args or 'start' in args for args in calls))
+
+    def test_failed_candidate_requires_old_revision_serving_all_traffic(self):
+        import copy
+        slots = ['api-line-token','reply-key','source-gate-token','account-token','gateway-token','audit-token','openai-key','openai-proxy']
+        secrets = SECRETS | {k:'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-'+k+'/'+'b'*32 for k in slots}
+        serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1'}
+        def resource(image):
+            return release.render('api', image, secrets, serving)['resources'][0]
+        actual = resource(IMAGE)
+        actual['properties'].update(latestReadyRevisionName='ready',latestRevisionName='failed')
+        def revision(name,image,traffic):
+            return {'name':name,'properties':{'trafficWeight':traffic,'active':True,'healthState':'Healthy' if traffic else 'Unhealthy','replicas':1,
+                'provisioningState':'Provisioned' if traffic else 'Failed','template':resource(image)['properties']['template']}}
+        revisions = [revision('ready',release.APPLICATION_BASE_IMAGE,100),revision('failed',IMAGE,0)]
+        release.verify_failed_candidate(actual, revisions, IMAGE, secrets, serving)
+        for mutate in [
+            lambda r: r[0]['properties'].update(trafficWeight=90),
+            lambda r: r[0]['properties'].update(healthState='Unhealthy'),
+            lambda r: r[1]['properties'].update(provisioningState='Provisioning'),
+            lambda r: r[1]['properties'].update(trafficWeight=1),
+            lambda r: r[1]['properties']['template']['containers'][0].update(image=release.APPLICATION_BASE_IMAGE),
+            lambda r: r[0]['properties']['template']['containers'][0]['env'].pop(),
+            lambda r: r.append(revision('unexpected',IMAGE,0)),
+            lambda r: r.pop(0)
+        ]:
+            wrong=copy.deepcopy(revisions)
+            mutate(wrong)
+            with self.assertRaises(ValueError):
+                release.verify_failed_candidate(actual, wrong, IMAGE, secrets, serving)
+
+    def test_same_run_recovery_provisions_retained_digest_with_new_suffix(self):
+        slots = ['api-line-token','reply-key','source-gate-token','account-token','gateway-token','audit-token','openai-key','openai-proxy']
+        secrets = SECRETS | {k:'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-'+k+'/'+'b'*32 for k in slots}
+        serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1'}
+        def fake(*args):
+            if args == ('account','show'): return {'id':release.SUBSCRIPTION}
+            if 'list' in args: return []
+            if 'what-if' in args:
+                template = json.loads(Path(args[args.index('--template-file')+1]).read_text())['resources'][0]['properties']['template']
+                self.assertEqual(template['revisionSuffix'], 'retry-123456-2')
+                self.assertEqual(template['containers'][0]['image'], IMAGE)
+                raise ValueError('scoped preview observed')
+            raise AssertionError(args)
+        with patch.dict(release.os.environ,{'GITHUB_RUN_ID':'123456','GITHUB_RUN_ATTEMPT':'2'}), patch.object(release,'az',fake), patch.object(release,'verify_serving_writers',return_value=True) as writers:
+            with self.assertRaisesRegex(ValueError,'scoped preview observed'):
+                release.deploy('api', IMAGE, secrets, serving, application_only=True)
+            writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True)
+
+    def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
+        expected = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
+        expected['id'] = release.resource_id('migrate')
+        expected['properties']['template']['containers'][0]['command'].append('booking-expand-034')
+        with patch.object(release, 'az', return_value=expected):
+            release.verify_schema_job(IMAGE, SECRETS, None)
+        for alter in [
+            lambda r: r['properties']['configuration']['secrets'][0].update(keyVaultUrl=SECRETS['migrate-database-url'][:-1]+'c'),
+            lambda r: r['properties']['template']['containers'][0]['env'][-1].update(secretRef='other'),
+            lambda r: r['properties'].update(environmentId='other'),
+            lambda r: r['identity'].update(type='SystemAssigned'),
+            lambda r: r['properties']['template']['containers'][0].update(command=['other']),
+        ]:
+            actual = json.loads(json.dumps(expected))
+            alter(actual)
+            with patch.object(release, 'az', return_value=actual), self.assertRaises(ValueError):
+                release.verify_schema_job(IMAGE, SECRETS, None)
+        with patch.object(release, 'az', side_effect=ValueError('missing')), self.assertRaisesRegex(ValueError,'missing'):
+            release.verify_schema_job(IMAGE, SECRETS, None)
+
+    def test_schema_preview_is_image_and_command_only(self):
+        def resource(image, mode):
+            r=release.render('migrate', image, SECRETS)['resources'][0]
+            r['properties']['template']['containers'][0]['command'].append(mode)
+            return r
+        old = resource(release.APPLICATION_BASE_IMAGE, 'booking-expand-034')
+        new = resource(IMAGE, 'verify-applied')
+        def check(kind, before, after):
+            release.check_schema_preview({'changes':[{'resourceId':release.resource_id('migrate'),'changeType':kind,'before':before,'after':after}]}, IMAGE)
+        check('Modify', old, new)
+        check('NoChange', new, new)
+        for kind, before, after in [('Create',None,new), ('Modify',old,None), ('Modify',new,old)]:
+            with self.assertRaises(ValueError):
+                check(kind,before,after)
+        new['properties']['configuration']['secrets'][0]['keyVaultUrl'] = SECRETS['api-database-url']
+        with self.assertRaisesRegex(ValueError,'exceeds'):
+            check('Modify',old,new)
 
     def test_booking_allowlist_is_dark_and_requires_a_dedicated_api_credential(self):
         keys = ['api-database-url','channel-secret','api-line-token','reply-key','source-gate-token','account-token','gateway-token','audit-token','openai-key','openai-proxy','worker-database-url','download-token']

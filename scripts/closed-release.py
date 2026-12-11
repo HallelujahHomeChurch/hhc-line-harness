@@ -216,9 +216,42 @@ BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28d
 # Source dd25e2eccf3239268267fd99dcb3dec18447bbbd, attested by release 48713644815.
 APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:e04f15ac5dbd699f722b1697a33107192d411a0127a1161403f54f3c498263bb'
 
-def verify_serving_writers(image, secrets, serving, base_image):
+def verify_failed_candidate(actual, revisions, image, secrets, serving):
+    # Only the same workflow attempt's retained publish output and the pinned prior image
+    # may participate. Check the effective traffic on each revision, not the latest alias.
+    props = actual['properties']
+    ready, failed = props['latestReadyRevisionName'], props['latestRevisionName']
+    if ready == failed or props['template']['containers'][0]['image'] != image:
+        raise ValueError('unexpected failed candidate template')
+    checked = set()
+    for revision in revisions:
+        p = revision['properties']
+        name = revision['name']
+        if p['trafficWeight'] != (100 if name == ready else 0):
+            raise ValueError('ambiguous failed candidate traffic')
+        if name not in (ready, failed):
+            if p['active'] or p['replicas'] != 0:
+                raise ValueError('another serving or draining revision exists')
+            continue
+        if name == ready:
+            if not p['active'] or p['healthState'] != 'Healthy' or p['replicas'] < 1:
+                raise ValueError('previous serving revision not healthy')
+            expected_image = APPLICATION_BASE_IMAGE
+        else:
+            if p.get('provisioningState') != 'Failed' and p.get('runningState') not in ('Failed', 'ActivationFailed'):
+                raise ValueError('candidate has not reached a terminal failure')
+            expected_image = image
+        revision_actual = dict(actual, properties=dict(props, template=p['template']))
+        verify(revision_actual, render('api', expected_image, secrets, serving)['resources'][0])
+        checked.add(name)
+    if checked != {ready, failed}:
+        raise ValueError('incomplete failed candidate evidence')
+
+
+def verify_serving_writers(image, secrets, serving, base_image, recover=False):
     if not serving or any(k.startswith('BOOKING_') for k in serving):
         raise ValueError('serving release requires unchanged helper-only admission')
+    stranded = False
     allowed = {base_image, image}
     def check_template(template):
         containers = template['containers']
@@ -233,9 +266,15 @@ def verify_serving_writers(image, secrets, serving, base_image):
         current = check_template(props['template'])
         verify(actual, render(stage, current, secrets, serving)['resources'][0])
         if stage == 'api':
-            if props['latestRevisionName'] != props['latestReadyRevisionName'] or props['runningStatus'] != 'Running':
-                raise ValueError('serving revision not ready')
             revisions = az(*command, 'revision','list','-g',GROUP,'-n',name,'--all')
+            if props['latestRevisionName'] != props['latestReadyRevisionName']:
+                if not recover:
+                    raise ValueError('serving revision not ready')
+                verify_failed_candidate(actual, revisions, image, secrets, serving)
+                stranded = True
+                continue
+            if props['runningStatus'] != 'Running':
+                raise ValueError('serving revision not ready')
             active = [r for r in revisions if r['properties']['active']]
             if len(active) != 1 or active[0]['name'] != props['latestReadyRevisionName'] or active[0]['properties']['healthState'] != 'Healthy':
                 raise ValueError('single healthy serving revision required')
@@ -246,6 +285,44 @@ def verify_serving_writers(image, secrets, serving, base_image):
             for execution in az(*command,'execution','list','-g',GROUP,'-n',name):
                 if execution['properties']['status'] not in ['Succeeded','Stopped','Failed']:
                     check_template(execution['properties']['template'])
+    return stranded
+
+def verify_schema_job(image, secrets, serving):
+    name = 'hhc-line-harness-migrate'
+    actual = az('containerapp', 'job', 'show', '-g', GROUP, '-n', name)
+    container = actual['properties']['template']['containers'][0]
+    current = container['image']
+    if current not in {APPLICATION_BASE_IMAGE, image}:
+        raise ValueError('unverified schema verifier image')
+    expected = render('migrate', current, secrets, serving)['resources'][0]
+    mode = 'booking-expand-034' if current == APPLICATION_BASE_IMAGE else 'verify-applied'
+    expected['properties']['template']['containers'][0]['command'].append(mode)
+    if actual['id'].lower() != resource_id('migrate').lower() or actual['location'].replace(' ', '').lower() != expected['location']:
+        raise ValueError('unexpected schema verifier resource')
+    verify(actual, expected)
+
+
+def check_schema_preview(preview, image):
+    change = next(c for c in preview['changes'] if c['resourceId'].lower() == resource_id('migrate').lower())
+    if change['changeType'] not in ('Modify','NoChange'):
+        raise ValueError('schema verifier must already exist')
+    # FullResourcePayloads normalizes ARM's nested Array/Create/Delete deltas.
+    # Compare the complete provider resources after allowing the exact command and image transition.
+    before = json.loads(json.dumps(change.get('before')))
+    after = change.get('after')
+    if not before or not after:
+        raise ValueError('schema verifier requires before and after evidence')
+    containers = before['properties']['template']['containers']
+    if len(containers) != 1 or containers[0]['image'] not in (APPLICATION_BASE_IMAGE,image):
+        raise ValueError('unexpected schema verifier baseline')
+    previous = 'booking-expand-034' if containers[0]['image'] == APPLICATION_BASE_IMAGE else 'verify-applied'
+    if containers[0]['command'] != ['node','dist/src/tools/migrate.js',previous]:
+        raise ValueError('unexpected schema verifier baseline command')
+    containers[0].update(image=image, command=['node','dist/src/tools/migrate.js','verify-applied'])
+    if before != after:
+        raise ValueError('schema verifier preview exceeds exact image and command')
+
+
 
 def deploy(stage, image, secrets, serving=None, booking_online=False, application_only=False):
     if booking_online and application_only:
@@ -254,8 +331,18 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
     if az('account', 'show')['id'] != SUBSCRIPTION:
         raise ValueError('wrong subscription')
     manifest = render(stage, image, secrets, serving)
+    if application_only and stage == 'migrate':
+        verify_schema_job(image, secrets, serving)
     if online:
-        verify_serving_writers(image, secrets, serving, APPLICATION_BASE_IMAGE if application_only else BOOKING_BASE_IMAGE)
+        retry = os.environ.get('GITHUB_RUN_ATTEMPT', '')
+        recover = application_only and stage in ('api','migrate') and retry.isdecimal() and int(retry) > 1
+        stranded = verify_serving_writers(image, secrets, serving, APPLICATION_BASE_IMAGE if application_only else BOOKING_BASE_IMAGE, recover)
+        if stranded and stage == 'api':
+            run = os.environ.get('GITHUB_RUN_ID','')
+            if not re.fullmatch('[0-9]{1,16}', run) or not re.fullmatch('[0-9]{1,4}', retry):
+                raise ValueError('invalid retained run identity')
+            # Changing only the suffix asks ACA to provision the same verified digest again.
+            manifest['resources'][0]['properties']['template']['revisionSuffix'] = 'retry-' + run + '-' + retry
         if stage == 'migrate':
             manifest['resources'][0]['properties']['template']['containers'][0]['command'].append('verify-applied' if application_only else 'booking-expand-034')
     for app in az('containerapp', 'list', '-g', GROUP):
@@ -295,6 +382,8 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
         path.write_text(json.dumps(manifest))
         preview = az('deployment', 'group', 'what-if', '-g', GROUP, '--template-file', str(path), '--result-format', 'FullResourcePayloads', '--no-pretty-print')
         check_preview(preview, stage)
+        if application_only and stage == 'migrate':
+            check_schema_preview(preview, image)
         az('deployment', 'group', 'create', '-g', GROUP, '-n', 'harness-closed-' + stage,
            '--mode', 'Incremental', '--template-file', str(path))
     actual = az(*command, 'show', '-g', GROUP, '-n', name)
