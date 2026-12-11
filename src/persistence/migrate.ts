@@ -41,8 +41,10 @@ function fingerprint(rows: ReadonlyMap<string, string>) {
 export async function migrate(
   pool: Pool,
   directory = resolve("migrations"),
-  bookingOnline = false,
+  mode: boolean | "verify-applied" = false,
 ) {
+  const bookingOnline = mode === true;
+  const verifyOnly = mode === "verify-applied";
   const files = (await readdir(directory))
     .filter((name) => /^\d{3}_[a-z0-9_]+\.sql$/.test(name))
     .sort();
@@ -58,7 +60,7 @@ export async function migrate(
     }),
   );
   if (
-    bookingOnline &&
+    (bookingOnline || verifyOnly) &&
     fingerprint(
       new Map(scripts.map(({ name, checksum }) => [name, checksum])),
     ) !== bookingExpanded
@@ -68,14 +70,16 @@ export async function migrate(
   let discard = false;
   try {
     await client.query(
-      bookingOnline
-        ? "BEGIN; SET LOCAL transaction_timeout='750ms'; SET LOCAL lock_timeout='50ms'; SET LOCAL statement_timeout='500ms'"
-        : "BEGIN",
+      verifyOnly
+        ? "BEGIN READ ONLY; SET LOCAL transaction_timeout='750ms'; SET LOCAL lock_timeout='50ms'; SET LOCAL statement_timeout='500ms'"
+        : bookingOnline
+          ? "BEGIN; SET LOCAL transaction_timeout='750ms'; SET LOCAL lock_timeout='50ms'; SET LOCAL statement_timeout='500ms'"
+          : "BEGIN",
     );
     await client.query(
       "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':harness_migrations',0))",
     );
-    if (!bookingOnline)
+    if (!mode)
       await client.query(
         "CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, checksum text NOT NULL)",
       );
@@ -86,6 +90,12 @@ export async function migrate(
         )
       ).rows.map((row) => [row.name, row.checksum]),
     );
+    if (verifyOnly) {
+      if (fingerprint(applied) !== bookingExpanded)
+        throw new Error("applied_schema_mismatch");
+      await client.query("COMMIT");
+      return;
+    }
     if ([...applied.keys()].some((name, index) => files[index] !== name))
       throw new Error("migration_history_mismatch");
     if (bookingOnline) {

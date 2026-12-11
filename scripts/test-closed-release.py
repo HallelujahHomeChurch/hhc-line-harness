@@ -20,27 +20,58 @@ class ReleaseTest(unittest.TestCase):
         serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1','EMBEDDING_CLIENT_ID':'11111111-1111-4111-8111-111111111111'}
         # Last fully deployed helper, source e0efc00, Release Harness run 46952102180.
         old = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
-        def check(mutation=None):
-            apps = {s:release.render(s,old,secrets,serving)['resources'][0] for s in ['api','worker','embedding']}
+        def check(mutation=None, application=False):
+            old_image = release.APPLICATION_BASE_IMAGE if application else old
+            apps = {s:release.render(s,old_image,secrets,serving)['resources'][0] for s in ['api','worker','embedding']}
             api = apps['api']['properties']
             api.update({'latestRevisionName':'ready','latestReadyRevisionName':'ready','runningStatus':'Running'})
-            revisions = [{'name':'ready','properties':{'active':True,'healthState':'Healthy','template':api['template']}}]
+            revisions = [{'name':'ready','properties':{'active':True,'replicas':1,'healthState':'Healthy','template':api['template']}}]
             executions = {s:[{'properties':{'status':'Running','template':apps[s]['properties']['template']}}] for s in ['worker','embedding']}
             if mutation: mutation(apps,revisions,executions)
+            for index,rev in enumerate(revisions):
+                rev.setdefault('name','old-'+str(index))
+            for stage, rows in executions.items():
+                for index, row in enumerate(rows):
+                    row['name'] = 'hhc-line-harness-'+stage+'-'+str(index)
             def fake(*args):
+                if 'execution' in args and 'show' in args:
+                    return next(e for rows in executions.values() for e in rows if e['name'] == args[-1])
                 if 'show' in args:
                     return apps[args[args.index('-n')+1].split('-')[-1]]
+                if 'replica' in args:
+                    p = next(r['properties'] for r in revisions if r['name'] == args[-1])
+                    return [{}] * p.get('fixtureInventory',p.get('replicas') or 0)
                 if 'revision' in args: return revisions
                 if 'execution' in args: return executions[args[args.index('-n')+1].split('-')[-1]]
                 raise AssertionError('unexpected write')
             with patch.object(release,'az',fake):
-                release.verify_booking_writers(IMAGE,secrets,serving)
+                release.verify_serving_writers(IMAGE,secrets,serving, release.APPLICATION_BASE_IMAGE if application else release.BOOKING_BASE_IMAGE)
         check()
+        check(application=True)
+        for count in (0, 1, 2):
+            def ready_count(apps,revisions,executions):
+                revisions[0]['properties']['replicas'] = count
+            if count:
+                check(ready_count,application=True)
+            else:
+                with self.assertRaisesRegex(ValueError,'healthy serving revision'):
+                    check(ready_count,application=True)
+        def old_booking_writer(apps, revisions, executions):
+            apps["worker"]["properties"]["template"]["containers"][0]["image"] = old
+        with self.assertRaisesRegex(ValueError, "unverified writer image"):
+            check(old_booking_writer, application=True)
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            release.deploy("api", IMAGE, secrets, serving, True, True)
         def mixed_rollout(apps, revisions, executions):
             apps['api']['properties']['template']['containers'][0]['image'] = IMAGE
             apps['worker']['properties']['template']['containers'][0]['image'] = IMAGE
-            executions['worker'] = [{'properties':{'status':'Running','template':{'containers':[{'image':old}]}}}]
-            revisions.append({'properties':{'active':False,'replicas':1,'template':{'containers':[{'image':old}]}}})
+            import copy
+            old_worker = copy.deepcopy(apps['worker']['properties']['template'])
+            old_worker['containers'][0]['image'] = old
+            executions['worker'] = [{'properties':{'status':'Running','template':old_worker}}]
+            old_api = copy.deepcopy(apps['api']['properties']['template'])
+            old_api['containers'][0]['image'] = old
+            revisions.append({'properties':{'active':False,'replicas':1,'template':old_api}})
         check(mixed_rollout)
         retired = 'alive.azurecr.io/hhc-line-harness@sha256:8a0e17ccf6b65c047a8f0167666e03b055a2e2b4713d8b5c06a28899c31cb614'
         def retired_worker(apps, revisions, executions):
@@ -56,9 +87,181 @@ class ReleaseTest(unittest.TestCase):
         ]
         for change in unsafe:
             with self.assertRaises(ValueError): check(change)
+        for source in ('ready','draining','worker'):
+            for key, override in [('command',['unreviewed']),('args',['unreviewed']),('initContainers',[{'name':'extra'}])]:
+                def override_entry(apps,revisions,executions):
+                    import copy
+                    if source == 'worker':
+                        template = copy.deepcopy(executions['worker'][0]['properties']['template'])
+                        executions['worker'][0]['properties']['template'] = template
+                    else:
+                        template = copy.deepcopy(revisions[0]['properties']['template'])
+                        if source == 'draining':
+                            revisions.append({'properties':{'active':False,'replicas':1,'template':template}})
+                        else:
+                            revisions[0]['properties']['template']=template
+                    obj = template if key == 'initContainers' else template['containers'][0]
+                    obj[key] = override
+                with self.subTest(source=source,key=key), self.assertRaisesRegex(ValueError,'entrypoint'):
+                    check(override_entry, application=True)
+        for writer in ('draining','worker','embedding'):
+            for mutation in ('secretRef','value','extra','missing','duplicate','both'):
+                def drift(apps,revisions,executions):
+                    import copy
+                    stage = 'api' if writer == 'draining' else writer
+                    t = copy.deepcopy(apps[stage]['properties']['template'])
+                    env = t['containers'][0]['env']
+                    ref = next(e for e in env if 'secretRef' in e)
+                    value = next(e for e in env if 'value' in e)
+                    if mutation == 'secretRef': ref['secretRef'] = 'unreviewed-slot'
+                    if mutation == 'value': value['value'] = 'unexpected'
+                    if mutation == 'extra': env.append({'name':'EXTRA','value':'x'})
+                    if mutation == 'missing': env.pop()
+                    if mutation == 'duplicate': env.append(ref)
+                    if mutation == 'both': ref['value'] = 'unreviewed'
+                    if writer == 'draining':
+                        revisions.append({'properties':{'active':False,'replicas':1,'template':t}})
+                    else:
+                        executions[writer][0]['properties']['template']=t
+                with self.subTest(writer=writer,mutation=mutation),self.assertRaisesRegex(ValueError,'environment'):
+                    check(drift,application=True)
+        for empty in (None, []):
+            def normalized(apps,revisions,executions):
+                t=revisions[0]['properties']['template']
+                t['initContainers']=empty
+                t['containers'][0].update(command=empty,args=empty)
+            check(normalized,application=True)
+        for evidence in ({}, {'replicas':None}, {'replicas':False}, {'replicas':0,'fixtureInventory':1}, {'replicas':1,'fixtureInventory':0}):
+            def uncertain(apps,revisions,executions):
+                revisions.append({'name':'retiring','properties':{'active':False,**evidence,'template':unreviewed}})
+            with self.subTest(evidence=evidence), self.assertRaisesRegex(ValueError,'replica count'):
+                check(uncertain,application=True)
         for settings in [None, dict(serving,BOOKING_VEHICLE_CONFIG='{}')]:
             with self.assertRaisesRegex(ValueError,'admission'):
-                release.verify_booking_writers(IMAGE,secrets,settings)
+                release.verify_serving_writers(IMAGE,secrets,settings,release.BOOKING_BASE_IMAGE)
+
+    def test_execution_platform_additions_are_bounded_to_actual_provider_bindings(self):
+        import copy
+        template = {'containers':[{'env':[{'name':'DATABASE_URL','secretRef':'worker-database-url'}]}]}
+        current = copy.deepcopy(template)
+        endpoint = 'http://k8se-otel.k8se-apps.svc.cluster.local:4317'
+        extra = {'CONTAINERAPP_OTEL_TRACING_GRPC_ENDPOINT':endpoint+'/v1/traces',
+            'CONTAINERAPP_OTEL_LOGGING_GRPC_ENDPOINT':endpoint+'/v1/logs','CONTAINERAPP_OTEL_METRIC_GRPC_ENDPOINT':endpoint+'/v1/metrics',
+            'OTEL_EXPORTER_OTLP_ENDPOINT':endpoint,'OTEL_EXPORTER_OTLP_PROTOCOL':'grpc','OTEL_SERVICE_NAME':'hhc-line-harness-worker',
+            'OTEL_RESOURCE_ATTRIBUTES':'service.instance.id=$(CONTAINER_APP_JOB_EXECUTION_NAME),service.namespace=alive-env,service.version=hhc-line-harness-worker'}
+        current['containers'][0]['env'] += [{'name':k,'value':v} for k,v in extra.items()]
+        release.verify_writer_env(current,template,'worker')
+        with self.assertRaisesRegex(ValueError,'environment'): release.verify_writer_env(current,template,'embedding')
+        current['containers'][0]['env'][1]['value']='unexpected'
+        with self.assertRaisesRegex(ValueError,'environment'): release.verify_writer_env(current,template,'worker')
+
+    def test_application_rollout_runs_only_read_only_schema_check(self):
+        serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1'}
+        calls = []
+        def fake_az(*args):
+            calls.append(args)
+            if args == ('account','show'): return {'id':release.SUBSCRIPTION}
+            if 'list' in args: return []
+            if 'what-if' in args:
+                manifest = json.loads(Path(args[args.index('--template-file')+1]).read_text())
+                command = manifest['resources'][0]['properties']['template']['containers'][0]['command']
+                self.assertEqual(command, ['node','dist/src/tools/migrate.js','verify-applied'])
+                raise ValueError('checked preview')
+            raise AssertionError(args)
+        with patch.object(release,'az',fake_az), patch.object(release,'verify_schema_job') as schema_job, patch.object(release,'verify_serving_writers') as writers:
+            with self.assertRaisesRegex(ValueError,'checked preview'):
+                release.deploy('migrate', IMAGE, SECRETS, serving, application_only=True)
+            schema_job.assert_called_once_with(IMAGE, SECRETS, serving)
+            writers.assert_called_once_with(IMAGE, SECRETS, serving, release.APPLICATION_BASE_IMAGE, False)
+        self.assertFalse(any('create' in args or 'start' in args for args in calls))
+
+    def test_failed_candidate_requires_old_revision_serving_all_traffic(self):
+        import copy
+        slots = ['api-line-token','reply-key','source-gate-token','account-token','gateway-token','audit-token','openai-key','openai-proxy']
+        secrets = SECRETS | {k:'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-'+k+'/'+'b'*32 for k in slots}
+        serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1'}
+        def resource(image):
+            return release.render('api', image, secrets, serving)['resources'][0]
+        actual = resource(IMAGE)
+        actual['properties'].update(latestReadyRevisionName='ready',latestRevisionName='failed')
+        def revision(name,image,traffic):
+            return {'name':name,'properties':{'trafficWeight':traffic,'active':True,'healthState':'Healthy' if traffic else 'Unhealthy','replicas':1,
+                'provisioningState':'Provisioned' if traffic else 'Failed','template':resource(image)['properties']['template']}}
+        revisions = [revision('ready',release.APPLICATION_BASE_IMAGE,100),revision('failed',IMAGE,0)]
+        release.verify_failed_candidate(actual, revisions, IMAGE, secrets, serving)
+        for mutate in [
+            lambda r: r[0]['properties'].update(trafficWeight=90),
+            lambda r: r[0]['properties'].update(healthState='Unhealthy'),
+            lambda r: r[1]['properties'].update(provisioningState='Provisioning'),
+            lambda r: r[1]['properties'].update(trafficWeight=1),
+            lambda r: r[1]['properties']['template']['containers'][0].update(image=release.APPLICATION_BASE_IMAGE),
+            lambda r: r[0]['properties']['template']['containers'][0]['env'].pop(),
+            lambda r: r[0]['properties']['template']['containers'][0].update(command=['extra']),
+            lambda r: r[1]['properties']['template']['containers'][0].update(args=['extra']),
+            lambda r: r[0]['properties']['template'].update(initContainers=[{'name':'extra'}]),
+            lambda r: r.append(revision('unexpected',IMAGE,0)),
+            lambda r: r.pop(0)
+        ]:
+            wrong=copy.deepcopy(revisions)
+            mutate(wrong)
+            with self.assertRaises(ValueError):
+                release.verify_failed_candidate(actual, wrong, IMAGE, secrets, serving)
+
+    def test_same_run_recovery_provisions_retained_digest_with_new_suffix(self):
+        slots = ['api-line-token','reply-key','source-gate-token','account-token','gateway-token','audit-token','openai-key','openai-proxy']
+        secrets = SECRETS | {k:'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-'+k+'/'+'b'*32 for k in slots}
+        serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1'}
+        def fake(*args):
+            if args == ('account','show'): return {'id':release.SUBSCRIPTION}
+            if 'list' in args: return []
+            if 'what-if' in args:
+                template = json.loads(Path(args[args.index('--template-file')+1]).read_text())['resources'][0]['properties']['template']
+                self.assertEqual(template['revisionSuffix'], 'retry-123456-2')
+                self.assertEqual(template['containers'][0]['image'], IMAGE)
+                raise ValueError('scoped preview observed')
+            raise AssertionError(args)
+        with patch.dict(release.os.environ,{'GITHUB_RUN_ID':'123456','GITHUB_RUN_ATTEMPT':'2'}), patch.object(release,'az',fake), patch.object(release,'verify_serving_writers',return_value=True) as writers:
+            with self.assertRaisesRegex(ValueError,'scoped preview observed'):
+                release.deploy('api', IMAGE, secrets, serving, application_only=True)
+            writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True)
+
+    def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
+        expected = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
+        expected['id'] = release.resource_id('migrate')
+        expected['properties']['template']['containers'][0]['command'].append('booking-expand-034')
+        with patch.object(release, 'az', return_value=expected):
+            release.verify_schema_job(IMAGE, SECRETS, None)
+        for alter in [
+            lambda r: r['properties']['configuration']['secrets'][0].update(keyVaultUrl=SECRETS['migrate-database-url'][:-1]+'c'),
+            lambda r: r['properties']['template']['containers'][0]['env'][-1].update(secretRef='other'),
+            lambda r: r['properties'].update(environmentId='other'),
+            lambda r: r['identity'].update(type='SystemAssigned'),
+            lambda r: r['properties']['template']['containers'][0].update(command=['other']),
+        ]:
+            actual = json.loads(json.dumps(expected))
+            alter(actual)
+            with patch.object(release, 'az', return_value=actual), self.assertRaises(ValueError):
+                release.verify_schema_job(IMAGE, SECRETS, None)
+        with patch.object(release, 'az', side_effect=ValueError('missing')), self.assertRaisesRegex(ValueError,'missing'):
+            release.verify_schema_job(IMAGE, SECRETS, None)
+
+    def test_schema_preview_is_image_and_command_only(self):
+        def resource(image, mode):
+            r=release.render('migrate', image, SECRETS)['resources'][0]
+            r['properties']['template']['containers'][0]['command'].append(mode)
+            return r
+        old = resource(release.APPLICATION_BASE_IMAGE, 'booking-expand-034')
+        new = resource(IMAGE, 'verify-applied')
+        def check(kind, before, after):
+            release.check_schema_preview({'changes':[{'resourceId':release.resource_id('migrate'),'changeType':kind,'before':before,'after':after}]}, IMAGE)
+        check('Modify', old, new)
+        check('NoChange', new, new)
+        for kind, before, after in [('Create',None,new), ('Modify',old,None), ('Modify',new,old)]:
+            with self.assertRaises(ValueError):
+                check(kind,before,after)
+        new['properties']['configuration']['secrets'][0]['keyVaultUrl'] = SECRETS['api-database-url']
+        with self.assertRaisesRegex(ValueError,'exceeds'):
+            check('Modify',old,new)
 
     def test_booking_allowlist_is_dark_and_requires_a_dedicated_api_credential(self):
         keys = ['api-database-url','channel-secret','api-line-token','reply-key','source-gate-token','account-token','gateway-token','audit-token','openai-key','openai-proxy','worker-database-url','download-token']

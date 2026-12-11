@@ -1,4 +1,4 @@
-FROM node:26.14.0-bookworm-slim@sha256:c54438ba7af5c051f986abcbd084d07111a0c442343f3c27941806a4dddcb57c AS build
+FROM node:26.15.0-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS build
 WORKDIR /app
 RUN npm install --global pnpm@11.25.0 --ignore-scripts
 COPY package.json pnpm-lock.yaml ./
@@ -9,12 +9,12 @@ COPY web ./web
 COPY tests ./tests
 RUN pnpm build && pnpm prune --prod --ignore-scripts && node --test dist/tests/extraction.test.js
 
-FROM cgr.dev/chainguard/node:latest@sha256:d33f3c8d96a230358551e4fe707ea41aad4869cee6d139315e888daa455cda05 AS node-runtime
+FROM cgr.dev/chainguard/node:latest@sha256:f8c19753a1819a5bc20ba1a41ae7ff16f32b9f0a4ece8cce1f14529a4b20a100 AS node-runtime
 FROM cgr.dev/chainguard/wolfi-base:latest@sha256:f451ed0bb366a673c00f8c785c525714aee443096c7e2376b7b98aa0b74c88d7 AS runtime-root
 COPY --from=node-runtime / /runtime/
 # Keep the installed-package database accurate while removing the shell and development tools.
 RUN --network=none apk --root /runtime --no-network --no-scripts del busybox npm-12 node-gyp \
-    && chroot /runtime /usr/bin/node -e 'const fs=require("node:fs"); if(process.version!=="v26.14.0" || ["/bin/sh","/bin/busybox","/usr/bin/npm","/usr/bin/node-gyp","/sbin/apk"].some(p=>fs.existsSync(p))) process.exit(1)'
+    && chroot /runtime /usr/bin/node -e 'const fs=require("node:fs"); if(process.version!=="v26.15.0" || ["/bin/sh","/bin/busybox","/usr/bin/npm","/usr/bin/node-gyp","/sbin/apk"].some(p=>fs.existsSync(p))) process.exit(1)'
 
 FROM scratch
 COPY --from=runtime-root /runtime/ /
