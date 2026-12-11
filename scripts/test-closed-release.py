@@ -48,6 +48,14 @@ class ReleaseTest(unittest.TestCase):
                 release.verify_serving_writers(IMAGE,secrets,serving, release.APPLICATION_BASE_IMAGE if application else release.BOOKING_BASE_IMAGE)
         check()
         check(application=True)
+        for count in (0, 1, 2):
+            def ready_count(apps,revisions,executions):
+                revisions[0]['properties']['replicas'] = count
+            if count:
+                check(ready_count,application=True)
+            else:
+                with self.assertRaisesRegex(ValueError,'healthy serving revision'):
+                    check(ready_count,application=True)
         def old_booking_writer(apps, revisions, executions):
             apps["worker"]["properties"]["template"]["containers"][0]["image"] = old
         with self.assertRaisesRegex(ValueError, "unverified writer image"):

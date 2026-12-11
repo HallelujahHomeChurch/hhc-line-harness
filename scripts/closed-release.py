@@ -325,7 +325,8 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
             if props['runningStatus'] != 'Running':
                 raise ValueError('serving revision not ready')
             active = [r for r in revisions if r['properties']['active']]
-            if len(active) != 1 or active[0]['name'] != props['latestReadyRevisionName'] or active[0]['properties']['healthState'] != 'Healthy':
+            if (len(active) != 1 or active[0]['name'] != props['latestReadyRevisionName'] or
+                    active[0]['properties']['healthState'] != 'Healthy' or active[0]['properties']['replicas'] < 1):
                 raise ValueError('single healthy serving revision required')
             for revision in revisions:
                 if revision['properties']['active'] or revision['properties']['replicas']:

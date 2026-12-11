@@ -80,7 +80,8 @@ def recovery_writers_stopped(receipt, staged=False):
         raise ValueError('API and its dispatcher must be stopped')
     if staged: check_template(app['template'],[])
     revisions = az('revision','list','-g',GROUP,'-n',APP,'--all')
-    if not revisions or app['latestRevisionName'] not in {r['name'] for r in revisions}:
+    required = {app['latestRevisionName'], app['latestReadyRevisionName']}
+    if not all(isinstance(name,str) and name for name in required) or not required.issubset(r['name'] for r in revisions):
         raise ValueError('incomplete recovery revision inventory')
     for revision in revisions:
         replicas = az('replica','list','-g',GROUP,'-n',APP,'--revision',revision['name'])

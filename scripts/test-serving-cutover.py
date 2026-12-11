@@ -38,13 +38,13 @@ class CutoverTest(unittest.TestCase):
         api={'runningStatus':'Stopped','latestRevisionName':'ready','latestReadyRevisionName':'ready','template':template(None)}
         revision={'name':'ready','properties':{'active':True,'replicas':0,'template':template(None)}}
         job={'configuration':{'triggerType':'Manual'},'template':template(['node','dist/src/worker.js'])}
-        def run(mutation=None, staged=True):
+        def run(mutation=None, staged=True, other_revision=None):
             a,r,j=copy.deepcopy((api,revision,job))
             replicas=[]; executions=[]
             if mutation: mutation(a,r,j,replicas,executions)
             def az(*args):
                 if args[0]=='show': return {'properties':a}
-                if args[0]=='revision': return [r]
+                if args[0]=='revision': return [r,other_revision] if other_revision else [r]
                 if args[0]=='replica': return replicas
                 if args[1]=='execution': return executions
                 if args[-1].endswith('embedding'):
@@ -53,6 +53,16 @@ class CutoverTest(unittest.TestCase):
             with patch.object(cutover,'az',az):
                 return cutover.recovery_writers_stopped(receipt, staged)
         self.assertTrue(run()['stagedPairVerified'])
+        prior = copy.deepcopy(revision)
+        prior['name'] = 'prior'
+        prior['properties']['active'] = False
+        def split(a,r,j,rs,es): a['latestReadyRevisionName'] = 'prior'
+        self.assertTrue(run(split,other_revision=prior)['stagedPairVerified'])
+        for field in ('latestRevisionName','latestReadyRevisionName'):
+            def missing(a,r,j,rs,es): a[field] = 'absent'
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError,'revision inventory'):
+                run(missing)
+
         for mutate in [
             lambda a,r,j,rs,es:a.update(runningStatus='Running'),
             lambda a,r,j,rs,es:rs.append({}),
