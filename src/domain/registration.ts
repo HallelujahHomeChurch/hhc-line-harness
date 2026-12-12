@@ -502,7 +502,7 @@ export class Registration {
 • 來源群組：${intent.group_name ?? "本群組"}。${folder ? `同步資料夾：${folder.name ?? folder.id}。` : ""}
 • 收錄全體成員的新訊息與附件，保存 90 天；現在與未來成員均可查詢。
 • 附件不掃描病毒、不轉檔；不辨識圖片或影音，只讀 PDF 內嵌文字與試算表值。查詢可能交由 OpenAI／Azure 處理。
-• ${intent.sharing_enabled ? `Presenter 分享對象：${audience.join("、") || "尚無讀者"}；角色成員變更會影響存取。若更換資料夾，原資料夾會停止分享本群附件，舊檔不會搬到新資料夾。讀者請在 Presenter 檔案首頁選「新增 → LINE 群組資料夾」加入。` : "只收錄，不分享至 Presenter。若原本已分享，生效後會停止提供本群附件。"}${intent.add_reader ? `確認後新增讀取權限：${intent.add_reader.label}，也能讀取資料夾中仍在分享的舊檔。` : ""}
+• ${intent.sharing_enabled ? `Presenter 分享對象：${audience.join("、") || "尚無讀者"}；角色成員變更會影響存取。若更換資料夾，原資料夾會停止分享本群附件，舊檔不搬移。重新啟用原資料夾或切回時，未到期且未撤銷的舊檔可能恢復提供給所有讀者，包含新增讀者。讀者請在 Presenter 檔案首頁選「新增 → LINE 群組資料夾」加入。` : "只收錄，不分享至 Presenter。若原本已分享，生效後會停止提供本群附件。"}${intent.add_reader ? `確認後新增讀取權限：${intent.add_reader.label}，也能讀取可分享的舊檔。` : ""}
 • 成員可預覽確認刪除自己的資料，管理員可暫停、恢復或刪除群組。暫停會停止收錄與讀取，90 天期限照算；恢復不回補，不主動推播。已匯出的離線副本無法即時收回。`;
 
     if (text.length > 4500) throw Error("audience_too_large");

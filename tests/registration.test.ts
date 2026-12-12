@@ -308,6 +308,7 @@ test(
       collectionId: collection,
     });
     p = await registration.preview(on, line, group);
+    assert.match(p.text, /重新啟用原資料夾.*未到期且未撤銷/);
     await registration.confirm(on, p.token, line, group, await delivery("on"));
     const move = await registration.begin(group, line);
     await registration.configure(move, line, {
