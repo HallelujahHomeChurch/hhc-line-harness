@@ -308,7 +308,7 @@ test(
       collectionId: collection,
     });
     p = await registration.preview(on, line, group);
-    assert.match(p.text, /重新啟用原資料夾.*未到期且未撤銷/);
+    assert.match(p.text, /重啟或切回.*未到期且未撤銷/);
     await registration.confirm(on, p.token, line, group, await delivery("on"));
     const move = await registration.begin(group, line);
     await registration.configure(move, line, {
@@ -316,6 +316,8 @@ test(
       collectionId: "33333333-3333-4333-8333-333333333333",
     });
     p = await registration.preview(move, line, group);
+    assert.match(p.text, /更換資料夾會停止原分享/);
+    assert.match(p.text, /新增 → LINE 群組資料夾/);
     await registration.confirm(
       move,
       p.token,
@@ -644,13 +646,22 @@ test(
       if (id !== next) throw Error("old_folder_gone");
       return { id, name, aclRevision: 1, bindingGeneration: 1, audience };
     };
-    const baseline = (
-      await registration.notice({
-        ...draft,
-        collection_id: next,
-        audience: ["x"],
-      })
-    ).length;
+    // Measure the compact notice to test its exact upper bound.
+    const sample = Array<string>(20).fill("x".repeat(206));
+    const baseline =
+      (
+        await registration.notice({
+          ...draft,
+          collection_id: next,
+          audience: sample,
+        })
+      ).length -
+      sample.join("、").length +
+      1;
+    // The original notice used 246 fixed characters plus the group, folder and audience.
+    assert.ok(
+      baseline <= 246 + (draft.group_name ?? "本群組").length + name.length + 1,
+    );
     const length = 4500 - baseline + 2;
     audience = Array.from({ length: 20 }, (_, i) =>
       "x".repeat(
@@ -676,7 +687,44 @@ test(
     const { text } = await registration.preview(intent, line, group);
     assert.equal(text.length, 4500);
     assert.ok(text.includes(name));
-    assert.match(text, /原資料夾會停止分享本群附件/);
-    assert.match(text, /新增 → LINE 群組資料夾/);
+    assert.ok(text.includes([...audience].sort().join("、")));
+    assert.match(text, /停.*分享/);
+    assert.match(text, /舊檔/);
+  },
+);
+
+test(
+  "preserves the full audience for a large pre-existing sharing draft",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const { registration, intent, delivery } = await fixture(t);
+    const audience = Array.from(
+      { length: 100 },
+      (_, i) => "user:11111111-1111-4111-8111-" + String(i).padStart(12, "0"),
+    );
+    registration.ports.collection = async (id) => ({
+      id,
+      name: "主日",
+      aclRevision: 1,
+      bindingGeneration: 1,
+      audience,
+    });
+    await registration.configure(intent, line, {
+      sharing: true,
+      collectionId: "a".repeat(32),
+    });
+    const preview = await registration.preview(intent, line, group);
+    assert.ok(preview.text.length <= 4500);
+    assert.ok(preview.text.includes([...audience].sort().join("、")));
+    assert.match(preview.text, /90/);
+    assert.match(preview.text, /不掃描/);
+    assert.match(preview.text, /舊檔/);
+    await registration.confirm(
+      intent,
+      preview.token,
+      line,
+      group,
+      await delivery(),
+    );
   },
 );
