@@ -382,6 +382,7 @@ test(
         assert.equal(additions, 0);
         const p = await f.registration.preview(f.intent, line, group);
         assert.match(p.text, /群組讀者/);
+        assert.match(p.text, /新讀者也能看分享中的舊檔/);
         f.state.failSend = mode === "reply_unknown";
         const confirmation = f.registration.confirm(
           f.intent,

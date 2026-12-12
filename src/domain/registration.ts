@@ -500,14 +500,14 @@ export class Registration {
         : null;
     const sharing = folder
       ? `資料夾：${folder.name ?? folder.id}。
-• Presenter 讀者：${audience.join("、") || "尚無讀者"}。${intent.add_reader ? `新增讀者：${intent.add_reader.label}。` : ""}權限隨角色異動。
-• 更換資料夾會停止原分享，不搬檔。重啟或切回時，新舊讀者可能讀到未到期且未撤銷的舊檔。`
+• Presenter 讀者：${audience.join("、") || "尚無讀者"}。${intent.add_reader ? `新增讀者：${intent.add_reader.label}。` : ""}權限隨角色異動。新讀者也能看分享中的舊檔。
+• 更換資料夾會停止原分享，不搬檔。重啟或切回可能恢復分享未到期且未撤銷的舊檔。`
       : "只收錄，不分享至 Presenter。生效後停止本群原有分享。";
-    const text = `確認群組「${intent.group_name ?? "本群組"}」
+    const text = `確認「${intent.group_name ?? "本群組"}」
 ${sharing}
-• 全員的新訊息與附件保存 90 天，現有及未來成員可查詢。
-• 附件不掃描病毒、不轉檔、不辨識圖片影音，只讀 PDF 內嵌文字與試算表值。查詢可能由 OpenAI／Azure 處理。
-• 成員可預覽確認刪除自身資料。管理員可暫停、恢復或刪除群組。暫停時停止收錄與讀取，期限照算，恢復不回補。不推播，離線副本無法即時收回。`;
+• 全員新訊息及附件保存90天，現有及未來成員可查詢。
+• 附件不掃描病毒、不轉檔、不辨識圖片影音，只讀PDF內嵌文字與試算表值。查詢可能由OpenAI／Azure處理。
+• 成員可預覽確認刪除本人資料。管理員可暫停、恢復或刪除群組資料。暫停即停收停讀，期限照算，恢復不回補。不推播，離線副本無法即時收回。`;
 
     // Never truncate readers or disclosures to make room for navigation help.
     if (text.length > 4500) throw Error("audience_too_large");
