@@ -50,8 +50,8 @@ function setupMessage(actions: ReplyAction[], adminOrigin: string | undefined) {
             type: "text",
             wrap: true,
             text: launch
-              ? "儲存草稿後回到這則訊息，查看最新設定。"
-              : "請核對上方完整說明。公告送達並完成授權後才開始收錄。",
+              ? "請發起設定的管理員先到後台儲存草稿，再回這裡點「查看最新設定」。"
+              : "請核對收錄範圍與分享對象。確認按鈕最長有效 5 分鐘，逾時請重新查看最新設定。公告送達並完成授權後，設定才會生效。",
           },
         ],
       },

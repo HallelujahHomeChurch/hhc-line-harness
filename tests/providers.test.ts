@@ -489,6 +489,7 @@ test("setup actions are persistent Flex buttons scoped to the configured admin o
   ];
   await client.reply("token", "設定說明", actions);
   assert.equal(sent!.messages.at(-1)!.type, "flex");
+  assert.match(JSON.stringify(sent!.messages.at(-1)), /發起設定的管理員/);
   assert.equal(
     sent!.messages.at(-1)!.contents.footer.contents[0]!.action.uri,
     actions[0]!.uri,
