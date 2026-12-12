@@ -838,8 +838,9 @@ export class Interactions {
         if (intent.line_group_id !== row.scope_id)
           throw Error("setup_expired_or_changed");
         if (intent.state === "bootstrap") {
-          text =
-            "尚未儲存設定。請先開啟後台，儲存資料夾與讀者，再回到原群組查看最新設定。";
+          text = intent.booking_only
+            ? "尚未儲存設定。請先開啟後台儲存草稿，再回原群組確認預約設定。"
+            : "尚未儲存設定。請先開啟後台，選擇只收錄或分享至 Presenter。儲存草稿後，回這裡點「查看最新設定」。";
         } else {
           const preview = await this.registration.preview(
             payload.intent!,

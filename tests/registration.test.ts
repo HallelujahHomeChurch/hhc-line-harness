@@ -74,6 +74,8 @@ test(
     const preview = await registration.preview(intent, line, group);
     assert.match(preview.text, /90/);
     assert.match(preview.text, /掃描/);
+    assert.match(preview.text, /不分享至 Presenter/);
+    assert.doesNotMatch(preview.text, /新增 → LINE 群組資料夾/);
     await registration.confirm(
       intent,
       preview.token,
@@ -306,6 +308,7 @@ test(
       collectionId: collection,
     });
     p = await registration.preview(on, line, group);
+    assert.match(p.text, /重新啟用原資料夾.*未到期且未撤銷/);
     await registration.confirm(on, p.token, line, group, await delivery("on"));
     const move = await registration.begin(group, line);
     await registration.configure(move, line, {
@@ -673,5 +676,7 @@ test(
     const { text } = await registration.preview(intent, line, group);
     assert.equal(text.length, 4500);
     assert.ok(text.includes(name));
+    assert.match(text, /原資料夾會停止分享本群附件/);
+    assert.match(text, /新增 → LINE 群組資料夾/);
   },
 );
