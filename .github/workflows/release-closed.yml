@@ -10,6 +10,10 @@ on:
         description: Verify the deployed helper and exact applied schema before rolling out the application with admission unchanged.
         type: boolean
         default: false
+      file_writes_live:
+        description: Require the authenticated file routes on the file-capable serving baseline. Application-only updates only.
+        type: boolean
+        default: false
       booking_expand_034:
         description: Migrate the reviewed booking 032–034 expansion while the verified helper continues serving.
         type: boolean
@@ -83,6 +87,7 @@ jobs:
     env:
       IMAGE: ${{ needs.publish.outputs.image }}
       SERVING: ${{ inputs.serving }}
+      FILE_WRITES_LIVE: ${{ inputs.file_writes_live }}
       APPLICATION_ONLY: ${{ inputs.application_only }}
       BOOKING_EXPAND_034: ${{ inputs.booking_expand_034 }}
       RUNTIME_SECRET_URIS: ${{ vars.RUNTIME_SECRET_URIS }}
@@ -99,9 +104,9 @@ jobs:
           client-id: ${{ vars.AZURE_DEPLOY_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      - name: Require the Gateway file writes to be closed
-        if: inputs.application_only
-        run: python3 scripts/serving-cutover.py gateway-closed
+      - name: Verify Gateway file route policy before rollout
+        if: inputs.application_only || inputs.file_writes_live
+        run: python3 scripts/serving-cutover.py gateway-policy
       - name: Deploy and verify bounded migration
         shell: bash
         run: python3 scripts/closed-release.py migrate "$IMAGE" | tee migration-receipt.json

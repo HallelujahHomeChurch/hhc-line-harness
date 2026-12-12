@@ -15,16 +15,32 @@ GROUP = 'hhc-line-harness'
 APP = 'hhc-line-harness-api'
 
 
-def gateway_closed():
+def check_gateway(expected):
     for action in ['retry', 'remove']:
         connection = HTTPSConnection(HOST, timeout=10)
         try:
-            # No credential, content or valid operation; the route's deny fallback is 404.
+            # No credential, content or valid operation.
             connection.request('POST', BASE + action, body=b'{}', headers={'Content-Type': 'application/json'})
-            if connection.getresponse().status != 404:
-                raise ValueError('file write route has not returned the closed fallback')
+            if connection.getresponse().status != expected:
+                raise ValueError('unexpected Gateway file write response')
         finally:
             connection.close()
+
+
+def gateway_closed():
+    check_gateway(404)
+
+
+def gateway_policy():
+    live = os.environ.get('FILE_WRITES_LIVE', 'false')
+    if live == 'false':
+        gateway_closed()
+        return 'closed'
+    if (live != 'true' or os.environ.get('SERVING') != 'true' or
+            os.environ.get('APPLICATION_ONLY') != 'true' or os.environ.get('BOOKING_EXPAND_034') != 'false'):
+        raise ValueError('live file routes require the serving application-only rollout')
+    check_gateway(401)
+    return 'authentication-required'
 
 
 def az(*args):
@@ -54,12 +70,12 @@ def dispatchers_retired(image):
     return ready
 
 
-def dispatcher_receipt(ready, image):
+def dispatcher_receipt(ready, image, policy):
     source = os.environ['GITHUB_SHA']
     run, attempt = os.environ['GITHUB_RUN_ID'], os.environ['GITHUB_RUN_ATTEMPT']
     if not re.fullmatch('[0-9a-f]{40}', source) or not re.fullmatch('[1-9][0-9]*', run) or not re.fullmatch('[1-9][0-9]*', attempt):
         raise ValueError('missing release provenance for recovery tool')
-    return {'servingRevision': ready, 'servingImage': image, 'oldApiReplicas': 0, 'fileWrites': 'closed',
+    return {'servingRevision': ready, 'servingImage': image, 'oldApiReplicas': 0, 'fileWrites': policy,
             'recoveryImage': image, 'sourceSha': source, 'releaseRun': run, 'releaseAttempt': attempt}
 
 
@@ -105,6 +121,8 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['gateway-closed']:
         gateway_closed()
         print(json.dumps({'fileWrites': 'closed'}))
+    elif sys.argv[1:] == ['gateway-policy']:
+        print(json.dumps({'fileWrites': gateway_policy()}))
     elif len(sys.argv) == 3 and sys.argv[1] in ('recovery-stopped','recovery-staged'):
         print(json.dumps(recovery_writers_stopped(json.loads(Path(sys.argv[2]).read_text()),sys.argv[1]=='recovery-staged')))
     elif len(sys.argv) == 3 and sys.argv[1] == 'dispatchers-retired' and re.fullmatch(
@@ -113,12 +131,11 @@ if __name__ == '__main__':
         for i in range(48):
             ready = dispatchers_retired(sys.argv[2])
             if ready:
-                gateway_closed()
-                print(json.dumps(dispatcher_receipt(ready, sys.argv[2])))
+                print(json.dumps(dispatcher_receipt(ready, sys.argv[2], gateway_policy())))
                 break
             if i < 47:
                 time.sleep(5)
         else:
             sys.exit('previous API dispatcher retirement unverified')
     else:
-        sys.exit('expected gateway-closed or dispatchers-retired IMAGE_DIGEST')
+        sys.exit('expected gateway-policy, gateway-closed or dispatchers-retired IMAGE_DIGEST')

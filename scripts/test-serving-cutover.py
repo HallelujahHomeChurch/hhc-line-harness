@@ -21,14 +21,37 @@ class CutoverTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         cutover.gateway_closed()
 
+    def test_live_gateway_is_explicit_and_both_routes_must_require_login(self):
+        env = dict(FILE_WRITES_LIVE='true', APPLICATION_ONLY='true', SERVING='true', BOOKING_EXPAND_034='false')
+        for field, invalid in [('APPLICATION_ONLY','false'),('SERVING','false'),('BOOKING_EXPAND_034','true'),('FILE_WRITES_LIVE','yes')]:
+            with patch.dict(cutover.os.environ,env | {field:invalid}), self.assertRaises(ValueError):
+                cutover.gateway_policy()
+        for statuses in [(401,401),(401,404),(404,404),(200,),(403,),(302,),(503,)]:
+            with patch.dict(cutover.os.environ,env), patch.object(cutover,'HTTPSConnection') as connection:
+                connection.return_value.getresponse.side_effect = [type('Response', (), {'status': s}) for s in statuses]
+                if statuses == (401,401):
+                    self.assertEqual(cutover.gateway_policy(), 'authentication-required')
+                    self.assertEqual([c.args[1] for c in connection.return_value.request.call_args_list],
+                                     [cutover.BASE+'retry',cutover.BASE+'remove'])
+                else:
+                    with self.assertRaises(ValueError):
+                        cutover.gateway_policy()
+        with patch.dict(cutover.os.environ,{},clear=True), patch.object(cutover,'HTTPSConnection') as connection:
+            connection.return_value.getresponse.return_value.status = 401
+            with self.assertRaises(ValueError):
+                cutover.gateway_policy()
+
     def test_recovery_pin_uses_serving_digest_and_successful_run_provenance(self):
         image = 'alive.azurecr.io/hhc-line-harness@sha256:'+'1'*64
         with patch.dict(cutover.os.environ,{'GITHUB_SHA':'a'*40, 'GITHUB_RUN_ID':'123', 'GITHUB_RUN_ATTEMPT':'2'}):
-            receipt = cutover.dispatcher_receipt('revision', image)
+            receipt = cutover.dispatcher_receipt('revision', image, 'closed')
+            self.assertEqual(receipt['fileWrites'],'closed')
+            live = cutover.dispatcher_receipt('revision', image, 'authentication-required')
+            self.assertEqual(live['fileWrites'],'authentication-required')
             self.assertEqual((receipt['recoveryImage'],receipt['sourceSha'],receipt['releaseRun'],receipt['releaseAttempt']),
                              (image,'a'*40,'123','2'))
         with patch.dict(cutover.os.environ,{'GITHUB_SHA':'main', 'GITHUB_RUN_ID':'123','GITHUB_RUN_ATTEMPT':'2'}), self.assertRaises(ValueError):
-            cutover.dispatcher_receipt('revision',image)
+            cutover.dispatcher_receipt('revision',image,'closed')
 
     def test_restore_requires_stopped_writers_and_exact_staged_pair(self):
         import copy
