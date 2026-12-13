@@ -94,7 +94,11 @@ jobs:
           git worktree add --detach "$deployed" dd25e2eccf3239268267fd99dcb3dec18447bbbd
           pnpm --dir "$deployed" install --frozen-lockfile --ignore-scripts
           pnpm --dir "$deployed" build
-          node scripts/test-booking-online.mjs "$previous" "$serving" "$deployed"
+          current="$RUNNER_TEMP/file-capable-harness"
+          git worktree add --detach "$current" bbf388bc97f82f0d48585f87d5cd5bb551b3689f
+          pnpm --dir "$current" install --frozen-lockfile --ignore-scripts
+          pnpm --dir "$current" build
+          node scripts/test-booking-online.mjs "$previous" "$serving" "$deployed" "$current"
       - run: pnpm exec playwright install --with-deps chromium && pnpm exec playwright test
       - run: pnpm audit --prod --audit-level high
       - name: Scan complete branch history
