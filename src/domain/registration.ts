@@ -498,15 +498,22 @@ export class Registration {
       intent.sharing_enabled && intent.collection_id
         ? (approved ?? (await this.approval(intent.collection_id)))
         : null;
-    const text = `群組啟用確認
-• 來源群組：${intent.group_name ?? "本群組"}。${folder ? `同步資料夾：${folder.name ?? folder.id}。` : ""}
-• 收錄全體成員的新訊息與附件，保存 90 天；現在與未來成員均可查詢。
-• 附件不掃描病毒、不轉檔；不辨識圖片或影音，只讀 PDF 內嵌文字與試算表值。查詢可能交由 OpenAI／Azure 處理。
-• ${intent.sharing_enabled ? `Presenter 分享對象：${audience.join("、") || "尚無讀者"}；角色成員變更會影響存取。切換資料夾不搬移舊素材。` : "不分享至 Presenter。"}${intent.add_reader ? `確認後新增讀取權限：${intent.add_reader.label}。` : ""}
-• 成員可預覽確認刪除自己的資料，管理員可暫停、恢復或刪除群組。暫停會停止收錄與讀取，90 天期限照算；恢復不回補，不主動推播。已匯出的離線副本無法即時收回。`;
+    const sharing = folder
+      ? `資料夾：${folder.name ?? folder.id}。
+• Presenter 讀者：${audience.join("、") || "尚無讀者"}。${intent.add_reader ? `新增讀者：${intent.add_reader.label}。` : ""}權限隨角色異動。新讀者也能看分享中的舊檔。
+• 更換資料夾會停止原分享，不搬檔。重啟或切回可能恢復分享未到期且未撤銷的舊檔。`
+      : "只收錄，不分享至 Presenter。生效後停止本群原有分享。";
+    const text = `確認「${intent.group_name ?? "本群組"}」
+${sharing}
+• 全員新訊息及附件保存90天，現有及未來成員可查詢。
+• 附件不掃描病毒、不轉檔、不辨識圖片影音，只讀PDF內嵌文字與試算表值。查詢可能由OpenAI／Azure處理。
+• 成員可預覽確認刪除本人資料。管理員可暫停、恢復或刪除群組資料。暫停即停收停讀，期限照算，恢復不回補。不推播，離線副本無法即時收回。`;
 
+    // Never truncate readers or disclosures to make room for navigation help.
     if (text.length > 4500) throw Error("audience_too_large");
-    return text;
+    const help =
+      "\n• 讀者請在 Presenter 檔案首頁選「新增 → LINE 群組資料夾」加入。";
+    return folder && text.length + help.length <= 4500 ? text + help : text;
   }
   async preview(
     id: string,
@@ -590,7 +597,7 @@ export class Registration {
           notice +
             (intent.booking_only
               ? " 群組預約將依已設定的資源開放。"
-              : " 收錄將於本次公告成功且批准版本提交後開始。"),
+              : " 公告送達並完成授權後，設定才會生效。"),
         ],
       );
       await c.query(
