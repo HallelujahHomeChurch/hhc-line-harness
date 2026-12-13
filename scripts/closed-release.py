@@ -257,8 +257,8 @@ def verify(actual, expected):
 # Source e0efc00d00b2d7c515750ad4326b954c8eec5069, attested by release 46952102180.
 BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
 
-# Source dd25e2eccf3239268267fd99dcb3dec18447bbbd, attested by release 48713644815.
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:e04f15ac5dbd699f722b1697a33107192d411a0127a1161403f54f3c498263bb'
+# Source bbf388bc97f82f0d48585f87d5cd5bb551b3689f, attested by release 48839519372 attempt 2.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:4ff7979dbcd84a4b4f3e4f42972392a53d9993a059bd3c91ad85c1355fb8e881'
 
 def verify_failed_candidate(actual, revisions, image, secrets, serving):
     # Only the same workflow attempt's retained publish output and the pinned prior image
@@ -348,8 +348,7 @@ def verify_schema_job(image, secrets, serving):
     if current not in {APPLICATION_BASE_IMAGE, image}:
         raise ValueError('unverified schema verifier image')
     expected = render('migrate', current, secrets, serving)['resources'][0]
-    mode = 'booking-expand-034' if current == APPLICATION_BASE_IMAGE else 'verify-applied'
-    expected['properties']['template']['containers'][0]['command'].append(mode)
+    expected['properties']['template']['containers'][0]['command'].append('verify-applied')
     if actual['id'].lower() != resource_id('migrate').lower() or actual['location'].replace(' ', '').lower() != expected['location']:
         raise ValueError('unexpected schema verifier resource')
     verify(actual, expected)
@@ -360,7 +359,7 @@ def check_schema_preview(preview, image):
     if change['changeType'] not in ('Modify','NoChange'):
         raise ValueError('schema verifier must already exist')
     # FullResourcePayloads normalizes ARM's nested Array/Create/Delete deltas.
-    # Compare the complete provider resources after allowing the exact command and image transition.
+    # Compare the complete provider resources after allowing only the exact image transition.
     before = json.loads(json.dumps(change.get('before')))
     after = change.get('after')
     if not before or not after:
@@ -368,10 +367,9 @@ def check_schema_preview(preview, image):
     containers = before['properties']['template']['containers']
     if len(containers) != 1 or containers[0]['image'] not in (APPLICATION_BASE_IMAGE,image):
         raise ValueError('unexpected schema verifier baseline')
-    previous = 'booking-expand-034' if containers[0]['image'] == APPLICATION_BASE_IMAGE else 'verify-applied'
-    if containers[0]['command'] != ['node','dist/src/tools/migrate.js',previous]:
+    if containers[0]['command'] != ['node','dist/src/tools/migrate.js','verify-applied']:
         raise ValueError('unexpected schema verifier baseline command')
-    containers[0].update(image=image, command=['node','dist/src/tools/migrate.js','verify-applied'])
+    containers[0]['image'] = image
     if before != after:
         raise ValueError('schema verifier preview exceeds exact image and command')
 

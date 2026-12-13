@@ -27,6 +27,13 @@ assert.equal(
   }).trim(),
   "dd25e2eccf3239268267fd99dcb3dec18447bbbd",
 );
+const current = resolve(process.argv[5]);
+assert.equal(
+  execFileSync("git", ["-C", current, "rev-parse", "HEAD"], {
+    encoding: "utf8",
+  }).trim(),
+  "bbf388bc97f82f0d48585f87d5cd5bb551b3689f",
+);
 const url = new URL(process.env.TEST_DATABASE_URL);
 assert.ok(
   ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) &&
@@ -206,11 +213,14 @@ try {
       table,
     );
   const deployedHelper = await endpoint(deployed);
+  const servingFiles = await endpoint(current);
   await Promise.all([
     migrate(pool, undefined, "verify-applied"),
     deployedHelper("during-check"),
+    servingFiles("serving-files"),
     next("after-check"),
   ]);
+  await servingFiles("after-check");
   await deployedHelper("after-check"); // Candidate event replayed by the rollback image.
   assert.deepEqual(
     (await pool.query("SELECT * FROM schema_migrations ORDER BY name")).rows,
@@ -223,7 +233,7 @@ try {
   for (const table of ["event_receipts", "sources", "jobs", "job_wakes"])
     assert.equal(
       (await pool.query("SELECT count(*) FROM " + table)).rows[0].count,
-      "10",
+      "11",
       table,
     );
   const { Store } = await import("../dist/src/persistence/store.js");
@@ -325,7 +335,20 @@ try {
     bot,
     () => new Date(Math.max(Date.now(), now) + 60000),
   );
-  const healthy = new AuditDispatcher(afterRetry, async (event) => {
+  // Both active writers must be able to drain either action during an application update.
+  const { AuditDispatcher: ServingDispatcher } = await import(
+    resolve(current, "dist/src/audit/outbox.js")
+  );
+  const { Recovery: ServingRecovery } = await import(
+    resolve(current, "dist/src/domain/recovery.js")
+  );
+  const servingRecovery = new ServingRecovery(store, "a".repeat(64));
+  const servingJournal = await servingRecovery.exportJournal();
+  assert.deepEqual(
+    JSON.parse(servingJournal.payload).audit,
+    JSON.parse(pendingJournal.payload).audit,
+  );
+  const healthy = new ServingDispatcher(afterRetry, async (event) => {
     delivered.push(event.action);
   });
   await healthy.processOne();
@@ -373,7 +396,8 @@ try {
     new OldRecovery(late, "a".repeat(64)).restore(pendingJournal, cutoff, "2"),
     { name: "ZodError" },
   );
-  await compatibleRecovery.restore(pendingJournal, cutoff, "2");
+  const rollbackRecovery = new ServingRecovery(late, "a".repeat(64));
+  await rollbackRecovery.restore(pendingJournal, cutoff, "2");
   assert.deepEqual(
     await states(),
     actions.map(() => ({ state: "pending", error_code: null })),

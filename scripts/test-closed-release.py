@@ -226,9 +226,10 @@ class ReleaseTest(unittest.TestCase):
             writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True)
 
     def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
+        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:4ff7979dbcd84a4b4f3e4f42972392a53d9993a059bd3c91ad85c1355fb8e881')
         expected = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
         expected['id'] = release.resource_id('migrate')
-        expected['properties']['template']['containers'][0]['command'].append('booking-expand-034')
+        expected['properties']['template']['containers'][0]['command'].append('verify-applied')
         with patch.object(release, 'az', return_value=expected):
             release.verify_schema_job(IMAGE, SECRETS, None)
         for alter in [
@@ -250,11 +251,15 @@ class ReleaseTest(unittest.TestCase):
             r=release.render('migrate', image, SECRETS)['resources'][0]
             r['properties']['template']['containers'][0]['command'].append(mode)
             return r
-        old = resource(release.APPLICATION_BASE_IMAGE, 'booking-expand-034')
+        old = resource(release.APPLICATION_BASE_IMAGE, 'verify-applied')
         new = resource(IMAGE, 'verify-applied')
         def check(kind, before, after):
             release.check_schema_preview({'changes':[{'resourceId':release.resource_id('migrate'),'changeType':kind,'before':before,'after':after}]}, IMAGE)
         check('Modify', old, new)
+        with self.assertRaises(ValueError):
+            check('Modify', resource(release.APPLICATION_BASE_IMAGE, 'booking-expand-034'), new)
+        with self.assertRaises(ValueError):
+            check('Modify', resource('alive.azurecr.io/hhc-line-harness@sha256:' + 'e'*64, 'verify-applied'), new)
         check('NoChange', new, new)
         for kind, before, after in [('Create',None,new), ('Modify',old,None), ('Modify',new,old)]:
             with self.assertRaises(ValueError):

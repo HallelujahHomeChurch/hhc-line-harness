@@ -17,3 +17,11 @@ for title in ['Deploy and verify bounded migration', 'Deploy and verify private 
         result = subprocess.run([*args, '-c', 'false | tee receipt.json'], cwd=directory, capture_output=True)
         assert result.returncode != 0, title + ' hides the release failure behind tee'
 print('All release steps preserve failure through receipt capture')
+
+# Both probes and all serving image checks are required for live file routes.
+assert 'FILE_WRITES_LIVE: ${{ inputs.file_writes_live }}' in workflow
+gate = 'if: inputs.application_only || inputs.file_writes_live\n        run: python3 scripts/serving-cutover.py gateway-policy'
+assert workflow.index(gate) < workflow.index('closed-release.py migrate')
+assert workflow.index('closed-release.py embedding') < workflow.index('serving-cutover.py dispatchers-retired')
+assert 'git worktree add --detach "$current" bbf388bc97f82f0d48585f87d5cd5bb551b3689f' in ci
+assert 'test-booking-online.mjs "$previous" "$serving" "$deployed" "$current"' in ci
