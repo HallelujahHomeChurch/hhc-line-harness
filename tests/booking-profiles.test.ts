@@ -1397,6 +1397,33 @@ for (const liffEnabled of [true, false])
             },
           );
           emailRequired = false;
+          for (const [operation, confirmation] of [
+            ["request", restrictedConfirm],
+            ["reschedule", move],
+            ["cancel", button],
+          ] as const) {
+            await t.test(
+              "private " + operation + " receipt loses final status lookup",
+              async () => {
+                try {
+                  await expectWithdrawn(
+                    () => event("user", confirm(confirmation)),
+                    /台灣時間/,
+                    () => {
+                      failure = { status: 503, error: "unavailable" };
+                    },
+                  );
+                  assert.equal(
+                    outputs.at(-1)!.text,
+                    "暫時無法確認最新結果，請勿重複送件。請回原群組 @預約助手 查詢「我的預約」，再依指示私訊查看。",
+                  );
+                } finally {
+                  failure = undefined;
+                  status = "approved";
+                }
+              },
+            );
+          }
           const deliveries = channel.interactions.deliveries;
           const prepare = deliveries.prepare.bind(deliveries);
           for (const change of [

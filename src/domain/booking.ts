@@ -61,6 +61,7 @@ type BookingRow = InteractionFence & {
 };
 type Reply = {
   text: string;
+  privateReceipt?: true;
   actions?: ReplyAction[];
   beforeReply?: () => Promise<unknown>;
 };
@@ -492,6 +493,7 @@ export class Bookings {
           );
         const shownAt = this.store.now();
         return {
+          privateReceipt: true,
           text:
             ownerStatus(reservation, shownAt) +
             "：" +
