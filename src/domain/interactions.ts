@@ -1,4 +1,8 @@
-import { bookingInteraction, type Bookings } from "./booking.ts";
+import {
+  bookingInteraction,
+  bookingResultUnknown,
+  type Bookings,
+} from "./booking.ts";
 import type {
   GroupTurns,
   TurnRequest,
@@ -345,8 +349,12 @@ export class Interactions {
     let state = "completed";
     let mayReply = true;
     let replyKind = "silent";
-    let bookingFailure =
-      "目前無法完成預約操作，請確認群組、帳號及借用資格後再試。若預約資料有變動，請重新預覽。";
+    // Confirmation can replay a committed write, even when its receipt or
+    // retry button cannot be prepared or is withdrawn before delivery.
+    const bookingFailure =
+      row.kind === "booking-confirm"
+        ? bookingResultUnknown
+        : "目前無法完成預約操作，請確認群組、帳號及借用資格後再試。若預約資料有變動，請重新預覽。";
     try {
       if (
         row.group_id &&
@@ -421,9 +429,6 @@ export class Interactions {
         const bookings = this.ports.bookings;
         if (!bookings) throw Error("booking_disabled");
         const response = await bookings.reply(row, row.kind, payload);
-        if (response.privateReceipt)
-          bookingFailure =
-            "暫時無法確認最新結果，請勿重複送件。請回原群組 @預約助手 查詢「我的預約」，再依指示私訊查看。";
         text = response.text;
         actions = response.actions;
         beforeReply = response.beforeReply;

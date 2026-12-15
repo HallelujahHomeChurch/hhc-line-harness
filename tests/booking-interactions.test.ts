@@ -520,6 +520,8 @@ test(
     clock = new Date(clock.getTime() + 11 * 60000);
     await dispatch({ type: "postback", postback: lost });
     assert.equal(writes, writesBeforeExpiry);
+    assert.match(sent.at(-1)!.text, /請勿重複送件.*我的預約/);
+    assert.equal(sent.at(-1)!.actions?.length ?? 0, 0);
     assert.equal(
       (await pool.query("SELECT count(*)::integer n FROM sources")).rows[0].n,
       0,

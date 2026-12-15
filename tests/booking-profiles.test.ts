@@ -147,6 +147,7 @@ for (const liffEnabled of [true, false])
         let outcome: Record<string, unknown> = {};
         let afterWrite: Record<string, unknown> | undefined;
         let missingReceipt = false;
+        let failReceiptLookup = false;
         let historyName = resourceName;
         let past = false;
         let held = false;
@@ -243,6 +244,8 @@ for (const liffEnabled of [true, false])
                 : [resource],
             });
           }
+          if (u.pathname.endsWith("/status") && failReceiptLookup)
+            return Response.json({}, { status: 503 });
           if (u.pathname.endsWith("/status") && ownerPage)
             return Response.json({
               ...identity,
@@ -1374,6 +1377,7 @@ for (const liffEnabled of [true, false])
                   );
                 },
               );
+              assert.match(outputs.at(-1)!.text, /請勿重複送件.*我的預約/);
             } finally {
               failure = undefined;
             }
@@ -1479,6 +1483,43 @@ for (const liffEnabled of [true, false])
                   deliveries.prepare = prepare;
                   bindingGeneration = 1;
                   afterWrite = undefined;
+                }
+              },
+            );
+          }
+          for (const [operation, confirmation] of [
+            ["request", restrictedConfirm],
+            ["reschedule", move],
+            ["cancel", button],
+          ] as const) {
+            await t.test(
+              "private " +
+                operation +
+                " retry expires after write and first receipt lookup fails",
+              async () => {
+                const prior = created + changed + writes;
+                failReceiptLookup = true;
+                try {
+                  await expectWithdrawn(
+                    () => event("user", confirm(confirmation)),
+                    /重試送件/,
+                    async () => {
+                      await pool.query(
+                        "UPDATE booking_drafts SET expires_at=now() WHERE id=$1",
+                        [confirmation.split(":")[2]],
+                      );
+                    },
+                  );
+                  assert.equal(created + changed + writes, prior + 1);
+                  const reply = outputs.at(-1)!.text;
+                  assert.match(reply, /請勿重複送件.*我的預約/);
+                  assert.doesNotMatch(
+                    reply,
+                    /重新預覽|台灣時間|福音車|探訪|example|預約成立|已取消/,
+                  );
+                } finally {
+                  failReceiptLookup = false;
+                  status = "approved";
                 }
               },
             );

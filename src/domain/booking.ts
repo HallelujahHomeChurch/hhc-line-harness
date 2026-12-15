@@ -61,10 +61,11 @@ type BookingRow = InteractionFence & {
 };
 type Reply = {
   text: string;
-  privateReceipt?: true;
   actions?: ReplyAction[];
   beforeReply?: () => Promise<unknown>;
 };
+export const bookingResultUnknown =
+  "暫時無法確認最新結果，請勿重複送件。請回原群組 @預約助手 查詢「我的預約」，再依指示私訊查看。";
 const formatTime = (v: string) => {
   const minute = new Intl.DateTimeFormat("zh-TW", {
     timeZone: "Asia/Taipei",
@@ -397,8 +398,7 @@ export class Bookings {
             )
           ).rows[0];
         const draft = await activeDraft();
-        if (!draft)
-          return { text: "請由原申請人使用有效的確認按鈕，或重新提出預約。" };
+        if (!draft) return { text: bookingResultUnknown };
         origin = draft.source_key;
         const input = JSON.parse(
           this.store.cipher.openPayload(
@@ -493,7 +493,6 @@ export class Bookings {
           );
         const shownAt = this.store.now();
         return {
-          privateReceipt: true,
           text:
             ownerStatus(reservation, shownAt) +
             "：" +
@@ -1217,9 +1216,7 @@ export class Bookings {
         return { text: "時段、借用資格或審核規則已變更，請重新查詢並確認。" };
       }
       if (e instanceof DependencyError && kind === "booking-confirm")
-        return {
-          text: "暫時無法確認送件結果，請先查詢自己的預約。",
-        };
+        return { text: bookingResultUnknown };
       throw e;
     }
   }
