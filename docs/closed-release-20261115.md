@@ -83,7 +83,7 @@ The release CI builds the pinned previous source with its own dependency lock. I
 
 ### Application rollout on the serving helper
 
-The reviewed baseline is Release Harness run 48839519372, attempt 2 (source `bbf388bc97f82f0d48585f87d5cd5bb551b3689f`). Verify the API, queue and embedding workers and the existing `verify-applied` Job against that receipt. Dispatch Release Harness on merged main with `serving=true`, `application_only=true`, and `booking_expand_034=false`.
+The reviewed baseline is Release Harness run 49140425932, attempt 2 (source `95f1daff40480919e616135d31703c4204c2abb7`). Verify the API, queue and embedding workers and the existing `verify-applied` Job against that receipt. Dispatch Release Harness on merged main with `serving=true`, `application_only=true`, and `booking_expand_034=false`.
 
 For an application update after file writes have already opened, explicitly set `file_writes_live=true`. Both pinned and candidate dispatchers and recovery tools must understand the file actions. CI exercises the serving build and candidate together, retaining the pre-file incompatibility test. Before deployment and after dispatcher retirement, both unauthenticated empty probes must return 401. The receipt records `authentication-required`. This only confirms rejection of those probes. Verify the serving and standby Gateway configuration separately. Do not change route policy during the rollout. The default remains closed with both probes requiring 404 for the initial cutover. This option never enables file writes.
 
