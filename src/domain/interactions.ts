@@ -968,7 +968,7 @@ export class Interactions {
         await this.deliveries.prepare(
           row.delivery_id,
           row.kind.startsWith("booking-")
-            ? "目前無法完成預約操作，請確認群組、帳號及借用資格後再試。"
+            ? "目前無法完成預約操作，請確認群組、帳號及借用資格後再試。若預約資料有變動，請重新預覽。"
             : [
                   "search",
                   "search-get",

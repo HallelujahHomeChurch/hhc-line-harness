@@ -66,6 +66,7 @@ test(
     }));
     let busy = false,
       paused = false,
+      loseReceipt = false,
       rebindAfterWrite = false;
     const records = new Map<string, BookingRequest>();
     let partialBusy = false;
@@ -154,6 +155,7 @@ test(
               throw new DependencyError(409);
             if (!records.has(key)) records.set(key, x);
             if (rebindAfterWrite) generation++;
+            if (loseReceipt) throw new DependencyError(503);
             return result(key, records.get(key)!);
           },
           status: async (id, key, lookup) => {
@@ -295,7 +297,16 @@ test(
     });
     assert.equal(writes, 0);
     const delivery = randomUUID();
+    loseReceipt = true;
     await dispatch({ type: "postback", postback: van }, delivery);
+    loseReceipt = false;
+    assert.match(sent.at(-1)!.text, /重試/);
+    assert.doesNotMatch(sent.at(-1)!.text, /探訪|台灣時間|預約成立/);
+    const retryWrite = confirmation();
+    assert.equal(retryWrite, van);
+    assert.equal(records.size, 1);
+    await dispatch({ type: "postback", postback: retryWrite });
+    assert.equal(records.size, 1);
     assert.match(sent.at(-1)!.text, /已收到這次操作/);
     assert.doesNotMatch(sent.at(-1)!.text, /還車|歸還|補登|return_unconfirmed/);
     const n = sent.length;
@@ -305,13 +316,17 @@ test(
     held = true;
     windowDenied = true;
     await dispatch({ type: "postback", postback: van });
-    assert.equal(writes, 1, "no public confirmation without visibility");
+    assert.equal(writes, 2, "no public confirmation without visibility");
     assert.match(sent.at(-1)!.text, /重試/);
     assert.doesNotMatch(sent.at(-1)!.text, /還車|歸還|補登|暫不可借|預約成立/);
+    const retry = confirmation();
+    assert.equal(retry, van);
+    await dispatch({ type: "postback", postback: retry, actorId: other });
+    assert.equal(sent.at(-1)!.actions?.[0]?.data, undefined);
     windowDenied = false;
-    await dispatch({ type: "postback", postback: van });
+    await dispatch({ type: "postback", postback: retry });
     assert.equal(records.size, 1);
-    assert.equal(writes, 2);
+    assert.equal(writes, 3);
     assert.match(sent.at(-1)!.text, /已收到這次操作/);
     assert.doesNotMatch(sent.at(-1)!.text, /還車|歸還|補登|return_unconfirmed/);
     await dispatch();

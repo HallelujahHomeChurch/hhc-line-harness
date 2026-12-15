@@ -70,12 +70,12 @@ for (const liffEnabled of [true, false])
           ".internal.gentleriver-81abd7bc.eastasia.azurecontainerapps.io";
         const resourceKey = bookingKind === "vehicle" ? "van" : "room",
           resourceName = bookingKind === "vehicle" ? "福音車" : "教室";
-        const mode = bookingKind === "vehicle" ? "automatic" : "manual";
+        let mode = bookingKind === "vehicle" ? "automatic" : "manual";
         const challengeId = randomUUID(),
           replayKey = randomUUID(),
           rescheduledKey = randomUUID(),
-          proof = "p".repeat(43),
-          maskedEmail = "te***@example.invalid";
+          proof = "p".repeat(43);
+        let maskedEmail = "te***@example.invalid";
         let inspectGroupCatalogue = false,
           invalidInterpretation = false;
         const modelCatalogues: string[] = [];
@@ -651,7 +651,7 @@ for (const liffEnabled of [true, false])
         const expectWithdrawn = async (
           send: () => Promise<unknown>,
           expected: RegExp,
-          onPrepared: () => void,
+          onPrepared: () => void | Promise<void>,
         ) => {
           const deliveries = channel.interactions.deliveries;
           const prepare = deliveries.prepare.bind(deliveries);
@@ -661,7 +661,7 @@ for (const liffEnabled of [true, false])
             await prepare(...args);
             if (staged !== undefined) return;
             staged = args[1];
-            onPrepared();
+            await onPrepared();
           };
           try {
             await send();
@@ -672,6 +672,30 @@ for (const liffEnabled of [true, false])
           } finally {
             deliveries.prepare = prepare;
           }
+        };
+        const testRetry = async (scope: "group" | "user", original: string) => {
+          failure = { status: 503, error: "unavailable" };
+          try {
+            await event(scope, confirm(original));
+          } finally {
+            failure = undefined;
+          }
+          const reply = outputs.at(-1)!;
+          assert.match(reply.text, /重試/);
+          assert.doesNotMatch(
+            reply.text,
+            /探訪|福音車|教室|台灣時間|example|private detail/,
+          );
+          const actions = reply.quickReply?.items.map((item) => item.action);
+          const retry = actions?.find((a) => a.data)?.data;
+          assert.equal(retry, original);
+          assert.equal(
+            actions?.some((a) => a.uri),
+            scope === "group" && liffEnabled,
+          );
+          if (scope === "user")
+            assert.equal(await event(scope, confirm(retry), other), false);
+          await event(scope, confirm(retry));
         };
         if (bookingKind === "vehicle" && liffEnabled) {
           const second = randomUUID();
@@ -896,6 +920,42 @@ for (const liffEnabled of [true, false])
             },
           );
         }
+        if (liffEnabled) {
+          await t.test(
+            "withdraw reschedule when review requirements change",
+            async () => {
+              const previous = mode;
+              try {
+                await expectWithdrawn(
+                  () => ask("改期 #" + id),
+                  /請確認是否/,
+                  () => {
+                    mode = previous === "manual" ? "automatic" : "manual";
+                  },
+                );
+                assert.match(outputs.at(-1)!.text, /重新預覽/);
+              } finally {
+                mode = previous;
+              }
+            },
+          );
+        }
+        const changedEmail = async (send: () => Promise<unknown>) => {
+          const previous = maskedEmail;
+          try {
+            await expectWithdrawn(send, /te\*\*\*@example/, () => {
+              maskedEmail = "new***@example.invalid";
+            });
+            assert.match(outputs.at(-1)!.text, /重新預覽/);
+          } finally {
+            maskedEmail = previous;
+          }
+        };
+        if (bookingKind === "venue" && liffEnabled)
+          await t.test(
+            "withdraw reschedule when notification address changes",
+            () => changedEmail(() => ask("改期 #" + id)),
+          );
         await event("user", text("預約 " + context + " 改期 #" + id));
         const move = outputs.at(-1)!.quickReply!.items[0]!.action.data!;
         assert.equal(changed, 0);
@@ -907,7 +967,7 @@ for (const liffEnabled of [true, false])
                 availableActions: ["cancel"],
               }
             : {};
-        await event("user", confirm(move));
+        await testRetry("user", move);
         assert.equal(changed, 1);
         if (bookingKind === "venue") {
           assert.match(outputs.at(-1)!.text, /原時段保留.*09:15/);
@@ -944,9 +1004,9 @@ for (const liffEnabled of [true, false])
         await event("group", text("預約 " + resourceName, true));
         if (bookingKind === "vehicle") {
           assert.doesNotMatch(outputs.at(-1)!.text, /用途|example/);
-          await event(
+          await testRetry(
             "group",
-            confirm(outputs.at(-1)!.quickReply!.items[0]!.action.data!),
+            outputs.at(-1)!.quickReply!.items[0]!.action.data!,
           );
           assert.equal(created, 1);
           assert.doesNotMatch(
@@ -965,6 +1025,11 @@ for (const liffEnabled of [true, false])
           groupVisible = true;
         } else {
           assert.doesNotMatch(outputs.at(-1)!.text, /example|探訪/);
+          if (liffEnabled)
+            await t.test(
+              "withdraw booking when notification address changes",
+              () => changedEmail(() => ask("預約教室")),
+            );
           await event("user", text("預約 " + context + " 預約教室"));
           assert.ok(outputs.at(-1)!.text.includes(maskedEmail));
           await event(
@@ -995,6 +1060,38 @@ for (const liffEnabled of [true, false])
             .text.match(/預約 ([a-f0-9-]{36}) 繼續/)![1]!;
           const askFleet = () =>
             event("user", text("預約 " + fleetContext + " 繼續"));
+          if (liffEnabled) {
+            await t.test(
+              "withdraw empty fleet answer when only vehicle reopens",
+              async () => {
+                includeRestricted = false;
+                held = true;
+                try {
+                  await expectWithdrawn(askFleet, /沒有全程可借/, () => {
+                    held = false;
+                  });
+                } finally {
+                  held = false;
+                  includeRestricted = true;
+                }
+              },
+            );
+            await t.test(
+              "withdraw fleet answer when an eligible vehicle is added",
+              async () => {
+                includeRestricted = false;
+                fleetFixture = "free";
+                try {
+                  await expectWithdrawn(askFleet, /全程可借：/, () => {
+                    includeRestricted = true;
+                  });
+                } finally {
+                  includeRestricted = true;
+                  fleetFixture = "busy";
+                }
+              },
+            );
+          }
           const initialWrites = writes;
           await askFleet();
           assert.ok(
@@ -1178,7 +1275,7 @@ for (const liffEnabled of [true, false])
                 reviewOutcome: "expired",
                 availableActions: [],
               };
-        await event("user", confirm(restrictedConfirm));
+        await testRetry("user", restrictedConfirm);
         assert.equal(created, 2);
         assert.match(outputs.at(-1)!.text, /台灣時間/);
         assert.match(
@@ -1250,6 +1347,37 @@ for (const liffEnabled of [true, false])
             proof,
           );
         }
+        if (bookingKind === "venue" && liffEnabled)
+          await t.test(
+            "withdraw verified booking when notification address changes",
+            async () => {
+              await ask("預約");
+              const verified = outputs
+                .at(-1)!
+                .text.match(/驗證 ([0-9a-f-]{36}) 000000/)![1]!;
+              await changedEmail(() =>
+                event("user", text("驗證 " + verified + " 128359")),
+              );
+            },
+          );
+        if (liffEnabled)
+          await t.test("do not reissue an expired confirmation", async () => {
+            failure = { status: 503, error: "unavailable" };
+            try {
+              await expectWithdrawn(
+                () => event("user", confirm("booking:confirm:" + draft)),
+                /重試/,
+                async () => {
+                  await pool.query(
+                    "UPDATE booking_drafts SET expires_at=now() WHERE id=$1",
+                    [draft],
+                  );
+                },
+              );
+            } finally {
+              failure = undefined;
+            }
+          });
         if (bookingKind === "vehicle" && liffEnabled) {
           await t.test(
             "verification hold lifted during reply preparation",
