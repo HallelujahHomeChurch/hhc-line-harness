@@ -146,6 +146,8 @@ for (const liffEnabled of [true, false])
         let outcome: Record<string, unknown> = {};
         let afterWrite: Record<string, unknown> | undefined;
         let missingReceipt = false;
+        let historyName = resourceName;
+        let past = false;
         let held = false;
         let windowHeld = false;
         let failure: { status: number; error: string } | undefined;
@@ -243,7 +245,7 @@ for (const liffEnabled of [true, false])
           if (u.pathname.endsWith("/status"))
             return Response.json({
               ...identity,
-              resources: [{ key: resourceKey, name: resourceName }],
+              resources: [{ key: resourceKey, name: historyName }],
               reservations: data.reservationId
                 ? data.reservationId === id && !missingReceipt
                   ? [{ ...receipt, ...afterWrite }]
@@ -254,7 +256,15 @@ for (const liffEnabled of [true, false])
                       id: number,
                       status: "cancelled",
                     }))
-                  : [receipt],
+                  : [
+                      past
+                        ? {
+                            ...receipt,
+                            startsAt: "2020-01-01T00:00:00Z",
+                            endsAt: "2020-01-01T02:00:00Z",
+                          }
+                        : receipt,
+                    ],
               ...(many && !data.cursor && !data.reservationId
                 ? { nextCursor: "ownerPage2" }
                 : {}),
@@ -649,6 +659,37 @@ for (const liffEnabled of [true, false])
         };
         await ask("我的預約");
         assert.match(outputs.at(-1)!.text, /改期申請已失效.*原時段.*有效/);
+        if (liffEnabled) {
+          await t.test(
+            "expired proposals on past or returned bookings do not claim current validity",
+            async () => {
+              past = bookingKind === "venue";
+              if (!past)
+                outcome = {
+                  reviewOutcome: "change_expired",
+                  handoffState: "returned",
+                };
+              await ask("我的預約");
+              past = false;
+              assert.match(
+                outputs.at(-1)!.text,
+                /改期申請已失效，原預約時段未變/,
+              );
+              assert.doesNotMatch(outputs.at(-1)!.text, /仍有效/);
+            },
+          );
+          await t.test(
+            "private booking names never split emoji near the display limit",
+            async () => {
+              historyName = "車".repeat(44) + "🚙".repeat(5);
+              await ask("我的預約");
+              historyName = resourceName;
+              const reply = outputs.at(-1)!.text;
+              assert.match(reply, /車.*🚙/);
+              assert.equal(Buffer.from(reply).toString(), reply);
+            },
+          );
+        }
         if (bookingKind === "vehicle") {
           for (const [handoffState, label] of [
             ["return_unconfirmed", "補登"],
@@ -1109,6 +1150,68 @@ for (const liffEnabled of [true, false])
             ).json().proof,
             proof,
           );
+        }
+        if (bookingKind === "vehicle" && liffEnabled) {
+          emailRequired = false;
+          const deliveries = channel.interactions.deliveries;
+          const prepare = deliveries.prepare.bind(deliveries);
+          for (const change of [
+            "rebind",
+            "cancel",
+            "expire",
+            "move",
+            "return",
+          ] as const) {
+            await t.test(
+              "private receipt rechecks owner after preparation: " + change,
+              async () => {
+                let prepared = false;
+                afterWrite =
+                  change === "expire"
+                    ? {
+                        status: "requested",
+                        reviewOutcome: "pending",
+                        reviewDeadline: startsAt,
+                      }
+                    : { status: "approved" };
+                const prior = outputs.length;
+                deliveries.prepare = async (...args) => {
+                  await prepare(...args);
+                  if (prepared) return;
+                  prepared = args[1].includes("台灣時間");
+                  if (change === "rebind") bindingGeneration++;
+                  else if (change === "cancel")
+                    afterWrite = { status: "cancelled" };
+                  else if (change === "expire")
+                    afterWrite = {
+                      status: "requested",
+                      reviewOutcome: "expired",
+                    };
+                  else if (change === "move")
+                    afterWrite = {
+                      startsAt: endsAt,
+                      endsAt: new Date(
+                        Date.parse(endsAt) + 3600000,
+                      ).toISOString(),
+                    };
+                  else afterWrite = { handoffState: "returned" };
+                };
+                try {
+                  await event("user", confirm(restrictedConfirm));
+                  assert.ok(prepared);
+                  assert.equal(outputs.length, prior + 1);
+                  assert.doesNotMatch(
+                    outputs.at(-1)!.text,
+                    /台灣時間|預約成立|待審核|審核期限|reservations/,
+                  );
+                } finally {
+                  deliveries.prepare = prepare;
+                  bindingGeneration = 1;
+                  afterWrite = undefined;
+                }
+              },
+            );
+          }
         }
         const first = Date.now() - 30;
         const state = async () =>

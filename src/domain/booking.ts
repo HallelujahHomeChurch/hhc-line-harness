@@ -97,13 +97,34 @@ const handoffLabels = {
   resolved: "異常已處理",
 } as const;
 
-function ownerStatus(r: BookingResult) {
+const graphemes = new Intl.Segmenter("zh-TW", { granularity: "grapheme" });
+
+// LINE limits replies in UTF-16 units. Keep both ends of the name and
+// round each cut inward to avoid splitting a user-visible character.
+function compactName(name: string, limit: number) {
+  if (name.length <= limit) return name;
+  const parts = graphemes.segment(name);
+  const head = Math.floor(limit * 0.7);
+  const tail = parts.containing(name.length - (limit - head))!;
+  return (
+    name.slice(0, parts.containing(head)!.index) +
+    "…" +
+    name.slice(tail.index + tail.segment.length)
+  );
+}
+
+function ownerStatus(r: BookingResult, now: Date) {
   if (r.reviewOutcome === "expired") return "申請已到期，未成立";
   let status: string = labels[r.status];
   if (r.status === "approved") {
-    if (r.reviewOutcome === "change_expired")
-      status = "改期申請已失效，原時段仍有效";
-    else if (r.reviewOutcome === "pending" || r.pendingReschedule)
+    if (r.reviewOutcome === "change_expired") {
+      const historical =
+        (r.handoffState && r.handoffState !== "not_due") ||
+        compareInstants(r.endsAt, now.toISOString()) <= 0;
+      status = historical
+        ? "改期申請已失效，原預約時段未變"
+        : "改期申請已失效，原時段仍有效";
+    } else if (r.reviewOutcome === "pending" || r.pendingReschedule)
       status = "改期申請待審，原時段保留";
   }
   if (r.reviewDeadline)
@@ -113,6 +134,27 @@ function ownerStatus(r: BookingResult) {
       ? "還車待確認"
       : r.handoffState && handoffLabels[r.handoffState];
   return handoff ? status + "，" + handoff : status;
+}
+
+function sameOwnerDisplay(
+  shown: BookingResult,
+  live: BookingResult,
+  shownAt: Date,
+  now: Date,
+) {
+  return (
+    live.id === shown.id &&
+    live.resourceKey === shown.resourceKey &&
+    live.version === shown.version &&
+    live.status === shown.status &&
+    live.startsAt === shown.startsAt &&
+    live.endsAt === shown.endsAt &&
+    live.reviewOutcome === shown.reviewOutcome &&
+    live.reviewDeadline === shown.reviewDeadline &&
+    live.handoffState === shown.handoffState &&
+    live.canReturn === shown.canReturn &&
+    ownerStatus(live, now) === ownerStatus(shown, shownAt)
+  );
 }
 
 function returnLink(rows: BookingResult[], url?: string) {
@@ -381,14 +423,25 @@ export class Bookings {
             actorUserId: input.expectedActorUserId,
             bindingGeneration: input.expectedBindingGeneration,
           });
+        const shownAt = this.store.now();
         return {
           text:
-            ownerStatus(reservation) +
+            ownerStatus(reservation, shownAt) +
             "：" +
             period(reservation.startsAt, reservation.endsAt) +
             "（台灣時間）。" +
             returnLink([reservation], this.ports.vehicleHistoryUrl),
-          beforeReply: authorize,
+          beforeReply: async () => {
+            await authorize();
+            const { row: live } = await currentBookingReceipt(
+              client,
+              actor,
+              input,
+              receipt,
+            );
+            if (!sameOwnerDisplay(reservation, live, shownAt, this.store.now()))
+              throw Error("booking_status_changed");
+          },
         };
       }
       const allowed = this.groups[group.id]!;
@@ -712,17 +765,18 @@ export class Bookings {
             },
           };
         }
+        const shownAt = this.store.now();
         return {
           text: rows.length
             ? "你最近的預約（台灣時間）\n" +
               rows
                 .map(
                   (r) =>
-                    names.get(r.resourceKey)!.slice(0, 45) +
+                    compactName(names.get(r.resourceKey)!, 45) +
                     " " +
                     period(r.startsAt, r.endsAt) +
                     " " +
-                    ownerStatus(r) +
+                    ownerStatus(r, shownAt) +
                     (" #" + r.id),
                 )
                 .join("\n") +
@@ -732,20 +786,19 @@ export class Bookings {
           beforeReply: async () => {
             await authorize();
             const current = await read();
+            const now = this.store.now();
             if (
               current.actorUserId !== own.actorUserId ||
               current.bindingGeneration !== own.bindingGeneration ||
               rows.some(
                 (r) =>
-                  !current.reservations.some(
+                  !current.reservations.some((c) =>
+                    sameOwnerDisplay(r, c, shownAt, now),
+                  ) ||
+                  !current.resources.some(
                     (c) =>
-                      c.id === r.id &&
-                      c.status === r.status &&
-                      c.version === r.version &&
-                      c.reviewOutcome === r.reviewOutcome &&
-                      c.reviewDeadline === r.reviewDeadline &&
-                      c.handoffState === r.handoffState &&
-                      c.canReturn === r.canReturn,
+                      c.key === r.resourceKey &&
+                      c.name === names.get(r.resourceKey),
                   ),
               )
             )
@@ -851,18 +904,11 @@ export class Bookings {
       if (intent.action === "resources" || !resource) {
         if (!privateReply && intent.action !== "resources")
           return continuePrivately();
-        // Leave room for the group continuation. With up to 40 names,
-        // 50 code points each fit even when every character is a surrogate pair.
+        // Leave room for 40 names, hold notices and the group continuation.
         const catalog = (compact: boolean) =>
           resources
             .map((r) => {
-              const chars = [...r.name];
-              const name =
-                compact && chars.length > 50
-                  ? chars.slice(0, 36).join("") +
-                    "…" +
-                    chars.slice(-14).join("")
-                  : r.name;
+              const name = compact ? compactName(r.name, 100) : r.name;
               return name + (r.temporaryUnavailable ? "（暫不可借）" : "");
             })
             .join("、");
