@@ -16,6 +16,7 @@ export function createServer(options: {
   management?: { service: Management; token: string };
   bookingChannels?: {
     profile: "vehicle" | "venue";
+    standby?: boolean;
     secret: string;
     intake: { botId: string; ingest: (event: LineEvent) => Promise<void> };
     liff?: BookingLiff;
@@ -194,12 +195,14 @@ export function createServer(options: {
       secret: options.channelSecret,
       intake: options.intake,
       booking: false,
+      standby: false,
     },
     ...(options.bookingChannels ?? []).map((channel) => ({
       path: "/api/line/webhook/booking-" + channel.profile,
       secret: channel.secret,
       intake: channel.intake,
       booking: true,
+      standby: channel.standby,
     })),
   ])
     app.post(route.path, async (request, reply) => {
@@ -243,6 +246,10 @@ export function createServer(options: {
       ) {
         return reply.code(400).send({ ok: false, error: "invalid_payload" });
       }
+      if (route.standby && payload.events.length !== 0)
+        return reply
+          .code(403)
+          .send({ ok: false, error: "booking_not_enabled" });
       if (payload.events.length === 0 && !route.booking) return { ok: true };
       if (route.intake) {
         let events: LineEvent[];
@@ -273,6 +280,7 @@ export function createServer(options: {
         .send({ ok: false, error: "intake_not_enabled" });
     });
   for (const channel of options.bookingChannels ?? [])
-    if (channel.liff) bookingLiffRoutes(app, channel.profile, channel.liff);
+    if (!channel.standby && channel.liff)
+      bookingLiffRoutes(app, channel.profile, channel.liff);
   return app;
 }

@@ -20,7 +20,7 @@ class ReleaseTest(unittest.TestCase):
         serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1','EMBEDDING_CLIENT_ID':'11111111-1111-4111-8111-111111111111'}
         # Last fully deployed helper, source e0efc00, Release Harness run 46952102180.
         old = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
-        def check(mutation=None, application=False):
+        def check(mutation=None, application=False, target=None):
             old_image = release.APPLICATION_BASE_IMAGE if application else old
             apps = {s:release.render(s,old_image,secrets,serving)['resources'][0] for s in ['api','worker','embedding']}
             api = apps['api']['properties']
@@ -45,9 +45,29 @@ class ReleaseTest(unittest.TestCase):
                 if 'execution' in args: return executions[args[args.index('-n')+1].split('-')[-1]]
                 raise AssertionError('unexpected write')
             with patch.object(release,'az',fake):
-                release.verify_serving_writers(IMAGE,secrets,serving, release.APPLICATION_BASE_IMAGE if application else release.BOOKING_BASE_IMAGE)
+                release.verify_serving_writers(IMAGE,secrets,target or serving, release.APPLICATION_BASE_IMAGE if application else release.BOOKING_BASE_IMAGE)
         check()
         check(application=True)
+        for slot in ['booking-vehicle-access-token','booking-vehicle-channel-secret']:
+            secrets[slot] = 'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-'+slot+'/'+'b'*32
+        secrets['operations-booking-token'] = 'https://alive-vault.vault.azure.net/secrets/operations-harness-private-token/'+'b'*32
+        closed = {'channelId':'222','botId':'U'+'c'*32,'loginChannelId':'333','liffId':'333-test','groups':{},'standby':True}
+        target = dict(serving, BOOKING_VEHICLE_CONFIG=json.dumps(closed))
+        def candidate(apps,revisions,executions):
+            app = release.render('api', IMAGE, secrets, target)['resources'][0]
+            apps['api']['properties'].update(app['properties'])
+            revisions[0]['properties']['template'] = app['properties']['template']
+        check(application=True, target=target)
+        check(candidate, application=True, target=target)
+        with self.assertRaises(ValueError): check(target=target)
+        with self.assertRaises(ValueError): check(application=True,target=dict(target,LINE_LIFF_ID='123456-xxxx'))
+        with self.assertRaises(ValueError): check(application=True,target=dict(target,BOOKING_VENUE_CONFIG='{}'))
+        for invalid in [dict(closed,groups={'C'+'1'*32:['van']}),dict(closed,standby=False),dict(closed,standby=1),dict(closed,liffId='444-test')]:
+            with self.assertRaises(ValueError):
+                check(application=True,target=dict(target,BOOKING_VEHICLE_CONFIG=json.dumps(invalid)))
+        def missing_standby(apps,revisions,executions):
+            apps['api']['properties']['template']['containers'][0]['image'] = IMAGE
+        with self.assertRaises(ValueError): check(missing_standby, application=True, target=target)
         for count in (0, 1, 2):
             def ready_count(apps,revisions,executions):
                 revisions[0]['properties']['replicas'] = count
@@ -226,7 +246,7 @@ class ReleaseTest(unittest.TestCase):
             writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True)
 
     def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
-        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:4654a84ccbc1493998101039c1e71ef3e03c59b6bf0a3e6601cc887cf9e8cbb7')
+        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:6192051b0403071dd99ae488e52f3bb418fb81c016904be268b51fcaddd1d438')
         expected = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
         expected['id'] = release.resource_id('migrate')
         expected['properties']['template']['containers'][0]['command'].append('verify-applied')

@@ -36,7 +36,7 @@ def render(stage, image, secrets, serving=None):
         raw = (serving or {}).get('BOOKING_' + profile.upper() + '_CONFIG')
         if not raw: continue
         config = json.loads(raw)
-        if not isinstance(config,dict) or set(config) - {'liffId'} != {'botId','channelId','loginChannelId','groups'}:
+        if not isinstance(config,dict) or set(config) - {'liffId','standby'} != {'botId','channelId','loginChannelId','groups'}:
             raise ValueError('invalid booking profile')
         for name, pattern in [('botId',r'U[0-9a-f]{32}'),('channelId',r'[0-9]{1,32}'),('loginChannelId',r'[0-9]{1,32}')]:
             value = config[name]
@@ -46,7 +46,10 @@ def render(stage, image, secrets, serving=None):
         if 'liffId' in config and not re.fullmatch(re.escape(config['loginChannelId']) + r'-[A-Za-z0-9]{4,32}',config['liffId']):
             raise ValueError('invalid booking LIFF')
         groups = config['groups']
-        if not isinstance(groups,dict) or not 1 <= len(groups) <= 20 or any(
+        if 'standby' in config:
+            if profile != 'vehicle' or config['standby'] is not True or groups != {} or 'liffId' not in config:
+                raise ValueError('invalid vehicle standby')
+        elif not isinstance(groups,dict) or not 1 <= len(groups) <= 20 or any(
             group in groups_used or not re.fullmatch(r'C[0-9a-f]{32}',group) or not isinstance(keys,list)
             or not 1 <= len(keys) <= 40 or any(not isinstance(key,str) or len(key)>120 or not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*',key) for key in keys)
             or len(keys)!=len(set(keys)) for group,keys in groups.items()):
@@ -257,8 +260,26 @@ def verify(actual, expected):
 # Source e0efc00d00b2d7c515750ad4326b954c8eec5069, attested by release 46952102180.
 BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
 
-# Source 95f1daff40480919e616135d31703c4204c2abb7, attested by release 49140425932 attempt 2.
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:4654a84ccbc1493998101039c1e71ef3e03c59b6bf0a3e6601cc887cf9e8cbb7'
+# Source e3523a01aa8f641142239875c4778fcd7a87a35f, attested by release 49531962302 attempt 2.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:6192051b0403071dd99ae488e52f3bb418fb81c016904be268b51fcaddd1d438'
+
+def writer_settings(digest, serving):
+    # This pinned source predates standby. Never tolerate missing bindings on the candidate.
+    if digest == APPLICATION_BASE_IMAGE and serving and 'BOOKING_VEHICLE_CONFIG' in serving:
+        return {k:v for k,v in serving.items() if k != 'BOOKING_VEHICLE_CONFIG'}
+    return serving
+
+
+def require_closed_vehicle(serving, application_only):
+    keys = {k for k in serving or {} if k.startswith('BOOKING_')}
+    if not keys:
+        return
+    if not application_only or keys != {'BOOKING_VEHICLE_CONFIG'}:
+        raise ValueError('booking admission change forbidden')
+    profile = json.loads(serving['BOOKING_VEHICLE_CONFIG'])
+    if not isinstance(profile,dict) or profile.get('standby') is not True or profile.get('groups') != {}:
+        raise ValueError('only zero-group vehicle standby permitted')
+
 
 def verify_failed_candidate(actual, revisions, image, secrets, serving):
     # Only the same workflow attempt's retained publish output and the pinned prior image
@@ -286,22 +307,29 @@ def verify_failed_candidate(actual, revisions, image, secrets, serving):
                 raise ValueError('candidate has not reached a terminal failure')
             expected_image = image
         revision_actual = dict(actual, properties=dict(props, template=p['template']))
-        verify(revision_actual, render('api', expected_image, secrets, serving)['resources'][0])
+        # Secrets belong to the app, while the old healthy revision retains its old env.
+        expected = render('api', expected_image, secrets, writer_settings(expected_image, serving))['resources'][0]
+        if name == ready and 'BOOKING_VEHICLE_CONFIG' in serving:
+            expected['properties']['configuration'] = render('api', image, secrets, serving)['resources'][0]['properties']['configuration']
+        verify(revision_actual, expected)
         checked.add(name)
     if checked != {ready, failed}:
         raise ValueError('incomplete failed candidate evidence')
 
 
 def verify_serving_writers(image, secrets, serving, base_image, recover=False):
-    if not serving or any(k.startswith('BOOKING_') for k in serving):
-        raise ValueError('serving release requires unchanged helper-only admission')
+    if not serving:
+        raise ValueError('missing serving admission settings')
+    require_closed_vehicle(serving, base_image == APPLICATION_BASE_IMAGE and image != base_image)
+    if 'BOOKING_VEHICLE_CONFIG' in serving:
+        render('api',image,secrets,serving)
     stranded = False
     allowed = {base_image, image}
     def check_template(stage, template, execution=False):
         containers = template['containers']
         if len(containers) != 1 or containers[0]['image'] not in allowed:
             raise ValueError('unverified writer image')
-        expected = render(stage, containers[0]['image'], secrets, serving)['resources'][0]
+        expected = render(stage, containers[0]['image'], secrets, writer_settings(containers[0]['image'], serving))['resources'][0]
         verify_entrypoint(template, expected['properties']['template'])
         verify_writer_env(template, expected['properties']['template'], stage if execution else None)
         return containers[0]['image']
@@ -311,7 +339,7 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
         actual = az(*command, 'show', '-g', GROUP, '-n', name)
         props = actual['properties']
         current = check_template(stage, props['template'])
-        verify(actual, render(stage, current, secrets, serving)['resources'][0])
+        verify(actual, render(stage, current, secrets, writer_settings(current, serving))['resources'][0])
         if stage == 'api':
             revisions = az(*command, 'revision','list','-g',GROUP,'-n',name,'--all')
             for revision in revisions:
@@ -378,6 +406,7 @@ def check_schema_preview(preview, image):
 def deploy(stage, image, secrets, serving=None, booking_online=False, application_only=False):
     if booking_online and application_only:
         raise ValueError('release modes are mutually exclusive')
+    require_closed_vehicle(serving, application_only)
     online = booking_online or application_only
     if az('account', 'show')['id'] != SUBSCRIPTION:
         raise ValueError('wrong subscription')
