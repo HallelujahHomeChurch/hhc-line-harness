@@ -414,7 +414,13 @@ test(
     rebindAfterWrite = true;
     await dispatch({ type: "postback", postback: staleReceipt });
     rebindAfterWrite = false;
-    assert.doesNotMatch(sent.at(-1)!.text, /預約成立|待審核/);
+    assert.ok(records.has(staleReceipt.split(":")[2]!));
+    assert.match(sent.at(-1)!.text, /請勿重複送件.*我的預約/);
+    assert.doesNotMatch(
+      sent.at(-1)!.text,
+      /預約成立|待審核|綁定|探訪|台灣時間/,
+    );
+    assert.equal(sent.at(-1)!.actions?.length ?? 0, 0);
     const pause = await management.preview(
       staffUser,
       group,

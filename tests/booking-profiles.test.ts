@@ -147,7 +147,7 @@ for (const liffEnabled of [true, false])
         let outcome: Record<string, unknown> = {};
         let afterWrite: Record<string, unknown> | undefined;
         let missingReceipt = false;
-        let failReceiptLookup = false;
+        let receiptFailure: "rebind" | number | undefined;
         let historyName = resourceName;
         let past = false;
         let held = false;
@@ -244,8 +244,10 @@ for (const liffEnabled of [true, false])
                 : [resource],
             });
           }
-          if (u.pathname.endsWith("/status") && failReceiptLookup)
-            return Response.json({}, { status: 503 });
+          if (u.pathname.endsWith("/status") && receiptFailure) {
+            if (receiptFailure === "rebind") identity.bindingGeneration++;
+            else return Response.json({}, { status: receiptFailure });
+          }
           if (u.pathname.endsWith("/status") && ownerPage)
             return Response.json({
               ...identity,
@@ -1401,11 +1403,50 @@ for (const liffEnabled of [true, false])
             },
           );
           emailRequired = false;
+          await t.test(
+            "a refused write still explains account eligibility",
+            async () => {
+              failure = { status: 403, error: "forbidden" };
+              try {
+                await event("user", confirm(restrictedConfirm));
+                assert.match(outputs.at(-1)!.text, /帳號綁定.*借用資格/);
+                assert.equal(outputs.at(-1)!.quickReply, undefined);
+              } finally {
+                failure = undefined;
+              }
+            },
+          );
           for (const [operation, confirmation] of [
             ["request", restrictedConfirm],
             ["reschedule", move],
             ["cancel", button],
           ] as const) {
+            for (const reason of ["rebind", 404] as const) {
+              await t.test(
+                "private " +
+                  operation +
+                  " loses first receipt lookup after write: " +
+                  reason,
+                async () => {
+                  const prior = created + changed + writes;
+                  receiptFailure = reason;
+                  try {
+                    await event("user", confirm(confirmation));
+                    assert.equal(created + changed + writes, prior + 1);
+                    const reply = outputs.at(-1)!;
+                    assert.match(reply.text, /請勿重複送件.*我的預約/);
+                    assert.doesNotMatch(
+                      reply.text,
+                      /綁定|借用資格|台灣時間|福音車|探訪|example|預約成立|已取消/,
+                    );
+                    assert.equal(reply.quickReply, undefined);
+                  } finally {
+                    receiptFailure = undefined;
+                    status = "approved";
+                  }
+                },
+              );
+            }
             await t.test(
               "private " + operation + " receipt loses final status lookup",
               async () => {
@@ -1498,7 +1539,7 @@ for (const liffEnabled of [true, false])
                 " retry expires after write and first receipt lookup fails",
               async () => {
                 const prior = created + changed + writes;
-                failReceiptLookup = true;
+                receiptFailure = 503;
                 try {
                   await expectWithdrawn(
                     () => event("user", confirm(confirmation)),
@@ -1518,7 +1559,7 @@ for (const liffEnabled of [true, false])
                     /重新預覽|台灣時間|福音車|探訪|example|預約成立|已取消/,
                   );
                 } finally {
-                  failReceiptLookup = false;
+                  receiptFailure = undefined;
                   status = "approved";
                 }
               },

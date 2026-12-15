@@ -365,7 +365,7 @@ export class Bookings {
       };
     };
     // A failed visibility check must not discard a key that may already have committed.
-    let submitting = false;
+    let phase: "preview" | "submitting" | "submitted" = "preview";
     let retry: (() => Promise<Reply>) | undefined;
     try {
       if (kind === "booking-confirm") {
@@ -473,12 +473,12 @@ export class Bookings {
               current,
             );
         }
-        submitting = true;
+        phase = "submitting";
         const receipt =
           "action" in input
             ? await client.change!(input.action, actor, input, payload.id)
             : await client.request(actor, input, payload.id);
-        submitting = false;
+        phase = "submitted";
         await authorize();
         const { row: reservation } = await currentBookingReceipt(
           client,
@@ -1148,7 +1148,7 @@ export class Bookings {
     } catch (e) {
       if (
         e instanceof DependencyError &&
-        submitting &&
+        phase === "submitting" &&
         payload.id &&
         [409, 412].includes(e.status)
       ) {
@@ -1163,9 +1163,13 @@ export class Bookings {
         (!e.status ||
           e.status >= 500 ||
           (e.status === 429 && !e.publicCode) ||
-          (!submitting && [409, 412].includes(e.status)))
+          (phase !== "submitting" && [409, 412].includes(e.status)))
       )
         return retry();
+      // A denied receipt lookup (including a changed binding) says nothing
+      // about the write that already succeeded. Never offer a new submission.
+      if (phase === "submitted" && e instanceof DependencyError)
+        return { text: bookingResultUnknown };
       if (
         privateReply &&
         e instanceof DependencyError &&
