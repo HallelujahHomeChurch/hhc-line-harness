@@ -65,7 +65,7 @@ type Reply = {
   beforeReply?: () => Promise<unknown>;
 };
 export const bookingResultUnknown =
-  "暫時無法確認最新結果，請勿重複送件。請回原群組 @預約助手 查詢「我的預約」，再依指示私訊查看。";
+  "暫時無法確認最新結果，請勿重複送件。請回原群組傳送「小哈 我的預約」，再依指示私訊查看。";
 function retryableConfirmation(error: unknown, submitting: boolean) {
   return (
     error instanceof DependencyError &&
@@ -389,6 +389,12 @@ export class Bookings {
             }>(
               `SELECT b.ciphertext,b.source_key FROM booking_drafts b
                JOIN runtime_state r ON r.generation=b.runtime_generation AND r.mode='open'
+               JOIN groups g ON g.id=b.group_id AND g.revision=b.group_revision
+                 AND g.state='active' AND g.booking_only AND g.channel_id=$7 AND g.active_from<=$8
+               JOIN deliveries d ON d.id=$9 AND d.group_id=g.id AND d.group_revision=g.revision
+                 AND d.runtime_generation=r.generation AND d.state='pending' AND d.expires_at>$5
+               JOIN interactions i ON i.delivery_id=d.id AND i.id=$10 AND i.fence=$11
+                 AND i.state='running' AND i.lease_until>$5
                WHERE b.id=$1 AND b.actor_id=$2 AND b.group_id=$3 AND b.group_revision=$4
                  AND b.expires_at>$5 AND b.private_reply=$6 AND b.challenge_id IS NULL
                  AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=b.source_key)
@@ -404,6 +410,11 @@ export class Bookings {
                 group.revision,
                 this.store.now(),
                 privateReply,
+                this.store.channelId,
+                row.published_at,
+                row.delivery_id,
+                row.id,
+                row.fence,
               ],
             )
           ).rows[0];
@@ -428,7 +439,6 @@ export class Bookings {
           | (BookingChange & { action: "cancel" | "reschedule" });
         if (!this.groups[group.id]?.includes(input.resourceKey))
           throw Error("booking_forbidden");
-        await authorize();
         const identity = {
           actorUserId: input.expectedActorUserId,
           bindingGeneration: input.expectedBindingGeneration,
@@ -504,7 +514,9 @@ export class Bookings {
               current,
             );
         }
-        // Membership and availability calls can outlive or invalidate a preview.
+        // Recheck membership after preflight, then read the draft and local
+        // authorization together in case either changed during the LINE call.
+        await authorize();
         await requireCurrentDraft();
         phase = "submitting";
         receipt =

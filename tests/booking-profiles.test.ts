@@ -251,7 +251,7 @@ for (const liffEnabled of [true, false])
           }
           if (u.pathname.endsWith("/status") && expireOnReceipt)
             await pool.query(
-              "UPDATE booking_drafts SET expires_at=now() WHERE id=$1",
+              "UPDATE booking_drafts SET expires_at=now()-interval '1 second' WHERE id=$1",
               [expireOnReceipt],
             );
           if (u.pathname.endsWith("/status") && receiptFailure) {
@@ -519,6 +519,15 @@ for (const liffEnabled of [true, false])
           }
         }
         assert.equal(await event("group", text("我的預約", true)), true);
+        await t.test(
+          "plain-text owner history command needs no LINE mention",
+          async () => {
+            const prior = outputs.length;
+            assert.equal(await event("group", text("小哈 我的預約")), true);
+            assert.equal(outputs.length, prior + 1);
+            assert.match(outputs.at(-1)!.text, /本人預約資料.*私訊/);
+          },
+        );
         const response = outputs.at(-1)!;
         assert.doesNotMatch(response.text, /預約成立|已拒絕/);
         const context = response.text.match(/預約 ([a-f0-9-]{36}) 繼續/)![1]!;
@@ -1389,7 +1398,7 @@ for (const liffEnabled of [true, false])
                 /重試/,
                 async () => {
                   await pool.query(
-                    "UPDATE booking_drafts SET expires_at=now() WHERE id=$1",
+                    "UPDATE booking_drafts SET expires_at=now()-interval '1 second' WHERE id=$1",
                     [draft],
                   );
                 },
@@ -1435,7 +1444,7 @@ for (const liffEnabled of [true, false])
                   const update = await pool.query(
                     cause === "unsend"
                       ? "INSERT INTO source_tombstones SELECT source_key,now(),now()+interval '1 day' FROM booking_drafts WHERE id=$1"
-                      : "UPDATE booking_drafts SET expires_at=now() WHERE id=$1",
+                      : "UPDATE booking_drafts SET expires_at=now()-interval '1 second' WHERE id=$1",
                     [confirmation.split(":")[2]],
                   );
                   assert.equal(update.rowCount, 1);
@@ -1455,6 +1464,101 @@ for (const liffEnabled of [true, false])
                 } finally {
                   duringWindow = undefined;
                   duringMembership = undefined;
+                }
+              },
+            );
+          }
+          for (const cause of [
+            "paused",
+            "left",
+            "member left",
+            "revision",
+            "delivery",
+            "lease",
+            "context",
+          ] as const) {
+            await t.test(
+              "stops confirmation before writing when authority changes during preflight: " +
+                cause,
+              async () => {
+                const scope = cause === "context" ? "user" : "group";
+                if (scope === "group")
+                  await event(scope, text("預約公開福音車", true));
+                else await ask("預約");
+                const confirmation =
+                  outputs.at(-1)!.quickReply!.items[0]!.action.data!;
+                const prior = created;
+                const initial = (
+                  await pool.query(
+                    "SELECT id,state,revision FROM groups WHERE channel_id=$1",
+                    [spec.channelId],
+                  )
+                ).rows[0];
+                const expiresAt = (
+                  await pool.query(
+                    "SELECT expires_at FROM booking_contexts WHERE id=$1",
+                    [context],
+                  )
+                ).rows[0].expires_at;
+                let invalidated = false;
+                const invalidate = async () => {
+                  if (cause === "member left") member = false;
+                  else if (cause === "paused" || cause === "left")
+                    await pool.query("UPDATE groups SET state=$1 WHERE id=$2", [
+                      cause,
+                      initial.id,
+                    ]);
+                  else if (cause === "revision")
+                    await pool.query(
+                      "UPDATE groups SET revision=revision+1 WHERE id=$1",
+                      [initial.id],
+                    );
+                  else if (cause === "delivery")
+                    await pool.query(
+                      "UPDATE deliveries SET expires_at=now()-interval '1 second' WHERE state='pending' AND group_id=$1",
+                      [initial.id],
+                    );
+                  else if (cause === "lease")
+                    await pool.query(
+                      "UPDATE interactions SET lease_until=now()-interval '1 second' WHERE state='running' AND channel_id=$1",
+                      [spec.channelId],
+                    );
+                  else
+                    await pool.query(
+                      "UPDATE booking_contexts SET expires_at=now()-interval '1 second' WHERE id=$1",
+                      [context],
+                    );
+                  invalidated = true;
+                };
+                try {
+                  if (
+                    cause === "member left" ||
+                    cause === "paused" ||
+                    cause === "left"
+                  )
+                    duringWindow = invalidate;
+                  else {
+                    const checks = membershipChecks;
+                    duringMembership = async () => {
+                      if (membershipChecks === checks + 2) await invalidate();
+                    };
+                  }
+                  await event(scope, confirm(confirmation));
+                  assert.ok(invalidated);
+                  assert.equal(created, prior);
+                } finally {
+                  duringWindow = undefined;
+                  duringMembership = undefined;
+                  member = true;
+                  await pool.query(
+                    "UPDATE groups SET state=$2,revision=$3 WHERE id=$1",
+                    [initial.id, initial.state, initial.revision],
+                  );
+                  if (cause === "context")
+                    await pool.query(
+                      "UPDATE booking_contexts SET expires_at=$2 WHERE id=$1",
+                      [context, expiresAt],
+                    );
                 }
               },
             );
@@ -1712,7 +1816,7 @@ for (const liffEnabled of [true, false])
                   );
                   assert.equal(
                     outputs.at(-1)!.text,
-                    "暫時無法確認最新結果，請勿重複送件。請回原群組 @預約助手 查詢「我的預約」，再依指示私訊查看。",
+                    "暫時無法確認最新結果，請勿重複送件。請回原群組傳送「小哈 我的預約」，再依指示私訊查看。",
                   );
                 } finally {
                   failure = undefined;
@@ -1798,7 +1902,7 @@ for (const liffEnabled of [true, false])
                     /重試送件/,
                     async () => {
                       await pool.query(
-                        "UPDATE booking_drafts SET expires_at=now() WHERE id=$1",
+                        "UPDATE booking_drafts SET expires_at=now()-interval '1 second' WHERE id=$1",
                         [confirmation.split(":")[2]],
                       );
                     },
