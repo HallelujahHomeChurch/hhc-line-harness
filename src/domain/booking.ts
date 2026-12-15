@@ -634,16 +634,30 @@ export class Bookings {
         const rows = own.reservations;
         if (rows.some((r) => !names.has(r.resourceKey)))
           throw Error("invalid_operations_response");
-        if (intent.action === "cancel" || intent.action === "reschedule") {
-          const freshOwner = async () => {
-            await authorize();
-            const current = await read();
-            if (
-              current.actorUserId !== own.actorUserId ||
-              current.bindingGeneration !== own.bindingGeneration
+        const shownAt = this.store.now();
+        const checkOwnerPage = async () => {
+          await authorize();
+          const current = await read();
+          const now = this.store.now();
+          if (
+            current.actorUserId !== own.actorUserId ||
+            current.bindingGeneration !== own.bindingGeneration ||
+            current.nextCursor !== own.nextCursor ||
+            current.reservations.length !== rows.length ||
+            rows.some(
+              (r, i) =>
+                !sameOwnerDisplay(r, current.reservations[i]!, shownAt, now) ||
+                !current.resources.some(
+                  (c) =>
+                    c.key === r.resourceKey &&
+                    c.name === names.get(r.resourceKey),
+                ),
             )
-              throw Error("booking_binding_changed");
-          };
+          )
+            throw Error("booking_status_changed");
+          return current;
+        };
+        if (intent.action === "cancel" || intent.action === "reschedule") {
           const action = intent.action;
           const canChange = (r: BookingResult) => {
             // Only older Operations responses need the legacy preview rules.
@@ -674,7 +688,16 @@ export class Bookings {
                   ? "本頁沒有符合的紀錄。請查看下一頁，並使用完整預約編號提出異動。"
                   : "查無可異動的本人預約。",
               actions: pageActions,
-              beforeReply: freshOwner,
+              beforeReply: async () => {
+                const current = await checkOwnerPage();
+                if (
+                  rows.some(
+                    (r, i) =>
+                      canChange(r) !== canChange(current.reservations[i]!),
+                  )
+                )
+                  throw Error("booking_status_changed");
+              },
             };
           const target = matches[0]!;
           if (!target.version) throw Error("invalid_operations_response");
@@ -684,6 +707,13 @@ export class Bookings {
             version: target.version,
             expectedActorUserId: own.actorUserId,
             expectedBindingGeneration: own.bindingGeneration,
+          };
+          const checkRescheduleHold = async (held: boolean) => {
+            const current = (await fresh()).resources.find(
+              (r) => r.key === target.resourceKey,
+            );
+            if (!current || !!current.temporaryUnavailable !== held)
+              throw Error("booking_status_changed");
           };
           let data: BookingChange | Reschedule = common;
           let summary =
@@ -696,7 +726,13 @@ export class Bookings {
               (r) => r.key === target.resourceKey,
             );
             if (resource?.temporaryUnavailable)
-              return { text: vehicleUnavailable, beforeReply: freshOwner };
+              return {
+                text: vehicleUnavailable,
+                beforeReply: async () => {
+                  await checkOwnerPage();
+                  await checkRescheduleHold(true);
+                },
+              };
             if (
               !resource ||
               !intent.from ||
@@ -747,7 +783,8 @@ export class Bookings {
               },
             ],
             beforeReply: async () => {
-              await authorize();
+              if (action === "reschedule") await checkRescheduleHold(false);
+              else await authorize();
               const current = await client.status(actor, target.resourceKey, {
                 reservationId: target.id,
               });
@@ -765,7 +802,6 @@ export class Bookings {
             },
           };
         }
-        const shownAt = this.store.now();
         return {
           text: rows.length
             ? "你最近的預約（台灣時間）\n" +
@@ -783,27 +819,7 @@ export class Bookings {
               returnLink(rows, this.ports.vehicleHistoryUrl)
             : "目前查無符合條件的本人預約。",
           actions: pageActions,
-          beforeReply: async () => {
-            await authorize();
-            const current = await read();
-            const now = this.store.now();
-            if (
-              current.actorUserId !== own.actorUserId ||
-              current.bindingGeneration !== own.bindingGeneration ||
-              rows.some(
-                (r) =>
-                  !current.reservations.some((c) =>
-                    sameOwnerDisplay(r, c, shownAt, now),
-                  ) ||
-                  !current.resources.some(
-                    (c) =>
-                      c.key === r.resourceKey &&
-                      c.name === names.get(r.resourceKey),
-                  ),
-              )
-            )
-              throw Error("booking_status_changed");
-          },
+          beforeReply: checkOwnerPage,
         };
       }
       if (eligibilityError) throw eligibilityError;
@@ -1184,8 +1200,16 @@ export class Bookings {
       return { resource: r, maskedEmail: list.maskedEmail };
     };
     const { resource, maskedEmail } = await check();
+    const beforeReply = async () => {
+      const current = await check();
+      if (
+        !!current.resource.temporaryUnavailable !==
+        !!resource.temporaryUnavailable
+      )
+        throw Error("booking_status_changed");
+    };
     if (resource.temporaryUnavailable)
-      return { text: vehicleUnavailable, beforeReply: check };
+      return { text: vehicleUnavailable, beforeReply };
     return {
       text:
         "驗證完成。請確認借用 " +
@@ -1201,10 +1225,7 @@ export class Bookings {
           ? "\n待同工審核，通知信箱：" + (maskedEmail ?? "尚未設定")
           : "\n目前可免審核。"),
       actions: [{ label: "確認送出", data: "booking:confirm:" + id }],
-      beforeReply: async () => {
-        if ((await check()).resource.temporaryUnavailable)
-          throw Error("booking_status_changed");
-      },
+      beforeReply,
     };
   }
   private async authorize(

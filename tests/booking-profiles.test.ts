@@ -143,6 +143,7 @@ for (const liffEnabled of [true, false])
         let duplicateNames = false;
         let fleetFixture: "busy" | "failed" | "free" | undefined;
         let many = false;
+        let ownerPage: { ids: string[]; nextCursor?: string } | undefined;
         let outcome: Record<string, unknown> = {};
         let afterWrite: Record<string, unknown> | undefined;
         let missingReceipt = false;
@@ -242,6 +243,13 @@ for (const liffEnabled of [true, false])
                 : [resource],
             });
           }
+          if (u.pathname.endsWith("/status") && ownerPage)
+            return Response.json({
+              ...identity,
+              resources: [{ key: resourceKey, name: historyName }],
+              reservations: ownerPage.ids.map((id) => ({ ...receipt, id })),
+              nextCursor: ownerPage.nextCursor,
+            });
           if (u.pathname.endsWith("/status"))
             return Response.json({
               ...identity,
@@ -640,6 +648,66 @@ for (const liffEnabled of [true, false])
         assert.match(outputs.at(-1)!.text, /預約成立/);
         const ask = (query: string) =>
           event("user", text("預約 " + context + " " + query));
+        const expectWithdrawn = async (
+          send: () => Promise<unknown>,
+          expected: RegExp,
+          onPrepared: () => void,
+        ) => {
+          const deliveries = channel.interactions.deliveries;
+          const prepare = deliveries.prepare.bind(deliveries);
+          let staged: string | undefined;
+          const prior = outputs.length;
+          deliveries.prepare = async (...args) => {
+            await prepare(...args);
+            if (staged !== undefined) return;
+            staged = args[1];
+            onPrepared();
+          };
+          try {
+            await send();
+            assert.match(staged ?? "", expected);
+            assert.equal(outputs.length, prior + 1);
+            assert.doesNotMatch(outputs.at(-1)!.text, expected);
+            assert.equal(outputs.at(-1)!.quickReply, undefined);
+          } finally {
+            deliveries.prepare = prepare;
+          }
+        };
+        if (bookingKind === "vehicle" && liffEnabled) {
+          const second = randomUUID();
+          for (const [label, before, after] of [
+            ["empty to one", { ids: [] }, { ids: [id] }],
+            ["new reservation", { ids: [id] }, { ids: [second, id] }],
+            ["reordered", { ids: [id, second] }, { ids: [second, id] }],
+            [
+              "cursor changed",
+              { ids: [id], nextCursor: "old" },
+              { ids: [id], nextCursor: "new" },
+            ],
+          ] satisfies [
+            string,
+            NonNullable<typeof ownerPage>,
+            NonNullable<typeof ownerPage>,
+          ][]) {
+            await t.test(
+              "owner page rechecked after prepare: " + label,
+              async () => {
+                ownerPage = before;
+                try {
+                  await expectWithdrawn(
+                    () => ask("我的預約"),
+                    before.ids.length ? /你最近的預約/ : /目前查無符合條件/,
+                    () => {
+                      ownerPage = after;
+                    },
+                  );
+                } finally {
+                  ownerPage = undefined;
+                }
+              },
+            );
+          }
+        }
         status = "requested";
         outcome = { reviewOutcome: "expired", availableActions: [] };
         await ask("我的預約");
@@ -797,6 +865,37 @@ for (const liffEnabled of [true, false])
           reviewOutcome: "change_expired",
           availableActions: ["reschedule"],
         };
+        if (bookingKind === "vehicle" && liffEnabled) {
+          await t.test(
+            "reschedule hold lifted during reply preparation",
+            async () => {
+              held = true;
+              await expectWithdrawn(
+                () => ask("改期 #" + id),
+                /暫不可借/,
+                () => {
+                  held = false;
+                },
+              );
+            },
+          );
+          await t.test(
+            "reschedule hold added during preview preparation",
+            async () => {
+              try {
+                await expectWithdrawn(
+                  () => ask("改期 #" + id),
+                  /請確認是否/,
+                  () => {
+                    held = true;
+                  },
+                );
+              } finally {
+                held = false;
+              }
+            },
+          );
+        }
         await event("user", text("預約 " + context + " 改期 #" + id));
         const move = outputs.at(-1)!.quickReply!.items[0]!.action.data!;
         assert.equal(changed, 0);
@@ -1152,6 +1251,23 @@ for (const liffEnabled of [true, false])
           );
         }
         if (bookingKind === "vehicle" && liffEnabled) {
+          await t.test(
+            "verification hold lifted during reply preparation",
+            async () => {
+              await ask("預約");
+              const verified = outputs
+                .at(-1)!
+                .text.match(/驗證 ([0-9a-f-]{36}) 000000/)![1]!;
+              held = true;
+              await expectWithdrawn(
+                () => event("user", text("驗證 " + verified + " 128359")),
+                /暫不可借/,
+                () => {
+                  held = false;
+                },
+              );
+            },
+          );
           emailRequired = false;
           const deliveries = channel.interactions.deliveries;
           const prepare = deliveries.prepare.bind(deliveries);
