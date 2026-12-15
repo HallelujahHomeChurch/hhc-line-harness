@@ -23,6 +23,15 @@ const load = (spec: unknown, kind = "VEHICLE") =>
 
 test("only explicit vehicle standby may have zero groups and cannot mix with admission", () => {
   assert.equal(load(standby)[0]?.standby, true);
+  for (const length of [1, 3, 33])
+    assert.throws(() =>
+      load({ ...standby, liffId: "242-" + "x".repeat(length) }),
+    );
+  for (const length of [4, 32])
+    assert.equal(
+      load({ ...standby, liffId: "242-" + "x".repeat(length) })[0]?.standby,
+      true,
+    );
   assert.throws(() => load({ ...standby, standby: undefined }));
   assert.throws(() => load({ ...standby, standby: false }));
   assert.throws(() =>

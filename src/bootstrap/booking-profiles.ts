@@ -48,7 +48,10 @@ export function loadBookingProfiles(
     const ids = Object.keys(spec.groups);
     if (
       (spec.standby
-        ? profile !== "vehicle" || !spec.liffId || ids.length !== 0
+        ? profile !== "vehicle" ||
+          !spec.liffId ||
+          !/^[0-9]+-[A-Za-z0-9]{4,32}$/.test(spec.liffId) ||
+          ids.length !== 0
         : !ids.length) ||
       ids.length > 20 ||
       ids.some(
