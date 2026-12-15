@@ -147,6 +147,9 @@ for (const liffEnabled of [true, false])
         let outcome: Record<string, unknown> = {};
         let afterWrite: Record<string, unknown> | undefined;
         let missingReceipt = false;
+        let writeReply: (() => Response) | undefined;
+        let duringWindow: (() => Promise<void>) | undefined;
+        let duringMembership: (() => Promise<void>) | undefined;
         let receiptFailure: "rebind" | "leave" | number | undefined;
         let expireOnReceipt: string | undefined;
         let historyName = resourceName;
@@ -186,6 +189,7 @@ for (const liffEnabled of [true, false])
             );
             if (u.pathname === `/v2/bot/group/${gid("c")}/member/${actor}`) {
               membershipChecks++;
+              await duringMembership?.();
               return Response.json({ userId: member ? actor : other });
             }
             if (u.pathname === "/v2/bot/message/reply") {
@@ -291,6 +295,7 @@ for (const liffEnabled of [true, false])
             });
           if (u.pathname.endsWith("/availability")) {
             availabilityCalls++;
+            await duringWindow?.();
             if (withdrawOnWindow) {
               includeRestricted = false;
               withdrawOnWindow = false;
@@ -316,6 +321,7 @@ for (const liffEnabled of [true, false])
           }
           if (u.pathname.endsWith("/reschedule")) {
             changed++;
+            if (writeReply) return writeReply();
             assert.equal(data.expectedApprovalMode, mode);
             assert.equal(data.version, 1);
             return Response.json({
@@ -346,6 +352,7 @@ for (const liffEnabled of [true, false])
             }
             if (emailRequired) assert.equal(data.guestProof, proof);
             created++;
+            if (writeReply) return writeReply();
             return Response.json({
               ...receipt,
               startsAt: data.startsAt,
@@ -355,6 +362,7 @@ for (const liffEnabled of [true, false])
           }
           if (u.pathname.endsWith("/cancel")) {
             writes++;
+            if (writeReply) return writeReply();
             assert.equal(data.expectedBindingGeneration, 1);
             assert.equal(data.reservationId, id);
             assert.equal(data.version, 1);
@@ -1410,27 +1418,87 @@ for (const liffEnabled of [true, false])
             },
           );
           emailRequired = false;
-          for (const stage of ["success", "retry"] as const) {
+          for (const cause of ["expiry", "unsend", "private expiry"] as const) {
             await t.test(
-              "group " +
-                stage +
-                " continuation withdrawn on rebind after prepare",
+              "confirmation stops before writing on " +
+                cause +
+                " during preflight",
               async () => {
-                await event("group", text("預約公開福音車", true));
+                const scope = cause === "private expiry" ? "user" : "group";
+                if (scope === "group")
+                  await event(scope, text("預約公開福音車", true));
+                else await ask("預約");
                 const confirmation =
                   outputs.at(-1)!.quickReply!.items[0]!.action.data!;
                 const prior = created;
+                const invalidate = async () => {
+                  const update = await pool.query(
+                    cause === "unsend"
+                      ? "INSERT INTO source_tombstones SELECT source_key,now(),now()+interval '1 day' FROM booking_drafts WHERE id=$1"
+                      : "UPDATE booking_drafts SET expires_at=now() WHERE id=$1",
+                    [confirmation.split(":")[2]],
+                  );
+                  assert.equal(update.rowCount, 1);
+                };
+                try {
+                  if (scope === "group") duringWindow = invalidate;
+                  else {
+                    const checks = membershipChecks;
+                    duringMembership = async () => {
+                      if (membershipChecks === checks + 2) await invalidate();
+                    };
+                  }
+                  await event(scope, confirm(confirmation));
+                  assert.equal(created, prior);
+                  assert.equal(outputs.at(-1)!.quickReply, undefined);
+                  assert.match(outputs.at(-1)!.text, /請勿重複送件.*我的預約/);
+                } finally {
+                  duringWindow = undefined;
+                  duringMembership = undefined;
+                }
+              },
+            );
+          }
+          for (const [scope, stage] of [
+            ["group", "success"],
+            ["group", "retry"],
+            ["group", "precheck"],
+            ["group", "lost write reply"],
+            ["user", "lost write reply"],
+          ] as const) {
+            await t.test(
+              scope +
+                " " +
+                stage +
+                " continuation withdrawn on rebind after prepare",
+              async () => {
+                if (scope === "group")
+                  await event("group", text("預約公開福音車", true));
+                const confirmation =
+                  scope === "group"
+                    ? outputs.at(-1)!.quickReply!.items[0]!.action.data!
+                    : restrictedConfirm;
+                const prior = created;
                 try {
                   if (stage === "retry") receiptFailure = 503;
+                  if (stage === "precheck")
+                    failure = { status: 503, error: "unavailable" };
+                  if (stage === "lost write reply")
+                    writeReply = () => Response.json({}, { status: 503 });
                   await expectWithdrawn(
-                    () => event("group", confirm(confirmation)),
+                    () => event(scope, confirm(confirmation)),
                     stage === "success" ? /已收到這次操作/ : /重試送件/,
                     () => {
                       receiptFailure = undefined;
+                      failure = undefined;
+                      writeReply = undefined;
                       bindingGeneration++;
                     },
                   );
-                  assert.equal(created, prior + 1);
+                  assert.equal(
+                    created,
+                    stage === "precheck" ? prior : prior + 1,
+                  );
                   const reply = outputs.at(-1)!.text;
                   assert.match(reply, /請勿重複送件.*我的預約/);
                   assert.doesNotMatch(
@@ -1439,6 +1507,8 @@ for (const liffEnabled of [true, false])
                   );
                 } finally {
                   receiptFailure = undefined;
+                  failure = undefined;
+                  writeReply = undefined;
                   bindingGeneration = 1;
                 }
               },
@@ -1510,6 +1580,57 @@ for (const liffEnabled of [true, false])
                 } finally {
                   failure = undefined;
                 }
+              },
+            );
+            for (const [label, reply] of [
+              ["malformed", () => Response.json({ id })],
+              ["invalid JSON", () => new Response("{")],
+              [
+                "wrong booking",
+                () =>
+                  Response.json({
+                    id: randomUUID(),
+                    resourceKey:
+                      action === "requests" ? "restricted" : resourceKey,
+                    startsAt,
+                    endsAt,
+                    status: "approved",
+                  }),
+              ],
+            ] as const) {
+              await t.test(
+                "LIFF " +
+                  action +
+                  " treats " +
+                  label +
+                  " successful receipt as unknown",
+                async () => {
+                  writeReply = reply;
+                  try {
+                    const response = await submit();
+                    assert.equal(response.statusCode, 503);
+                    assert.deepEqual(response.json(), {
+                      error: "booking_result_unknown",
+                    });
+                  } finally {
+                    writeReply = undefined;
+                  }
+                },
+              );
+            }
+            await t.test(
+              "LIFF " + action + " rejects invalid input before writing",
+              async () => {
+                const prior = created + changed + writes;
+                const response = await liff(
+                  action,
+                  { ...body, resourceKey: "" },
+                  "mine",
+                  bookingKind,
+                  randomUUID(),
+                );
+                assert.equal(response.statusCode, 400);
+                assert.equal(created + changed + writes, prior);
               },
             );
             for (const reason of ["rebind", "leave", 403, 404, 503] as const) {

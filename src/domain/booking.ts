@@ -391,6 +391,7 @@ export class Bookings {
                JOIN runtime_state r ON r.generation=b.runtime_generation AND r.mode='open'
                WHERE b.id=$1 AND b.actor_id=$2 AND b.group_id=$3 AND b.group_revision=$4
                  AND b.expires_at>$5 AND b.private_reply=$6 AND b.challenge_id IS NULL
+                 AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=b.source_key)
                  AND (b.context_id IS NULL OR EXISTS (
                    SELECT 1 FROM booking_contexts x WHERE x.id=b.context_id AND x.actor_id=b.actor_id
                      AND x.group_id=b.group_id AND x.group_revision=b.group_revision
@@ -409,6 +410,14 @@ export class Bookings {
         const draft = await activeDraft();
         if (!draft) return { text: bookingResultUnknown };
         origin = draft.source_key;
+        const requireCurrentDraft = async () => {
+          const live = await activeDraft();
+          if (
+            live?.ciphertext !== draft.ciphertext ||
+            live.source_key !== draft.source_key
+          )
+            throw Error("invalid_preview");
+        };
         const input = JSON.parse(
           this.store.cipher.openPayload(
             draft.ciphertext,
@@ -423,6 +432,15 @@ export class Bookings {
         const identity = {
           actorUserId: input.expectedActorUserId,
           bindingGeneration: input.expectedBindingGeneration,
+        };
+        const currentResources = async () => {
+          const current = await client.resources(actor, this.groups[group.id]!);
+          if (
+            current.actorUserId !== identity.actorUserId ||
+            current.bindingGeneration !== identity.bindingGeneration
+          )
+            throw Error("booking_binding_changed");
+          return current;
         };
         let receipt: BookingResult | undefined;
         // LINE removes a quick reply once tapped. Reissue the same opaque key
@@ -441,27 +459,21 @@ export class Bookings {
             ],
             beforeReply: async () => {
               await authorize();
-              if (receipt) {
-                try {
+              try {
+                if (receipt)
                   await currentBookingReceipt(client, actor, input, receipt);
-                } catch (error) {
-                  // Preserve the same key during an outage, but withdraw it
-                  // if the restored service reports a changed owner.
-                  if (!retryableConfirmation(error, false)) throw error;
-                }
+                else await currentResources();
+              } catch (error) {
+                // Preserve the same key during an outage, but withdraw it
+                // if the restored service reports a changed owner.
+                if (!retryableConfirmation(error, false)) throw error;
               }
-              if ((await activeDraft())?.ciphertext !== draft.ciphertext)
-                throw Error("invalid_preview");
+              await requireCurrentDraft();
             },
           };
         };
         if (!privateReply) {
-          const current = await client.resources(actor, this.groups[group.id]!);
-          if (
-            current.actorUserId !== input.expectedActorUserId ||
-            current.bindingGeneration !== input.expectedBindingGeneration
-          )
-            throw Error("booking_binding_changed");
+          const current = await currentResources();
           const eligible = current.resources.find(
             (r) => r.key === input.resourceKey,
           );
@@ -492,6 +504,8 @@ export class Bookings {
               current,
             );
         }
+        // Membership and availability calls can outlive or invalidate a preview.
+        await requireCurrentDraft();
         phase = "submitting";
         receipt =
           "action" in input
