@@ -192,14 +192,20 @@ export class BookingLiff {
               { ...change.parse(input), ...expected },
               key,
             );
-    const { owner, row } = await currentBookingReceipt(
-      this.client,
-      actor,
-      expected,
-      result,
-    );
-    await fence(owner);
-    return row;
+    // The write succeeded. Neither a failed lookup nor an expired context
+    // can be reported as rejection of the original request.
+    try {
+      const { owner, row } = await currentBookingReceipt(
+        this.client,
+        actor,
+        expected,
+        result,
+      );
+      await fence(owner);
+      return row;
+    } catch {
+      throw new DependencyError(503, "booking_result_unknown");
+    }
   }
 }
 export function bookingLiffRoutes(

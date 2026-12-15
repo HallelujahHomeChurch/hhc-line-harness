@@ -147,7 +147,8 @@ for (const liffEnabled of [true, false])
         let outcome: Record<string, unknown> = {};
         let afterWrite: Record<string, unknown> | undefined;
         let missingReceipt = false;
-        let receiptFailure: "rebind" | number | undefined;
+        let receiptFailure: "rebind" | "leave" | number | undefined;
+        let expireOnReceipt: string | undefined;
         let historyName = resourceName;
         let past = false;
         let held = false;
@@ -244,8 +245,14 @@ for (const liffEnabled of [true, false])
                 : [resource],
             });
           }
+          if (u.pathname.endsWith("/status") && expireOnReceipt)
+            await pool.query(
+              "UPDATE booking_drafts SET expires_at=now() WHERE id=$1",
+              [expireOnReceipt],
+            );
           if (u.pathname.endsWith("/status") && receiptFailure) {
             if (receiptFailure === "rebind") identity.bindingGeneration++;
+            else if (receiptFailure === "leave") member = false;
             else return Response.json({}, { status: receiptFailure });
           }
           if (u.pathname.endsWith("/status") && ownerPage)
@@ -1403,6 +1410,130 @@ for (const liffEnabled of [true, false])
             },
           );
           emailRequired = false;
+          for (const stage of ["success", "retry"] as const) {
+            await t.test(
+              "group " +
+                stage +
+                " continuation withdrawn on rebind after prepare",
+              async () => {
+                await event("group", text("預約公開福音車", true));
+                const confirmation =
+                  outputs.at(-1)!.quickReply!.items[0]!.action.data!;
+                const prior = created;
+                try {
+                  if (stage === "retry") receiptFailure = 503;
+                  await expectWithdrawn(
+                    () => event("group", confirm(confirmation)),
+                    stage === "success" ? /已收到這次操作/ : /重試送件/,
+                    () => {
+                      receiptFailure = undefined;
+                      bindingGeneration++;
+                    },
+                  );
+                  assert.equal(created, prior + 1);
+                  const reply = outputs.at(-1)!.text;
+                  assert.match(reply, /請勿重複送件.*我的預約/);
+                  assert.doesNotMatch(
+                    reply,
+                    /預約 [a-f0-9-]{36}|探訪|福音車|台灣時間|綁定/,
+                  );
+                } finally {
+                  receiptFailure = undefined;
+                  bindingGeneration = 1;
+                }
+              },
+            );
+          }
+          await t.test(
+            "group keeps its original retry key while receipt lookup remains offline",
+            async () => {
+              await event("group", text("預約公開福音車", true));
+              const confirmation =
+                outputs.at(-1)!.quickReply!.items[0]!.action.data!;
+              try {
+                receiptFailure = 503;
+                await event("group", confirm(confirmation));
+                const reply = outputs.at(-1)!;
+                assert.match(reply.text, /重試送件/);
+                assert.equal(
+                  reply.quickReply!.items[0]!.action.data,
+                  confirmation,
+                );
+              } finally {
+                receiptFailure = undefined;
+              }
+            },
+          );
+          await t.test(
+            "a retry expiring during the final receipt check is withdrawn",
+            async () => {
+              await event("group", text("預約公開福音車", true));
+              const confirmation =
+                outputs.at(-1)!.quickReply!.items[0]!.action.data!;
+              try {
+                receiptFailure = 503;
+                await expectWithdrawn(
+                  () => event("group", confirm(confirmation)),
+                  /重試送件/,
+                  () => {
+                    expireOnReceipt = confirmation.split(":")[2];
+                  },
+                );
+                assert.match(outputs.at(-1)!.text, /請勿重複送件.*我的預約/);
+              } finally {
+                receiptFailure = undefined;
+                expireOnReceipt = undefined;
+              }
+            },
+          );
+          const target = { resourceKey, reservationId: id, version: 1 };
+          for (const [action, body] of [
+            ["requests", draftBody],
+            [
+              "reschedule",
+              { ...target, startsAt, endsAt, expectedApprovalMode: mode },
+            ],
+            ["cancel", target],
+          ] as const) {
+            const submit = () =>
+              liff(action, body, "mine", bookingKind, randomUUID());
+            await t.test(
+              "LIFF " + action + " preserves a refused write",
+              async () => {
+                failure = { status: 403, error: "forbidden" };
+                try {
+                  const denied = await submit();
+                  assert.equal(denied.statusCode, 403);
+                  assert.deepEqual(denied.json(), {
+                    error: "booking_forbidden",
+                  });
+                } finally {
+                  failure = undefined;
+                }
+              },
+            );
+            for (const reason of ["rebind", "leave", 403, 404, 503] as const) {
+              await t.test(
+                "LIFF " + action + " result unknown after write: " + reason,
+                async () => {
+                  const prior = created + changed + writes;
+                  receiptFailure = reason;
+                  try {
+                    const response = await submit();
+                    assert.equal(created + changed + writes, prior + 1);
+                    assert.equal(response.statusCode, 503);
+                    assert.deepEqual(response.json(), {
+                      error: "booking_result_unknown",
+                    });
+                  } finally {
+                    receiptFailure = undefined;
+                    member = true;
+                    status = "approved";
+                  }
+                },
+              );
+            }
+          }
           await t.test(
             "a refused write still explains account eligibility",
             async () => {

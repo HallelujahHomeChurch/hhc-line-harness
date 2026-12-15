@@ -66,6 +66,15 @@ type Reply = {
 };
 export const bookingResultUnknown =
   "暫時無法確認最新結果，請勿重複送件。請回原群組 @預約助手 查詢「我的預約」，再依指示私訊查看。";
+function retryableConfirmation(error: unknown, submitting: boolean) {
+  return (
+    error instanceof DependencyError &&
+    (!error.status ||
+      error.status >= 500 ||
+      (error.status === 429 && !error.publicCode) ||
+      (!submitting && [409, 412].includes(error.status)))
+  );
+}
 const formatTime = (v: string) => {
   const minute = new Intl.DateTimeFormat("zh-TW", {
     timeZone: "Asia/Taipei",
@@ -415,6 +424,7 @@ export class Bookings {
           actorUserId: input.expectedActorUserId,
           bindingGeneration: input.expectedBindingGeneration,
         };
+        let receipt: BookingResult | undefined;
         // LINE removes a quick reply once tapped. Reissue the same opaque key
         // without depending on the unavailable service or extending the draft.
         retry = async () => {
@@ -431,6 +441,15 @@ export class Bookings {
             ],
             beforeReply: async () => {
               await authorize();
+              if (receipt) {
+                try {
+                  await currentBookingReceipt(client, actor, input, receipt);
+                } catch (error) {
+                  // Preserve the same key during an outage, but withdraw it
+                  // if the restored service reports a changed owner.
+                  if (!retryableConfirmation(error, false)) throw error;
+                }
+              }
               if ((await activeDraft())?.ciphertext !== draft.ciphertext)
                 throw Error("invalid_preview");
             },
@@ -474,7 +493,7 @@ export class Bookings {
             );
         }
         phase = "submitting";
-        const receipt =
+        receipt =
           "action" in input
             ? await client.change!(input.action, actor, input, payload.id)
             : await client.request(actor, input, payload.id);
@@ -486,11 +505,19 @@ export class Bookings {
           input,
           receipt,
         );
-        if (!privateReply)
-          return continuation(
+        if (!privateReply) {
+          const response = await continuation(
             "已收到這次操作。請在本人私訊查看預約結果。",
             identity,
           );
+          return {
+            ...response,
+            beforeReply: async () => {
+              await response.beforeReply();
+              await currentBookingReceipt(client, actor, input, receipt);
+            },
+          };
+        }
         const shownAt = this.store.now();
         return {
           text:
@@ -1157,14 +1184,7 @@ export class Bookings {
           [payload.id, actor, group.id],
         );
       }
-      if (
-        retry &&
-        e instanceof DependencyError &&
-        (!e.status ||
-          e.status >= 500 ||
-          (e.status === 429 && !e.publicCode) ||
-          (phase !== "submitting" && [409, 412].includes(e.status)))
-      )
+      if (retry && retryableConfirmation(e, phase === "submitting"))
         return retry();
       // A denied receipt lookup (including a changed binding) says nothing
       // about the write that already succeeded. Never offer a new submission.
