@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Store } from "../persistence/store.ts";
 import {
   BookingClient,
+  currentBookingReceipt,
   bookingPurpose,
   resourceKey,
   bookingInputTime,
@@ -139,6 +140,7 @@ export class BookingLiff {
       await fence(result);
       return {
         busyIntervals: result.busyIntervals,
+        temporaryUnavailable: result.temporaryUnavailable,
         maskedEmail: result.maskedEmail,
       };
     }
@@ -170,29 +172,46 @@ export class BookingLiff {
       });
     if (!key || !z.uuid().safeParse(key).success)
       throw new DependencyError(412);
-    const result =
+    const write =
       action === "requests"
-        ? await this.client.request(
+        ? this.client.request(
             actor,
             { ...inputs.requests.parse(input), ...expected },
             key,
           )
         : action === "reschedule"
-          ? await this.client.change(
+          ? this.client.change(
               action,
               actor,
               { ...inputs.reschedule.parse(input), ...expected },
               key,
             )
-          : await this.client.change(
+          : this.client.change(
               "cancel",
               actor,
               { ...change.parse(input), ...expected },
               key,
             );
-    const owner = await this.client.status(actor, result.resourceKey);
-    await fence(owner);
-    return result;
+    // Input parsing above is synchronous. A malformed or mismatched reply
+    // after dispatch cannot be attributed to the caller's input.
+    const result = await write.catch((error: unknown) => {
+      if (error instanceof DependencyError && error.status >= 400) throw error;
+      throw new DependencyError(503, "booking_result_unknown");
+    });
+    // The write succeeded. Neither a failed lookup nor an expired context
+    // can be reported as rejection of the original request.
+    try {
+      const { owner, row } = await currentBookingReceipt(
+        this.client,
+        actor,
+        expected,
+        result,
+      );
+      await fence(owner);
+      return row;
+    } catch {
+      throw new DependencyError(503, "booking_result_unknown");
+    }
   }
 }
 export function bookingLiffRoutes(

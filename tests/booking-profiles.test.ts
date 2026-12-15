@@ -70,11 +70,12 @@ for (const liffEnabled of [true, false])
           ".internal.gentleriver-81abd7bc.eastasia.azurecontainerapps.io";
         const resourceKey = bookingKind === "vehicle" ? "van" : "room",
           resourceName = bookingKind === "vehicle" ? "福音車" : "教室";
-        const mode = bookingKind === "vehicle" ? "automatic" : "manual";
+        let mode = bookingKind === "vehicle" ? "automatic" : "manual";
         const challengeId = randomUUID(),
           replayKey = randomUUID(),
-          proof = "p".repeat(43),
-          maskedEmail = "te***@example.invalid";
+          rescheduledKey = randomUUID(),
+          proof = "p".repeat(43);
+        let maskedEmail = "te***@example.invalid";
         let inspectGroupCatalogue = false,
           invalidInterpretation = false;
         const modelCatalogues: string[] = [];
@@ -142,6 +143,19 @@ for (const liffEnabled of [true, false])
         let duplicateNames = false;
         let fleetFixture: "busy" | "failed" | "free" | undefined;
         let many = false;
+        let ownerPage: { ids: string[]; nextCursor?: string } | undefined;
+        let outcome: Record<string, unknown> = {};
+        let afterWrite: Record<string, unknown> | undefined;
+        let missingReceipt = false;
+        let writeReply: (() => Response) | undefined;
+        let duringWindow: (() => Promise<void>) | undefined;
+        let duringMembership: (() => Promise<void>) | undefined;
+        let receiptFailure: "rebind" | "leave" | number | undefined;
+        let expireOnReceipt: string | undefined;
+        let historyName = resourceName;
+        let past = false;
+        let held = false;
+        let windowHeld = false;
         let failure: { status: number; error: string } | undefined;
         const recentIds = Array.from({ length: 20 }, () => randomUUID());
         let bindingGeneration = 1,
@@ -175,6 +189,7 @@ for (const liffEnabled of [true, false])
             );
             if (u.pathname === `/v2/bot/group/${gid("c")}/member/${actor}`) {
               membershipChecks++;
+              await duringMembership?.();
               return Response.json({ userId: member ? actor : other });
             }
             if (u.pathname === "/v2/bot/message/reply") {
@@ -196,10 +211,12 @@ for (const liffEnabled of [true, false])
               timezone: "Asia/Taipei",
               approvalMode: mode,
               requiresEmailVerification: emailRequired,
+              temporaryUnavailable: held || undefined,
             };
           if (!isLinked)
             return Response.json({ error: "forbidden" }, { status: 403 });
           const receipt = {
+            ...outcome,
             groupVisible,
             ...(pendingMove ? { pendingReschedule: { startsAt, endsAt } } : {}),
             id,
@@ -232,13 +249,30 @@ for (const liffEnabled of [true, false])
                 : [resource],
             });
           }
+          if (u.pathname.endsWith("/status") && expireOnReceipt)
+            await pool.query(
+              "UPDATE booking_drafts SET expires_at=now()-interval '1 second' WHERE id=$1",
+              [expireOnReceipt],
+            );
+          if (u.pathname.endsWith("/status") && receiptFailure) {
+            if (receiptFailure === "rebind") identity.bindingGeneration++;
+            else if (receiptFailure === "leave") member = false;
+            else return Response.json({}, { status: receiptFailure });
+          }
+          if (u.pathname.endsWith("/status") && ownerPage)
+            return Response.json({
+              ...identity,
+              resources: [{ key: resourceKey, name: historyName }],
+              reservations: ownerPage.ids.map((id) => ({ ...receipt, id })),
+              nextCursor: ownerPage.nextCursor,
+            });
           if (u.pathname.endsWith("/status"))
             return Response.json({
               ...identity,
-              resources: [{ key: resourceKey, name: resourceName }],
+              resources: [{ key: resourceKey, name: historyName }],
               reservations: data.reservationId
-                ? data.reservationId === id
-                  ? [receipt]
+                ? data.reservationId === id && !missingReceipt
+                  ? [{ ...receipt, ...afterWrite }]
                   : []
                 : many && !data.cursor
                   ? recentIds.map((number) => ({
@@ -246,13 +280,22 @@ for (const liffEnabled of [true, false])
                       id: number,
                       status: "cancelled",
                     }))
-                  : [receipt],
+                  : [
+                      past
+                        ? {
+                            ...receipt,
+                            startsAt: "2020-01-01T00:00:00Z",
+                            endsAt: "2020-01-01T02:00:00Z",
+                          }
+                        : receipt,
+                    ],
               ...(many && !data.cursor && !data.reservationId
                 ? { nextCursor: "ownerPage2" }
                 : {}),
             });
           if (u.pathname.endsWith("/availability")) {
             availabilityCalls++;
+            await duringWindow?.();
             if (withdrawOnWindow) {
               includeRestricted = false;
               withdrawOnWindow = false;
@@ -268,6 +311,7 @@ for (const liffEnabled of [true, false])
               ...identity,
               maskedEmail,
               groupVisible: visible,
+              temporaryUnavailable: windowHeld || undefined,
               busyIntervals:
                 namedBusy ??
                 (data.resourceKey === "restricted" && fleetFixture === "busy"
@@ -277,6 +321,7 @@ for (const liffEnabled of [true, false])
           }
           if (u.pathname.endsWith("/reschedule")) {
             changed++;
+            if (writeReply) return writeReply();
             assert.equal(data.expectedApprovalMode, mode);
             assert.equal(data.version, 1);
             return Response.json({
@@ -297,9 +342,8 @@ for (const liffEnabled of [true, false])
           }
           if (u.pathname.endsWith("/requests")) {
             if (data.purpose === "x".repeat(601)) {
-              if (
-                new Headers(init?.headers).get("idempotency-key") === replayKey
-              )
+              const key = new Headers(init?.headers).get("idempotency-key");
+              if (key === replayKey || key === rescheduledKey)
                 return Response.json(receipt);
               return Response.json(
                 { error: "invalid_request" },
@@ -308,6 +352,7 @@ for (const liffEnabled of [true, false])
             }
             if (emailRequired) assert.equal(data.guestProof, proof);
             created++;
+            if (writeReply) return writeReply();
             return Response.json({
               ...receipt,
               startsAt: data.startsAt,
@@ -317,6 +362,7 @@ for (const liffEnabled of [true, false])
           }
           if (u.pathname.endsWith("/cancel")) {
             writes++;
+            if (writeReply) return writeReply();
             assert.equal(data.expectedBindingGeneration, 1);
             assert.equal(data.reservationId, id);
             assert.equal(data.version, 1);
@@ -473,6 +519,15 @@ for (const liffEnabled of [true, false])
           }
         }
         assert.equal(await event("group", text("我的預約", true)), true);
+        await t.test(
+          "plain-text owner history command needs no LINE mention",
+          async () => {
+            const prior = outputs.length;
+            assert.equal(await event("group", text("小哈 我的預約")), true);
+            assert.equal(outputs.length, prior + 1);
+            assert.match(outputs.at(-1)!.text, /本人預約資料.*私訊/);
+          },
+        );
         const response = outputs.at(-1)!;
         assert.doesNotMatch(response.text, /預約成立|已拒絕/);
         const context = response.text.match(/預約 ([a-f0-9-]{36}) 繼續/)![1]!;
@@ -542,11 +597,40 @@ for (const liffEnabled of [true, false])
             endsAt,
             expectedApprovalMode: mode,
           };
-          assert.equal(
-            (await liff("requests", legacy, "mine", bookingKind, replayKey))
-              .statusCode,
-            200,
+          outcome = { reviewOutcome: "expired", availableActions: [] };
+          status = "requested";
+          const replay = await liff(
+            "requests",
+            legacy,
+            "mine",
+            bookingKind,
+            replayKey,
           );
+          assert.equal(replay.statusCode, 200);
+          assert.equal(replay.json().reviewOutcome, "expired");
+          assert.deepEqual(replay.json().availableActions, []);
+          outcome = {};
+          status = "approved";
+          // Same key and original request after an approved reschedule. A cancellation
+          // can then land between the write response and the exact owner lookup.
+          const original = {
+            ...legacy,
+            startsAt: "2026-12-01T01:00:00Z",
+            endsAt: "2026-12-01T02:00:00Z",
+          };
+          const retry = () =>
+            liff("requests", original, "mine", bookingKind, rescheduledKey);
+          const moved = await retry();
+          assert.equal(moved.statusCode, 200);
+          assert.equal(moved.json().startsAt, startsAt);
+          afterWrite = { status: "cancelled", version: 4 };
+          const cancelled = await retry();
+          assert.equal(cancelled.json().status, "cancelled");
+          assert.equal(cancelled.json().version, 4);
+          missingReceipt = true;
+          assert.equal((await retry()).statusCode, 503);
+          missingReceipt = false;
+          afterWrite = undefined;
           assert.equal(
             (await liff("requests", legacy, "mine", bookingKind, randomUUID()))
               .statusCode,
@@ -560,6 +644,7 @@ for (const liffEnabled of [true, false])
             [409, "nonmember_limit_reached"],
             [409, "policy_changed"],
             [409, "resource_time_conflict"],
+            [409, "vehicle_unavailable"],
             [428, "booking_email_verification_required"],
             [428, "verified_review_contact_required"],
             [412, "version_mismatch"],
@@ -590,6 +675,180 @@ for (const liffEnabled of [true, false])
           true,
         );
         assert.match(outputs.at(-1)!.text, /預約成立/);
+        const ask = (query: string) =>
+          event("user", text("預約 " + context + " " + query));
+        const expectWithdrawn = async (
+          send: () => Promise<unknown>,
+          expected: RegExp,
+          onPrepared: () => void | Promise<void>,
+        ) => {
+          const deliveries = channel.interactions.deliveries;
+          const prepare = deliveries.prepare.bind(deliveries);
+          let staged: string | undefined;
+          const prior = outputs.length;
+          deliveries.prepare = async (...args) => {
+            await prepare(...args);
+            if (staged !== undefined) return;
+            staged = args[1];
+            await onPrepared();
+          };
+          try {
+            await send();
+            assert.match(staged ?? "", expected);
+            assert.equal(outputs.length, prior + 1);
+            assert.doesNotMatch(outputs.at(-1)!.text, expected);
+            assert.equal(outputs.at(-1)!.quickReply, undefined);
+          } finally {
+            deliveries.prepare = prepare;
+          }
+        };
+        const testRetry = async (scope: "group" | "user", original: string) => {
+          failure = { status: 503, error: "unavailable" };
+          try {
+            await event(scope, confirm(original));
+          } finally {
+            failure = undefined;
+          }
+          const reply = outputs.at(-1)!;
+          assert.match(reply.text, /重試/);
+          assert.doesNotMatch(
+            reply.text,
+            /探訪|福音車|教室|台灣時間|example|private detail/,
+          );
+          const actions = reply.quickReply?.items.map((item) => item.action);
+          const retry = actions?.find((a) => a.data)?.data;
+          assert.equal(retry, original);
+          assert.equal(
+            actions?.some((a) => a.uri),
+            scope === "group" && liffEnabled,
+          );
+          if (scope === "user")
+            assert.equal(await event(scope, confirm(retry), other), false);
+          await event(scope, confirm(retry));
+        };
+        if (bookingKind === "vehicle" && liffEnabled) {
+          const second = randomUUID();
+          for (const [label, before, after] of [
+            ["empty to one", { ids: [] }, { ids: [id] }],
+            ["new reservation", { ids: [id] }, { ids: [second, id] }],
+            ["reordered", { ids: [id, second] }, { ids: [second, id] }],
+            [
+              "cursor changed",
+              { ids: [id], nextCursor: "old" },
+              { ids: [id], nextCursor: "new" },
+            ],
+          ] satisfies [
+            string,
+            NonNullable<typeof ownerPage>,
+            NonNullable<typeof ownerPage>,
+          ][]) {
+            await t.test(
+              "owner page rechecked after prepare: " + label,
+              async () => {
+                ownerPage = before;
+                try {
+                  await expectWithdrawn(
+                    () => ask("我的預約"),
+                    before.ids.length ? /你最近的預約/ : /目前查無符合條件/,
+                    () => {
+                      ownerPage = after;
+                    },
+                  );
+                } finally {
+                  ownerPage = undefined;
+                }
+              },
+            );
+          }
+        }
+        status = "requested";
+        outcome = { reviewOutcome: "expired", availableActions: [] };
+        await ask("我的預約");
+        assert.match(outputs.at(-1)!.text, /已到期/);
+        assert.doesNotMatch(outputs.at(-1)!.text, /待審核/);
+        intent = { ...intent, action: "cancel" };
+        await ask("取消 #" + id);
+        assert.equal(outputs.at(-1)!.quickReply, undefined);
+        status = "approved";
+        outcome = { availableActions: ["reschedule"] };
+        await ask("取消 #" + id);
+        assert.equal(outputs.at(-1)!.quickReply, undefined);
+        intent = { ...intent, action: "status" };
+        outcome = {
+          reviewOutcome: "change_expired",
+          availableActions: ["cancel", "reschedule"],
+        };
+        await ask("我的預約");
+        assert.match(outputs.at(-1)!.text, /改期申請已失效.*原時段.*有效/);
+        if (liffEnabled) {
+          await t.test(
+            "expired proposals on past or returned bookings do not claim current validity",
+            async () => {
+              past = bookingKind === "venue";
+              if (!past)
+                outcome = {
+                  reviewOutcome: "change_expired",
+                  handoffState: "returned",
+                };
+              await ask("我的預約");
+              past = false;
+              assert.match(
+                outputs.at(-1)!.text,
+                /改期申請已失效，原預約時段未變/,
+              );
+              assert.doesNotMatch(outputs.at(-1)!.text, /仍有效/);
+            },
+          );
+          await t.test(
+            "private booking names never split emoji near the display limit",
+            async () => {
+              historyName = "車".repeat(44) + "🚙".repeat(5);
+              await ask("我的預約");
+              historyName = resourceName;
+              const reply = outputs.at(-1)!.text;
+              assert.match(reply, /車.*🚙/);
+              assert.equal(Buffer.from(reply).toString(), reply);
+            },
+          );
+        }
+        if (bookingKind === "vehicle") {
+          for (const [handoffState, label] of [
+            ["return_unconfirmed", "補登"],
+            ["returned", "已還車"],
+            ["confirmed_by_staff", "同工已確認交接"],
+            ["issue", "異常"],
+            ["resolved", "已處理"],
+          ] as const) {
+            outcome = {
+              handoffState,
+              availableActions: [],
+              issueNotes: "private detail",
+            };
+            await ask("我的預約");
+            assert.ok(outputs.at(-1)!.text.includes(label));
+            assert.equal(
+              outputs.at(-1)!.text.includes(bookingOrigin + "/reservations"),
+              handoffState === "return_unconfirmed",
+            );
+            assert.doesNotMatch(outputs.at(-1)!.text, /private detail|違規/);
+          }
+          if (liffEnabled) {
+            const booking = (await liff("status", {})).json().reservations[0];
+            assert.equal(booking.handoffState, "resolved");
+            assert.deepEqual(booking.availableActions, []);
+            assert.equal(booking.issueNotes, undefined);
+            for (const canReturn of [true, false, undefined]) {
+              outcome = { canReturn };
+              const row = (await liff("status", {})).json().reservations[0];
+              assert.equal(row.canReturn, canReturn);
+            }
+          }
+          outcome = { handoffState: "return_unconfirmed", canReturn: false };
+          await ask("我的預約");
+          assert.match(outputs.at(-1)!.text, /還車待確認/);
+          assert.doesNotMatch(outputs.at(-1)!.text, /補登|reservations/);
+        }
+        outcome = {};
         many = true;
         if (liffEnabled) {
           const firstPage = (await liff("status", {})).json();
@@ -652,13 +911,118 @@ for (const liffEnabled of [true, false])
         await event("user", text("預約 " + context + " 改期 #" + id));
         assert.equal(outputs.at(-1)!.quickReply, undefined);
         pendingMove = false;
+        outcome = { availableActions: [] };
+        await ask("改期 #" + id);
+        assert.equal(outputs.at(-1)!.quickReply, undefined);
+        outcome = {
+          reviewOutcome: "change_expired",
+          availableActions: ["reschedule"],
+        };
+        if (bookingKind === "vehicle" && liffEnabled) {
+          await t.test(
+            "reschedule hold lifted during reply preparation",
+            async () => {
+              held = true;
+              await expectWithdrawn(
+                () => ask("改期 #" + id),
+                /暫不可借/,
+                () => {
+                  held = false;
+                },
+              );
+            },
+          );
+          await t.test(
+            "reschedule hold added during preview preparation",
+            async () => {
+              try {
+                await expectWithdrawn(
+                  () => ask("改期 #" + id),
+                  /請確認是否/,
+                  () => {
+                    held = true;
+                  },
+                );
+              } finally {
+                held = false;
+              }
+            },
+          );
+        }
+        if (liffEnabled) {
+          await t.test(
+            "withdraw reschedule when review requirements change",
+            async () => {
+              const previous = mode;
+              try {
+                await expectWithdrawn(
+                  () => ask("改期 #" + id),
+                  /請確認是否/,
+                  () => {
+                    mode = previous === "manual" ? "automatic" : "manual";
+                  },
+                );
+                assert.match(outputs.at(-1)!.text, /重新預覽/);
+              } finally {
+                mode = previous;
+              }
+            },
+          );
+        }
+        const changedEmail = async (send: () => Promise<unknown>) => {
+          const previous = maskedEmail;
+          try {
+            await expectWithdrawn(send, /te\*\*\*@example/, () => {
+              maskedEmail = "new***@example.invalid";
+            });
+            assert.match(outputs.at(-1)!.text, /重新預覽/);
+          } finally {
+            maskedEmail = previous;
+          }
+        };
+        if (bookingKind === "venue" && liffEnabled)
+          await t.test(
+            "withdraw reschedule when notification address changes",
+            () => changedEmail(() => ask("改期 #" + id)),
+          );
         await event("user", text("預約 " + context + " 改期 #" + id));
         const move = outputs.at(-1)!.quickReply!.items[0]!.action.data!;
         assert.equal(changed, 0);
-        await event("user", confirm(move));
+        outcome =
+          bookingKind === "venue"
+            ? {
+                reviewOutcome: "pending",
+                reviewDeadline: "2030-01-01T01:15:00Z",
+                availableActions: ["cancel"],
+              }
+            : {};
+        await testRetry("user", move);
         assert.equal(changed, 1);
-        if (bookingKind === "venue")
-          assert.match(outputs.at(-1)!.text, /原時段保留/);
+        if (bookingKind === "venue") {
+          assert.match(outputs.at(-1)!.text, /原時段保留.*09:15/);
+          if (liffEnabled) {
+            const receipt = (
+              await liff(
+                "reschedule",
+                {
+                  resourceKey,
+                  reservationId: id,
+                  version: 1,
+                  startsAt,
+                  endsAt,
+                  expectedApprovalMode: mode,
+                },
+                "mine",
+                bookingKind,
+                randomUUID(),
+              )
+            ).json();
+            assert.equal(receipt.reviewDeadline, outcome.reviewDeadline);
+            assert.equal(receipt.reviewOutcome, "pending");
+            assert.deepEqual(receipt.availableActions, ["cancel"]);
+          }
+        }
+        outcome = {};
         intent = {
           action: "reserve",
           resource: resourceKey,
@@ -669,9 +1033,9 @@ for (const liffEnabled of [true, false])
         await event("group", text("預約 " + resourceName, true));
         if (bookingKind === "vehicle") {
           assert.doesNotMatch(outputs.at(-1)!.text, /用途|example/);
-          await event(
+          await testRetry(
             "group",
-            confirm(outputs.at(-1)!.quickReply!.items[0]!.action.data!),
+            outputs.at(-1)!.quickReply!.items[0]!.action.data!,
           );
           assert.equal(created, 1);
           assert.doesNotMatch(
@@ -690,6 +1054,11 @@ for (const liffEnabled of [true, false])
           groupVisible = true;
         } else {
           assert.doesNotMatch(outputs.at(-1)!.text, /example|探訪/);
+          if (liffEnabled)
+            await t.test(
+              "withdraw booking when notification address changes",
+              () => changedEmail(() => ask("預約教室")),
+            );
           await event("user", text("預約 " + context + " 預約教室"));
           assert.ok(outputs.at(-1)!.text.includes(maskedEmail));
           await event(
@@ -720,12 +1089,66 @@ for (const liffEnabled of [true, false])
             .text.match(/預約 ([a-f0-9-]{36}) 繼續/)![1]!;
           const askFleet = () =>
             event("user", text("預約 " + fleetContext + " 繼續"));
+          if (liffEnabled) {
+            await t.test(
+              "withdraw empty fleet answer when only vehicle reopens",
+              async () => {
+                includeRestricted = false;
+                held = true;
+                try {
+                  await expectWithdrawn(askFleet, /沒有全程可借/, () => {
+                    held = false;
+                  });
+                } finally {
+                  held = false;
+                  includeRestricted = true;
+                }
+              },
+            );
+            await t.test(
+              "withdraw fleet answer when an eligible vehicle is added",
+              async () => {
+                includeRestricted = false;
+                fleetFixture = "free";
+                try {
+                  await expectWithdrawn(askFleet, /全程可借：/, () => {
+                    includeRestricted = true;
+                  });
+                } finally {
+                  includeRestricted = true;
+                  fleetFixture = "busy";
+                }
+              },
+            );
+          }
           const initialWrites = writes;
           await askFleet();
           assert.ok(
             lastModelInput.includes(new Date(groupInstant).toISOString()),
           );
           assert.match(outputs.at(-1)!.text, /全程可借：福音車/);
+          held = true;
+          await askFleet();
+          assert.doesNotMatch(outputs.at(-1)!.text, /全程可借：|福音車/);
+          if (liffEnabled)
+            assert.equal(
+              (await liff("resources", {})).json().resources[0]
+                .temporaryUnavailable,
+              true,
+            );
+          held = false;
+          windowHeld = true;
+          await askFleet();
+          assert.doesNotMatch(outputs.at(-1)!.text, /全程可借：|福音車/);
+          if (liffEnabled) {
+            const window = await liff("availability", {
+              resourceKey,
+              from: startsAt,
+              to: endsAt,
+            });
+            assert.equal(window.json().temporaryUnavailable, true);
+          }
+          windowHeld = false;
           const followInstant = Date.now();
           await event("user", {
             ...text("預約 " + fleetContext + " " + "🚗".repeat(1000)),
@@ -873,9 +1296,36 @@ for (const liffEnabled of [true, false])
           outputs.at(-1)!.quickReply!.items[0]!.action.data!;
         await event("group", confirm(restrictedConfirm));
         assert.equal(created, 1);
-        await event("user", confirm(restrictedConfirm));
+        afterWrite =
+          bookingKind === "vehicle"
+            ? { status: "cancelled", version: 5 }
+            : {
+                status: "requested",
+                reviewOutcome: "expired",
+                availableActions: [],
+              };
+        await testRetry("user", restrictedConfirm);
         assert.equal(created, 2);
         assert.match(outputs.at(-1)!.text, /台灣時間/);
+        assert.match(
+          outputs.at(-1)!.text,
+          bookingKind === "vehicle" ? /已取消/ : /已到期/,
+        );
+        assert.doesNotMatch(outputs.at(-1)!.text, /預約成立|待審核/);
+        afterWrite = undefined;
+        if (bookingKind === "vehicle") {
+          await ask("預約");
+          const blocked = outputs.at(-1)!.quickReply!.items[0]!.action.data!;
+          failure = { status: 409, error: "vehicle_unavailable" };
+          await event("user", confirm(blocked));
+          assert.match(outputs.at(-1)!.text, /暫不可借/);
+          assert.doesNotMatch(outputs.at(-1)!.text, /private detail/);
+          // Without a visible resource, even an upstream hold goes through private continuation.
+          await event("group", text("查預約", true));
+          assert.match(outputs.at(-1)!.text, /私訊/);
+          assert.doesNotMatch(outputs.at(-1)!.text, /暫不可借|private detail/);
+          failure = undefined;
+        }
         groupVisible = true;
         emailRequired = true;
         await event("user", text("預約 " + context + " 預約"));
@@ -925,6 +1375,552 @@ for (const liffEnabled of [true, false])
             ).json().proof,
             proof,
           );
+        }
+        if (bookingKind === "venue" && liffEnabled)
+          await t.test(
+            "withdraw verified booking when notification address changes",
+            async () => {
+              await ask("預約");
+              const verified = outputs
+                .at(-1)!
+                .text.match(/驗證 ([0-9a-f-]{36}) 000000/)![1]!;
+              await changedEmail(() =>
+                event("user", text("驗證 " + verified + " 128359")),
+              );
+            },
+          );
+        if (liffEnabled)
+          await t.test("do not reissue an expired confirmation", async () => {
+            failure = { status: 503, error: "unavailable" };
+            try {
+              await expectWithdrawn(
+                () => event("user", confirm("booking:confirm:" + draft)),
+                /重試/,
+                async () => {
+                  await pool.query(
+                    "UPDATE booking_drafts SET expires_at=now()-interval '1 second' WHERE id=$1",
+                    [draft],
+                  );
+                },
+              );
+              assert.match(outputs.at(-1)!.text, /請勿重複送件.*我的預約/);
+            } finally {
+              failure = undefined;
+            }
+          });
+        if (bookingKind === "vehicle" && liffEnabled) {
+          await t.test(
+            "verification hold lifted during reply preparation",
+            async () => {
+              await ask("預約");
+              const verified = outputs
+                .at(-1)!
+                .text.match(/驗證 ([0-9a-f-]{36}) 000000/)![1]!;
+              held = true;
+              await expectWithdrawn(
+                () => event("user", text("驗證 " + verified + " 128359")),
+                /暫不可借/,
+                () => {
+                  held = false;
+                },
+              );
+            },
+          );
+          emailRequired = false;
+          for (const cause of ["expiry", "unsend", "private expiry"] as const) {
+            await t.test(
+              "confirmation stops before writing on " +
+                cause +
+                " during preflight",
+              async () => {
+                const scope = cause === "private expiry" ? "user" : "group";
+                if (scope === "group")
+                  await event(scope, text("預約公開福音車", true));
+                else await ask("預約");
+                const confirmation =
+                  outputs.at(-1)!.quickReply!.items[0]!.action.data!;
+                const prior = created;
+                const invalidate = async () => {
+                  const update = await pool.query(
+                    cause === "unsend"
+                      ? "INSERT INTO source_tombstones SELECT source_key,now(),now()+interval '1 day' FROM booking_drafts WHERE id=$1"
+                      : "UPDATE booking_drafts SET expires_at=now()-interval '1 second' WHERE id=$1",
+                    [confirmation.split(":")[2]],
+                  );
+                  assert.equal(update.rowCount, 1);
+                };
+                try {
+                  if (scope === "group") duringWindow = invalidate;
+                  else {
+                    const checks = membershipChecks;
+                    duringMembership = async () => {
+                      if (membershipChecks === checks + 2) await invalidate();
+                    };
+                  }
+                  await event(scope, confirm(confirmation));
+                  assert.equal(created, prior);
+                  assert.equal(outputs.at(-1)!.quickReply, undefined);
+                  assert.match(outputs.at(-1)!.text, /請勿重複送件.*我的預約/);
+                } finally {
+                  duringWindow = undefined;
+                  duringMembership = undefined;
+                }
+              },
+            );
+          }
+          for (const cause of [
+            "paused",
+            "left",
+            "member left",
+            "revision",
+            "delivery",
+            "lease",
+            "context",
+          ] as const) {
+            await t.test(
+              "stops confirmation before writing when authority changes during preflight: " +
+                cause,
+              async () => {
+                const scope = cause === "context" ? "user" : "group";
+                if (scope === "group")
+                  await event(scope, text("預約公開福音車", true));
+                else await ask("預約");
+                const confirmation =
+                  outputs.at(-1)!.quickReply!.items[0]!.action.data!;
+                const prior = created;
+                const initial = (
+                  await pool.query(
+                    "SELECT id,state,revision FROM groups WHERE channel_id=$1",
+                    [spec.channelId],
+                  )
+                ).rows[0];
+                const expiresAt = (
+                  await pool.query(
+                    "SELECT expires_at FROM booking_contexts WHERE id=$1",
+                    [context],
+                  )
+                ).rows[0].expires_at;
+                let invalidated = false;
+                const invalidate = async () => {
+                  if (cause === "member left") member = false;
+                  else if (cause === "paused" || cause === "left")
+                    await pool.query("UPDATE groups SET state=$1 WHERE id=$2", [
+                      cause,
+                      initial.id,
+                    ]);
+                  else if (cause === "revision")
+                    await pool.query(
+                      "UPDATE groups SET revision=revision+1 WHERE id=$1",
+                      [initial.id],
+                    );
+                  else if (cause === "delivery")
+                    await pool.query(
+                      "UPDATE deliveries SET expires_at=now()-interval '1 second' WHERE state='pending' AND group_id=$1",
+                      [initial.id],
+                    );
+                  else if (cause === "lease")
+                    await pool.query(
+                      "UPDATE interactions SET lease_until=now()-interval '1 second' WHERE state='running' AND channel_id=$1",
+                      [spec.channelId],
+                    );
+                  else
+                    await pool.query(
+                      "UPDATE booking_contexts SET expires_at=now()-interval '1 second' WHERE id=$1",
+                      [context],
+                    );
+                  invalidated = true;
+                };
+                try {
+                  if (
+                    cause === "member left" ||
+                    cause === "paused" ||
+                    cause === "left"
+                  )
+                    duringWindow = invalidate;
+                  else {
+                    const checks = membershipChecks;
+                    duringMembership = async () => {
+                      if (membershipChecks === checks + 2) await invalidate();
+                    };
+                  }
+                  await event(scope, confirm(confirmation));
+                  assert.ok(invalidated);
+                  assert.equal(created, prior);
+                } finally {
+                  duringWindow = undefined;
+                  duringMembership = undefined;
+                  member = true;
+                  await pool.query(
+                    "UPDATE groups SET state=$2,revision=$3 WHERE id=$1",
+                    [initial.id, initial.state, initial.revision],
+                  );
+                  if (cause === "context")
+                    await pool.query(
+                      "UPDATE booking_contexts SET expires_at=$2 WHERE id=$1",
+                      [context, expiresAt],
+                    );
+                }
+              },
+            );
+          }
+          for (const [scope, stage] of [
+            ["group", "success"],
+            ["group", "retry"],
+            ["group", "precheck"],
+            ["group", "lost write reply"],
+            ["user", "lost write reply"],
+          ] as const) {
+            await t.test(
+              scope +
+                " " +
+                stage +
+                " continuation withdrawn on rebind after prepare",
+              async () => {
+                if (scope === "group")
+                  await event("group", text("預約公開福音車", true));
+                const confirmation =
+                  scope === "group"
+                    ? outputs.at(-1)!.quickReply!.items[0]!.action.data!
+                    : restrictedConfirm;
+                const prior = created;
+                try {
+                  if (stage === "retry") receiptFailure = 503;
+                  if (stage === "precheck")
+                    failure = { status: 503, error: "unavailable" };
+                  if (stage === "lost write reply")
+                    writeReply = () => Response.json({}, { status: 503 });
+                  await expectWithdrawn(
+                    () => event(scope, confirm(confirmation)),
+                    stage === "success" ? /已收到這次操作/ : /重試送件/,
+                    () => {
+                      receiptFailure = undefined;
+                      failure = undefined;
+                      writeReply = undefined;
+                      bindingGeneration++;
+                    },
+                  );
+                  assert.equal(
+                    created,
+                    stage === "precheck" ? prior : prior + 1,
+                  );
+                  const reply = outputs.at(-1)!.text;
+                  assert.match(reply, /請勿重複送件.*我的預約/);
+                  assert.doesNotMatch(
+                    reply,
+                    /預約 [a-f0-9-]{36}|探訪|福音車|台灣時間|綁定/,
+                  );
+                } finally {
+                  receiptFailure = undefined;
+                  failure = undefined;
+                  writeReply = undefined;
+                  bindingGeneration = 1;
+                }
+              },
+            );
+          }
+          await t.test(
+            "group keeps its original retry key while receipt lookup remains offline",
+            async () => {
+              await event("group", text("預約公開福音車", true));
+              const confirmation =
+                outputs.at(-1)!.quickReply!.items[0]!.action.data!;
+              try {
+                receiptFailure = 503;
+                await event("group", confirm(confirmation));
+                const reply = outputs.at(-1)!;
+                assert.match(reply.text, /重試送件/);
+                assert.equal(
+                  reply.quickReply!.items[0]!.action.data,
+                  confirmation,
+                );
+              } finally {
+                receiptFailure = undefined;
+              }
+            },
+          );
+          await t.test(
+            "a retry expiring during the final receipt check is withdrawn",
+            async () => {
+              await event("group", text("預約公開福音車", true));
+              const confirmation =
+                outputs.at(-1)!.quickReply!.items[0]!.action.data!;
+              try {
+                receiptFailure = 503;
+                await expectWithdrawn(
+                  () => event("group", confirm(confirmation)),
+                  /重試送件/,
+                  () => {
+                    expireOnReceipt = confirmation.split(":")[2];
+                  },
+                );
+                assert.match(outputs.at(-1)!.text, /請勿重複送件.*我的預約/);
+              } finally {
+                receiptFailure = undefined;
+                expireOnReceipt = undefined;
+              }
+            },
+          );
+          const target = { resourceKey, reservationId: id, version: 1 };
+          for (const [action, body] of [
+            ["requests", draftBody],
+            [
+              "reschedule",
+              { ...target, startsAt, endsAt, expectedApprovalMode: mode },
+            ],
+            ["cancel", target],
+          ] as const) {
+            const submit = () =>
+              liff(action, body, "mine", bookingKind, randomUUID());
+            await t.test(
+              "LIFF " + action + " preserves a refused write",
+              async () => {
+                failure = { status: 403, error: "forbidden" };
+                try {
+                  const denied = await submit();
+                  assert.equal(denied.statusCode, 403);
+                  assert.deepEqual(denied.json(), {
+                    error: "booking_forbidden",
+                  });
+                } finally {
+                  failure = undefined;
+                }
+              },
+            );
+            for (const [label, reply] of [
+              ["malformed", () => Response.json({ id })],
+              ["invalid JSON", () => new Response("{")],
+              [
+                "wrong booking",
+                () =>
+                  Response.json({
+                    id: randomUUID(),
+                    resourceKey:
+                      action === "requests" ? "restricted" : resourceKey,
+                    startsAt,
+                    endsAt,
+                    status: "approved",
+                  }),
+              ],
+            ] as const) {
+              await t.test(
+                "LIFF " +
+                  action +
+                  " treats " +
+                  label +
+                  " successful receipt as unknown",
+                async () => {
+                  writeReply = reply;
+                  try {
+                    const response = await submit();
+                    assert.equal(response.statusCode, 503);
+                    assert.deepEqual(response.json(), {
+                      error: "booking_result_unknown",
+                    });
+                  } finally {
+                    writeReply = undefined;
+                  }
+                },
+              );
+            }
+            await t.test(
+              "LIFF " + action + " rejects invalid input before writing",
+              async () => {
+                const prior = created + changed + writes;
+                const response = await liff(
+                  action,
+                  { ...body, resourceKey: "" },
+                  "mine",
+                  bookingKind,
+                  randomUUID(),
+                );
+                assert.equal(response.statusCode, 400);
+                assert.equal(created + changed + writes, prior);
+              },
+            );
+            for (const reason of ["rebind", "leave", 403, 404, 503] as const) {
+              await t.test(
+                "LIFF " + action + " result unknown after write: " + reason,
+                async () => {
+                  const prior = created + changed + writes;
+                  receiptFailure = reason;
+                  try {
+                    const response = await submit();
+                    assert.equal(created + changed + writes, prior + 1);
+                    assert.equal(response.statusCode, 503);
+                    assert.deepEqual(response.json(), {
+                      error: "booking_result_unknown",
+                    });
+                  } finally {
+                    receiptFailure = undefined;
+                    member = true;
+                    status = "approved";
+                  }
+                },
+              );
+            }
+          }
+          await t.test(
+            "a refused write still explains account eligibility",
+            async () => {
+              failure = { status: 403, error: "forbidden" };
+              try {
+                await event("user", confirm(restrictedConfirm));
+                assert.match(outputs.at(-1)!.text, /帳號綁定.*借用資格/);
+                assert.equal(outputs.at(-1)!.quickReply, undefined);
+              } finally {
+                failure = undefined;
+              }
+            },
+          );
+          for (const [operation, confirmation] of [
+            ["request", restrictedConfirm],
+            ["reschedule", move],
+            ["cancel", button],
+          ] as const) {
+            for (const reason of ["rebind", 404] as const) {
+              await t.test(
+                "private " +
+                  operation +
+                  " loses first receipt lookup after write: " +
+                  reason,
+                async () => {
+                  const prior = created + changed + writes;
+                  receiptFailure = reason;
+                  try {
+                    await event("user", confirm(confirmation));
+                    assert.equal(created + changed + writes, prior + 1);
+                    const reply = outputs.at(-1)!;
+                    assert.match(reply.text, /請勿重複送件.*我的預約/);
+                    assert.doesNotMatch(
+                      reply.text,
+                      /綁定|借用資格|台灣時間|福音車|探訪|example|預約成立|已取消/,
+                    );
+                    assert.equal(reply.quickReply, undefined);
+                  } finally {
+                    receiptFailure = undefined;
+                    status = "approved";
+                  }
+                },
+              );
+            }
+            await t.test(
+              "private " + operation + " receipt loses final status lookup",
+              async () => {
+                try {
+                  await expectWithdrawn(
+                    () => event("user", confirm(confirmation)),
+                    /台灣時間/,
+                    () => {
+                      failure = { status: 503, error: "unavailable" };
+                    },
+                  );
+                  assert.equal(
+                    outputs.at(-1)!.text,
+                    "暫時無法確認最新結果，請勿重複送件。請回原群組傳送「小哈 我的預約」，再依指示私訊查看。",
+                  );
+                } finally {
+                  failure = undefined;
+                  status = "approved";
+                }
+              },
+            );
+          }
+          const deliveries = channel.interactions.deliveries;
+          const prepare = deliveries.prepare.bind(deliveries);
+          for (const change of [
+            "rebind",
+            "cancel",
+            "expire",
+            "move",
+            "return",
+          ] as const) {
+            await t.test(
+              "private receipt rechecks owner after preparation: " + change,
+              async () => {
+                let prepared = false;
+                afterWrite =
+                  change === "expire"
+                    ? {
+                        status: "requested",
+                        reviewOutcome: "pending",
+                        reviewDeadline: startsAt,
+                      }
+                    : { status: "approved" };
+                const prior = outputs.length;
+                deliveries.prepare = async (...args) => {
+                  await prepare(...args);
+                  if (prepared) return;
+                  prepared = args[1].includes("台灣時間");
+                  if (change === "rebind") bindingGeneration++;
+                  else if (change === "cancel")
+                    afterWrite = { status: "cancelled" };
+                  else if (change === "expire")
+                    afterWrite = {
+                      status: "requested",
+                      reviewOutcome: "expired",
+                    };
+                  else if (change === "move")
+                    afterWrite = {
+                      startsAt: endsAt,
+                      endsAt: new Date(
+                        Date.parse(endsAt) + 3600000,
+                      ).toISOString(),
+                    };
+                  else afterWrite = { handoffState: "returned" };
+                };
+                try {
+                  await event("user", confirm(restrictedConfirm));
+                  assert.ok(prepared);
+                  assert.equal(outputs.length, prior + 1);
+                  assert.doesNotMatch(
+                    outputs.at(-1)!.text,
+                    /台灣時間|預約成立|待審核|審核期限|reservations/,
+                  );
+                } finally {
+                  deliveries.prepare = prepare;
+                  bindingGeneration = 1;
+                  afterWrite = undefined;
+                }
+              },
+            );
+          }
+          for (const [operation, confirmation] of [
+            ["request", restrictedConfirm],
+            ["reschedule", move],
+            ["cancel", button],
+          ] as const) {
+            await t.test(
+              "private " +
+                operation +
+                " retry expires after write and first receipt lookup fails",
+              async () => {
+                const prior = created + changed + writes;
+                receiptFailure = 503;
+                try {
+                  await expectWithdrawn(
+                    () => event("user", confirm(confirmation)),
+                    /重試送件/,
+                    async () => {
+                      await pool.query(
+                        "UPDATE booking_drafts SET expires_at=now()-interval '1 second' WHERE id=$1",
+                        [confirmation.split(":")[2]],
+                      );
+                    },
+                  );
+                  assert.equal(created + changed + writes, prior + 1);
+                  const reply = outputs.at(-1)!.text;
+                  assert.match(reply, /請勿重複送件.*我的預約/);
+                  assert.doesNotMatch(
+                    reply,
+                    /重新預覽|台灣時間|福音車|探訪|example|預約成立|已取消/,
+                  );
+                } finally {
+                  receiptFailure = undefined;
+                  status = "approved";
+                }
+              },
+            );
+          }
         }
         const first = Date.now() - 30;
         const state = async () =>

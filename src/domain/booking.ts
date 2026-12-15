@@ -7,8 +7,11 @@ import type { BookingQuestion, BookingIntent } from "../agent/booking.ts";
 import {
   bookingInputTime,
   bookingPurpose,
+  currentBookingReceipt,
   type BookingClient,
   type BookingRequest,
+  type BookingResource,
+  type BookingResult,
   type BookingChange,
   type Reschedule,
 } from "../providers/booking.ts";
@@ -61,6 +64,17 @@ type Reply = {
   actions?: ReplyAction[];
   beforeReply?: () => Promise<unknown>;
 };
+export const bookingResultUnknown =
+  "暫時無法確認最新結果，請勿重複送件。請回原群組傳送「小哈 我的預約」，再依指示私訊查看。";
+function retryableConfirmation(error: unknown, submitting: boolean) {
+  return (
+    error instanceof DependencyError &&
+    (!error.status ||
+      error.status >= 500 ||
+      (error.status === 429 && !error.publicCode) ||
+      (!submitting && [409, 412].includes(error.status)))
+  );
+}
 const formatTime = (v: string) => {
   const minute = new Intl.DateTimeFormat("zh-TW", {
     timeZone: "Asia/Taipei",
@@ -85,6 +99,109 @@ const labels = {
   rejected: "已拒絕",
   cancelled: "已取消",
 } as const;
+const vehicleUnavailable = "這台車暫不可借，請改查其他車輛。";
+const handoffLabels = {
+  not_due: "",
+  return_unconfirmed: "還車待確認，請補登",
+  returned: "已還車",
+  confirmed_by_staff: "同工已確認交接",
+  issue: "已回報異常",
+  resolved: "異常已處理",
+} as const;
+
+const graphemes = new Intl.Segmenter("zh-TW", { granularity: "grapheme" });
+
+// LINE limits replies in UTF-16 units. Keep both ends of the name and
+// round each cut inward to avoid splitting a user-visible character.
+function compactName(name: string, limit: number) {
+  if (name.length <= limit) return name;
+  const parts = graphemes.segment(name);
+  const head = Math.floor(limit * 0.7);
+  const tail = parts.containing(name.length - (limit - head))!;
+  return (
+    name.slice(0, parts.containing(head)!.index) +
+    "…" +
+    name.slice(tail.index + tail.segment.length)
+  );
+}
+
+function ownerStatus(r: BookingResult, now: Date) {
+  if (r.reviewOutcome === "expired") return "申請已到期，未成立";
+  let status: string = labels[r.status];
+  if (r.status === "approved") {
+    if (r.reviewOutcome === "change_expired") {
+      const historical =
+        (r.handoffState && r.handoffState !== "not_due") ||
+        compareInstants(r.endsAt, now.toISOString()) <= 0;
+      status = historical
+        ? "改期申請已失效，原預約時段未變"
+        : "改期申請已失效，原時段仍有效";
+    } else if (r.reviewOutcome === "pending" || r.pendingReschedule)
+      status = "改期申請待審，原時段保留";
+  }
+  if (r.reviewDeadline)
+    status += "（審核期限 " + formatTime(r.reviewDeadline) + "）";
+  const handoff =
+    r.handoffState === "return_unconfirmed" && r.canReturn === false
+      ? "還車待確認"
+      : r.handoffState && handoffLabels[r.handoffState];
+  return handoff ? status + "，" + handoff : status;
+}
+
+function sameOwnerDisplay(
+  shown: BookingResult,
+  live: BookingResult,
+  shownAt: Date,
+  now: Date,
+) {
+  return (
+    live.id === shown.id &&
+    live.resourceKey === shown.resourceKey &&
+    live.version === shown.version &&
+    live.status === shown.status &&
+    live.startsAt === shown.startsAt &&
+    live.endsAt === shown.endsAt &&
+    live.reviewOutcome === shown.reviewOutcome &&
+    live.reviewDeadline === shown.reviewDeadline &&
+    live.handoffState === shown.handoffState &&
+    live.canReturn === shown.canReturn &&
+    ownerStatus(live, now) === ownerStatus(shown, shownAt)
+  );
+}
+
+function sameResource(shown: BookingResource, current: BookingResource) {
+  return (
+    current.key === shown.key &&
+    current.name === shown.name &&
+    current.kind === shown.kind &&
+    !!current.temporaryUnavailable === !!shown.temporaryUnavailable
+  );
+}
+
+function checkPreview(
+  shown: BookingResource,
+  current: BookingResource | undefined,
+  shownEmail?: string,
+  currentEmail?: string,
+) {
+  if (
+    !current ||
+    !sameResource(shown, current) ||
+    current.approvalMode !== shown.approvalMode ||
+    !!current.requiresEmailVerification !== !!shown.requiresEmailVerification ||
+    ((shown.approvalMode === "manual" || shown.requiresEmailVerification) &&
+      currentEmail !== shownEmail)
+  )
+    throw Error("booking_status_changed");
+}
+
+function returnLink(rows: BookingResult[], url?: string) {
+  return url &&
+    rows.some((r) => r.canReturn ?? r.handoffState === "return_unconfirmed")
+    ? "\n請到「我的申請」確認還車。\n" + url
+    : "";
+}
+
 function availableWindows(
   from: string,
   to: string,
@@ -256,26 +373,62 @@ export class Bookings {
         beforeReply: authorize,
       };
     };
+    // A failed visibility check must not discard a key that may already have committed.
+    let phase: "preview" | "submitting" | "submitted" = "preview";
+    let retry: (() => Promise<Reply>) | undefined;
     try {
       if (kind === "booking-confirm") {
         if (!payload.id || !uuid.test(payload.id))
           throw Error("invalid_preview");
-        const draft = (
-          await this.store.pool.query(
-            "SELECT ciphertext,source_key FROM booking_drafts WHERE challenge_id IS NULL AND private_reply=$6 AND id=$1 AND actor_id=$2 AND group_id=$3 AND group_revision=$4 AND runtime_generation=(SELECT generation FROM runtime_state WHERE mode='open') AND expires_at>$5",
-            [
-              payload.id,
-              actor,
-              group.id,
-              group.revision,
-              this.store.now(),
-              privateReply,
-            ],
-          )
-        ).rows[0];
-        if (!draft)
-          return { text: "請由原申請人使用有效的確認按鈕，或重新提出預約。" };
+        const id = payload.id;
+        const activeDraft = async () =>
+          (
+            await this.store.pool.query<{
+              ciphertext: string;
+              source_key: string;
+            }>(
+              `SELECT b.ciphertext,b.source_key FROM booking_drafts b
+               JOIN runtime_state r ON r.generation=b.runtime_generation AND r.mode='open'
+               JOIN groups g ON g.id=b.group_id AND g.revision=b.group_revision
+                 AND g.state='active' AND g.booking_only AND g.channel_id=$7 AND g.active_from<=$8
+               JOIN deliveries d ON d.id=$9 AND d.group_id=g.id AND d.group_revision=g.revision
+                 AND d.runtime_generation=r.generation AND d.state='pending' AND d.expires_at>$5
+               JOIN interactions i ON i.delivery_id=d.id AND i.id=$10 AND i.fence=$11
+                 AND i.state='running' AND i.lease_until>$5
+               WHERE b.id=$1 AND b.actor_id=$2 AND b.group_id=$3 AND b.group_revision=$4
+                 AND b.expires_at>$5 AND b.private_reply=$6 AND b.challenge_id IS NULL
+                 AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=b.source_key)
+                 AND (b.context_id IS NULL OR EXISTS (
+                   SELECT 1 FROM booking_contexts x WHERE x.id=b.context_id AND x.actor_id=b.actor_id
+                     AND x.group_id=b.group_id AND x.group_revision=b.group_revision
+                     AND x.runtime_generation=b.runtime_generation AND x.expires_at>$5
+                     AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=x.source_key)))`,
+              [
+                id,
+                actor,
+                group.id,
+                group.revision,
+                this.store.now(),
+                privateReply,
+                this.store.channelId,
+                row.published_at,
+                row.delivery_id,
+                row.id,
+                row.fence,
+              ],
+            )
+          ).rows[0];
+        const draft = await activeDraft();
+        if (!draft) return { text: bookingResultUnknown };
         origin = draft.source_key;
+        const requireCurrentDraft = async () => {
+          const live = await activeDraft();
+          if (
+            live?.ciphertext !== draft.ciphertext ||
+            live.source_key !== draft.source_key
+          )
+            throw Error("invalid_preview");
+        };
         const input = JSON.parse(
           this.store.cipher.openPayload(
             draft.ciphertext,
@@ -286,14 +439,51 @@ export class Bookings {
           | (BookingChange & { action: "cancel" | "reschedule" });
         if (!this.groups[group.id]?.includes(input.resourceKey))
           throw Error("booking_forbidden");
-        await authorize();
-        if (!privateReply) {
+        const identity = {
+          actorUserId: input.expectedActorUserId,
+          bindingGeneration: input.expectedBindingGeneration,
+        };
+        const currentResources = async () => {
           const current = await client.resources(actor, this.groups[group.id]!);
           if (
-            current.actorUserId !== input.expectedActorUserId ||
-            current.bindingGeneration !== input.expectedBindingGeneration
+            current.actorUserId !== identity.actorUserId ||
+            current.bindingGeneration !== identity.bindingGeneration
           )
             throw Error("booking_binding_changed");
+          return current;
+        };
+        let receipt: BookingResult | undefined;
+        // LINE removes a quick reply once tapped. Reissue the same opaque key
+        // without depending on the unavailable service or extending the draft.
+        retry = async () => {
+          const message =
+            "暫時無法確認送件結果。請按「重試送件」，或在本人私訊查詢預約。";
+          const response: Reply = privateReply
+            ? { text: message }
+            : await continuation(message, identity);
+          return {
+            text: response.text,
+            actions: [
+              { label: "重試送件", data: "booking:confirm:" + id },
+              ...(response.actions ?? []),
+            ],
+            beforeReply: async () => {
+              await authorize();
+              try {
+                if (receipt)
+                  await currentBookingReceipt(client, actor, input, receipt);
+                else await currentResources();
+              } catch (error) {
+                // Preserve the same key during an outage, but withdraw it
+                // if the restored service reports a changed owner.
+                if (!retryableConfirmation(error, false)) throw error;
+              }
+              await requireCurrentDraft();
+            },
+          };
+        };
+        if (!privateReply) {
+          const current = await currentResources();
           const eligible = current.resources.find(
             (r) => r.key === input.resourceKey,
           );
@@ -324,37 +514,56 @@ export class Bookings {
               current,
             );
         }
-        const reservation =
+        // Recheck membership after preflight, then read the draft and local
+        // authorization together in case either changed during the LINE call.
+        await authorize();
+        await requireCurrentDraft();
+        phase = "submitting";
+        receipt =
           "action" in input
             ? await client.change!(input.action, actor, input, payload.id)
             : await client.request(actor, input, payload.id);
-        const response: Reply = privateReply
-          ? {
-              text:
-                (reservation.status === "approved" &&
-                reservation.pendingReschedule
-                  ? "改期申請待審，原時段保留"
-                  : labels[reservation.status]) +
-                "：" +
-                period(reservation.startsAt, reservation.endsAt) +
-                "（台灣時間）。",
-            }
-          : await continuation("已收到這次操作。請在本人私訊查看預約結果。", {
-              actorUserId: input.expectedActorUserId,
-              bindingGeneration: input.expectedBindingGeneration,
-            });
-        response.beforeReply = async () => {
-          await authorize();
-          const live = await client.status(actor, input.resourceKey, {
-            reservationId: reservation.id,
-          });
-          if (
-            live.actorUserId !== input.expectedActorUserId ||
-            live.bindingGeneration !== input.expectedBindingGeneration
-          )
-            throw Error("booking_binding_changed");
+        phase = "submitted";
+        await authorize();
+        const { row: reservation } = await currentBookingReceipt(
+          client,
+          actor,
+          input,
+          receipt,
+        );
+        if (!privateReply) {
+          const response = await continuation(
+            "已收到這次操作。請在本人私訊查看預約結果。",
+            identity,
+          );
+          return {
+            ...response,
+            beforeReply: async () => {
+              await response.beforeReply();
+              await currentBookingReceipt(client, actor, input, receipt);
+            },
+          };
+        }
+        const shownAt = this.store.now();
+        return {
+          text:
+            ownerStatus(reservation, shownAt) +
+            "：" +
+            period(reservation.startsAt, reservation.endsAt) +
+            "（台灣時間）。" +
+            returnLink([reservation], this.ports.vehicleHistoryUrl),
+          beforeReply: async () => {
+            await authorize();
+            const { row: live } = await currentBookingReceipt(
+              client,
+              actor,
+              input,
+              receipt,
+            );
+            if (!sameOwnerDisplay(reservation, live, shownAt, this.store.now()))
+              throw Error("booking_status_changed");
+          },
         };
-        return response;
       }
       const allowed = this.groups[group.id]!;
       // Older queued private questions have no trusted reference instant.
@@ -416,10 +625,9 @@ export class Bookings {
       }
       const continuePrivately = () =>
         continuation("請在本人私訊繼續查詢或辦理預約。", list, true);
-      const resources = list.resources.filter(
-        (r) =>
-          allowed.includes(r.key) && (privateReply || r.groupVisible === true),
-      );
+      const visible = (r: BookingResource) =>
+        allowed.includes(r.key) && (privateReply || r.groupVisible === true);
+      const resources = list.resources.filter(visible);
       if (!privateReply && !resources.length) return continuePrivately();
       const fresh = async () => {
         await authorize();
@@ -430,6 +638,26 @@ export class Bookings {
         )
           throw Error("booking_binding_changed");
         return current;
+      };
+      const checkCatalogue = async (fleet = false) => {
+        const selected = (r: BookingResource) =>
+          visible(r) && (!fleet || r.kind === "vehicle");
+        const shown = resources.filter(selected);
+        const current = (await fresh()).resources.filter(selected);
+        if (
+          current.length !== shown.length ||
+          shown.some((r) => !current.some((c) => sameResource(r, c)))
+        )
+          throw Error("booking_status_changed");
+      };
+      const checkResource = async (resource: BookingResource) => {
+        const current = await fresh();
+        checkPreview(
+          resource,
+          current.resources.find((r) => r.key === resource.key && visible(r)),
+          privateReply ? list.maskedEmail : undefined,
+          privateReply ? current.maskedEmail : undefined,
+        );
       };
       if (
         payload.pageCursor &&
@@ -546,21 +774,42 @@ export class Bookings {
         const rows = own.reservations;
         if (rows.some((r) => !names.has(r.resourceKey)))
           throw Error("invalid_operations_response");
-        if (intent.action === "cancel" || intent.action === "reschedule") {
-          const freshOwner = async () => {
-            await authorize();
-            const current = await read();
-            if (
-              current.actorUserId !== own.actorUserId ||
-              current.bindingGeneration !== own.bindingGeneration
+        const shownAt = this.store.now();
+        const checkOwnerPage = async () => {
+          await authorize();
+          const current = await read();
+          const now = this.store.now();
+          if (
+            current.actorUserId !== own.actorUserId ||
+            current.bindingGeneration !== own.bindingGeneration ||
+            current.nextCursor !== own.nextCursor ||
+            current.reservations.length !== rows.length ||
+            rows.some(
+              (r, i) =>
+                !sameOwnerDisplay(r, current.reservations[i]!, shownAt, now) ||
+                !current.resources.some(
+                  (c) =>
+                    c.key === r.resourceKey &&
+                    c.name === names.get(r.resourceKey),
+                ),
             )
-              throw Error("booking_binding_changed");
+          )
+            throw Error("booking_status_changed");
+          return current;
+        };
+        if (intent.action === "cancel" || intent.action === "reschedule") {
+          const action = intent.action;
+          const canChange = (r: BookingResult) => {
+            // Only older Operations responses need the legacy preview rules.
+            if (r.availableActions) return r.availableActions.includes(action);
+            return (
+              r.reviewOutcome !== "expired" &&
+              (action === "reschedule"
+                ? r.status === "approved" && !r.pendingReschedule
+                : ["approved", "requested"].includes(r.status)) &&
+              Date.parse(r.startsAt) > this.store.now().getTime()
+            );
           };
-          const canChange = (r: (typeof own.reservations)[number]) =>
-            (intent.action === "reschedule"
-              ? r.status === "approved" && !r.pendingReschedule
-              : ["approved", "requested"].includes(r.status)) &&
-            Date.parse(r.startsAt) > this.store.now().getTime();
           const matches = own.reservations.filter(
             (r) =>
               (!reference ||
@@ -579,7 +828,16 @@ export class Bookings {
                   ? "本頁沒有符合的紀錄。請查看下一頁，並使用完整預約編號提出異動。"
                   : "查無可異動的本人預約。",
               actions: pageActions,
-              beforeReply: freshOwner,
+              beforeReply: async () => {
+                const current = await checkOwnerPage();
+                if (
+                  rows.some(
+                    (r, i) =>
+                      canChange(r) !== canChange(current.reservations[i]!),
+                  )
+                )
+                  throw Error("booking_status_changed");
+              },
             };
           const target = matches[0]!;
           if (!target.version) throw Error("invalid_operations_response");
@@ -590,6 +848,7 @@ export class Bookings {
             expectedActorUserId: own.actorUserId,
             expectedBindingGeneration: own.bindingGeneration,
           };
+          const resource = resources.find((r) => r.key === target.resourceKey);
           let data: BookingChange | Reschedule = common;
           let summary =
             "取消 " +
@@ -597,9 +856,14 @@ export class Bookings {
             " " +
             period(target.startsAt, target.endsAt);
           if (intent.action === "reschedule") {
-            const resource = resources.find(
-              (r) => r.key === target.resourceKey,
-            );
+            if (resource?.temporaryUnavailable)
+              return {
+                text: vehicleUnavailable,
+                beforeReply: async () => {
+                  await checkOwnerPage();
+                  await checkResource(resource);
+                },
+              };
             if (
               !resource ||
               !intent.from ||
@@ -650,17 +914,23 @@ export class Bookings {
               },
             ],
             beforeReply: async () => {
-              await authorize();
+              if (action === "reschedule" && resource)
+                await checkResource(resource);
+              else await authorize();
               const current = await client.status(actor, target.resourceKey, {
                 reservationId: target.id,
               });
               if (
                 current.actorUserId !== own.actorUserId ||
                 current.bindingGeneration !== own.bindingGeneration ||
+                !current.resources.some(
+                  (r) =>
+                    r.key === target.resourceKey &&
+                    r.name === names.get(target.resourceKey),
+                ) ||
                 !current.reservations.some(
                   (r) =>
-                    r.id === target.id &&
-                    r.version === target.version &&
+                    sameOwnerDisplay(target, r, shownAt, this.store.now()) &&
                     canChange(r),
                 )
               )
@@ -674,45 +944,31 @@ export class Bookings {
               rows
                 .map(
                   (r) =>
-                    names.get(r.resourceKey)!.slice(0, 45) +
+                    compactName(names.get(r.resourceKey)!, 45) +
                     " " +
                     period(r.startsAt, r.endsAt) +
                     " " +
-                    labels[r.status] +
-                    (r.status === "approved" && r.pendingReschedule
-                      ? "（另有改期待審）"
-                      : "") +
+                    ownerStatus(r, shownAt) +
                     (" #" + r.id),
                 )
-                .join("\n")
+                .join("\n") +
+              returnLink(rows, this.ports.vehicleHistoryUrl)
             : "目前查無符合條件的本人預約。",
           actions: pageActions,
-          beforeReply: async () => {
-            await authorize();
-            const current = await read();
-            if (
-              current.actorUserId !== own.actorUserId ||
-              current.bindingGeneration !== own.bindingGeneration ||
-              rows.some(
-                (r) =>
-                  !current.reservations.some(
-                    (c) =>
-                      c.id === r.id &&
-                      c.status === r.status &&
-                      c.version === r.version,
-                  ),
-              )
-            )
-              throw Error("booking_status_changed");
-          },
+          beforeReply: checkOwnerPage,
         };
       }
       if (eligibilityError) throw eligibilityError;
-      if (!resources.length) return { text: "目前沒有可預約的資源。" };
+      if (!resources.length)
+        return { text: "目前沒有可預約的資源。", beforeReply: checkCatalogue };
       if (intent.action === "fleet_availability") {
         if (!privateReply) return continuePrivately();
         const cars = resources.filter((r) => r.kind === "vehicle");
-        if (!cars.length) return { text: "這個預約入口目前沒有可查詢的車輛。" };
+        if (!cars.length)
+          return {
+            text: "這個預約入口目前沒有可查詢的車輛。",
+            beforeReply: () => checkCatalogue(true),
+          };
         const { from, to } = intent;
         if (!payload.contextId) throw Error("booking_context_unavailable");
         const follow = "預約 " + payload.contextId + " ";
@@ -781,20 +1037,8 @@ export class Bookings {
                 follow +
                 "借用 車輛代號、日期時段、用途」。",
           beforeReply: async () => {
-            const current = await fresh();
-            if (
-              free.some(
-                (car) =>
-                  !current.resources.some(
-                    (r) =>
-                      r.key === car.key &&
-                      r.kind === "vehicle" &&
-                      r.name === car.name,
-                  ),
-              )
-            ) {
-              throw Error("booking_forbidden");
-            }
+            // A released hold or newly eligible car can change even an empty answer.
+            await checkCatalogue(true);
             if (compareInstants(from, this.store.now().toISOString()) <= 0)
               throw Error("booking_window_elapsed");
           },
@@ -804,46 +1048,30 @@ export class Bookings {
       if (intent.action === "resources" || !resource) {
         if (!privateReply && intent.action !== "resources")
           return continuePrivately();
-        const names = resources.map((r) => r.name).join("、");
+        // Leave room for 40 names, hold notices and the group continuation.
+        const catalog = (compact: boolean) =>
+          resources
+            .map((r) => {
+              const name = compact ? compactName(r.name, 100) : r.name;
+              return name + (r.temporaryUnavailable ? "（暫不可借）" : "");
+            })
+            .join("、");
+        const full = catalog(false);
+        const names = full.length > 4800 ? catalog(true) : full;
         const text =
-          (privateReply ? "目前可使用：" : "本群可公開查詢：") +
+          (privateReply ? "目前可查詢：" : "本群可公開查詢：") +
           names +
           "。請說明要查詢或預約的資源。";
         const response: Reply = privateReply
           ? { text }
           : await continuation(text, list, true);
-        response.beforeReply = async () => {
-          const current = await fresh();
-          if (
-            resources.some(
-              (r) =>
-                !current.resources.some(
-                  (c) =>
-                    c.key === r.key &&
-                    c.name === r.name &&
-                    (privateReply || c.groupVisible === true),
-                ),
-            )
-          )
-            throw Error("booking_forbidden");
-        };
+        response.beforeReply = checkCatalogue;
         return response;
       }
-      const valid = async () => {
-        if (
-          !(await fresh()).resources.some(
-            (r) =>
-              r.key === resource.key &&
-              r.name === resource.name &&
-              r.approvalMode === resource.approvalMode &&
-              !!r.requiresEmailVerification ===
-                !!resource.requiresEmailVerification &&
-              (privateReply || r.groupVisible === true),
-          )
-        )
-          throw Error("booking_forbidden");
-      };
+      const valid = () => checkResource(resource);
       await valid();
+      if (resource.temporaryUnavailable)
+        return { text: vehicleUnavailable, beforeReply: valid };
       const { from, to } = intent;
       if (
         !bookingInputTime.safeParse(from).success ||
@@ -873,12 +1101,15 @@ export class Bookings {
           );
           if (
             current.groupVisible !== true ||
+            !!current.temporaryUnavailable !== !!window.temporaryUnavailable ||
             current.actorUserId !== list.actorUserId ||
             current.bindingGeneration !== list.bindingGeneration
           )
             throw Error("booking_forbidden");
         }
       };
+      if (window.temporaryUnavailable)
+        return { text: vehicleUnavailable, beforeReply: checkWindow };
       const when = period(from, to) + "（台灣時間）";
       if (window.busyIntervals.length) {
         const free = availableWindows(from, to, window.busyIntervals);
@@ -970,7 +1201,7 @@ export class Bookings {
     } catch (e) {
       if (
         e instanceof DependencyError &&
-        kind === "booking-confirm" &&
+        phase === "submitting" &&
         payload.id &&
         [409, 412].includes(e.status)
       ) {
@@ -979,12 +1210,24 @@ export class Bookings {
           [payload.id, actor, group.id],
         );
       }
+      if (retry && retryableConfirmation(e, phase === "submitting"))
+        return retry();
+      // A denied receipt lookup (including a changed binding) says nothing
+      // about the write that already succeeded. Never offer a new submission.
+      if (phase === "submitted" && e instanceof DependencyError)
+        return { text: bookingResultUnknown };
+      if (
+        privateReply &&
+        e instanceof DependencyError &&
+        e.publicCode === "vehicle_unavailable"
+      )
+        return { text: vehicleUnavailable, beforeReply: authorize };
       if (e instanceof DependencyError && !privateReply && origin) {
-        const message =
-          kind === "booking-confirm" && (!e.status || e.status >= 500)
-            ? "暫時無法確認送件結果。請用原確認按鈕重試，或到本人私訊查詢。"
-            : "請在本帳號私訊確認預約資訊。首次使用請先輸入「綁定」，再使用以下指令。";
-        return continuation(message, undefined, !!payload.query);
+        return continuation(
+          "請在本帳號私訊確認預約資訊。首次使用請先輸入「綁定」，再使用以下指令。",
+          undefined,
+          !!payload.query,
+        );
       }
       if (e instanceof DependencyError && e.status === 403)
         return {
@@ -1023,9 +1266,7 @@ export class Bookings {
         return { text: "時段、借用資格或審核規則已變更，請重新查詢並確認。" };
       }
       if (e instanceof DependencyError && kind === "booking-confirm")
-        return {
-          text: "暫時無法確認送件結果。請使用同一個確認按鈕重試，或查詢自己的預約。",
-        };
+        return { text: bookingResultUnknown };
       throw e;
     }
   }
@@ -1059,6 +1300,17 @@ export class Bookings {
       return { resource: r, maskedEmail: list.maskedEmail };
     };
     const { resource, maskedEmail } = await check();
+    const beforeReply = async () => {
+      const current = await check();
+      checkPreview(
+        resource,
+        current.resource,
+        maskedEmail,
+        current.maskedEmail,
+      );
+    };
+    if (resource.temporaryUnavailable)
+      return { text: vehicleUnavailable, beforeReply };
     return {
       text:
         "驗證完成。請確認借用 " +
@@ -1074,7 +1326,7 @@ export class Bookings {
           ? "\n待同工審核，通知信箱：" + (maskedEmail ?? "尚未設定")
           : "\n目前可免審核。"),
       actions: [{ label: "確認送出", data: "booking:confirm:" + id }],
-      beforeReply: check,
+      beforeReply,
     };
   }
   private async authorize(

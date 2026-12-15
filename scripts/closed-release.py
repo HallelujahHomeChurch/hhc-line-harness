@@ -257,8 +257,8 @@ def verify(actual, expected):
 # Source e0efc00d00b2d7c515750ad4326b954c8eec5069, attested by release 46952102180.
 BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
 
-# Source bbf388bc97f82f0d48585f87d5cd5bb551b3689f, attested by release 48839519372 attempt 2.
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:4ff7979dbcd84a4b4f3e4f42972392a53d9993a059bd3c91ad85c1355fb8e881'
+# Source 95f1daff40480919e616135d31703c4204c2abb7, attested by release 49140425932 attempt 2.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:4654a84ccbc1493998101039c1e71ef3e03c59b6bf0a3e6601cc887cf9e8cbb7'
 
 def verify_failed_candidate(actual, revisions, image, secrets, serving):
     # Only the same workflow attempt's retained publish output and the pinned prior image
