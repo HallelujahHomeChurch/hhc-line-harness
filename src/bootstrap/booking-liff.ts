@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Store } from "../persistence/store.ts";
 import {
   BookingClient,
+  currentBookingReceipt,
   bookingPurpose,
   resourceKey,
   bookingInputTime,
@@ -191,9 +192,14 @@ export class BookingLiff {
               { ...change.parse(input), ...expected },
               key,
             );
-    const owner = await this.client.status(actor, result.resourceKey);
+    const { owner, row } = await currentBookingReceipt(
+      this.client,
+      actor,
+      expected,
+      result,
+    );
     await fence(owner);
-    return result;
+    return row;
   }
 }
 export function bookingLiffRoutes(

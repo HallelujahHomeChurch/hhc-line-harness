@@ -7,6 +7,7 @@ import type { BookingQuestion, BookingIntent } from "../agent/booking.ts";
 import {
   bookingInputTime,
   bookingPurpose,
+  currentBookingReceipt,
   type BookingClient,
   type BookingRequest,
   type BookingResult,
@@ -91,7 +92,7 @@ const handoffLabels = {
   not_due: "",
   return_unconfirmed: "還車待確認，請補登",
   returned: "已還車",
-  confirmed_by_staff: "同工已確認還車",
+  confirmed_by_staff: "同工已確認交接",
   issue: "已回報異常",
   resolved: "異常已處理",
 } as const;
@@ -107,12 +108,16 @@ function ownerStatus(r: BookingResult) {
   }
   if (r.reviewDeadline)
     status += "（審核期限 " + formatTime(r.reviewDeadline) + "）";
-  const handoff = r.handoffState && handoffLabels[r.handoffState];
+  const handoff =
+    r.handoffState === "return_unconfirmed" && r.canReturn === false
+      ? "還車待確認"
+      : r.handoffState && handoffLabels[r.handoffState];
   return handoff ? status + "，" + handoff : status;
 }
 
 function returnLink(rows: BookingResult[], url?: string) {
-  return url && rows.some((r) => r.handoffState === "return_unconfirmed")
+  return url &&
+    rows.some((r) => r.canReturn ?? r.handoffState === "return_unconfirmed")
     ? "\n請到「我的申請」確認還車。\n" + url
     : "";
 }
@@ -288,6 +293,8 @@ export class Bookings {
         beforeReply: authorize,
       };
     };
+    // A failed visibility check must not discard a key that may already have committed.
+    let submitting = false;
     try {
       if (kind === "booking-confirm") {
         if (!payload.id || !uuid.test(payload.id))
@@ -356,35 +363,33 @@ export class Bookings {
               current,
             );
         }
-        const reservation =
+        submitting = true;
+        const receipt =
           "action" in input
             ? await client.change!(input.action, actor, input, payload.id)
             : await client.request(actor, input, payload.id);
-        const response: Reply = privateReply
-          ? {
-              text:
-                ownerStatus(reservation) +
-                "：" +
-                period(reservation.startsAt, reservation.endsAt) +
-                "（台灣時間）。" +
-                returnLink([reservation], this.ports.vehicleHistoryUrl),
-            }
-          : await continuation("已收到這次操作。請在本人私訊查看預約結果。", {
-              actorUserId: input.expectedActorUserId,
-              bindingGeneration: input.expectedBindingGeneration,
-            });
-        response.beforeReply = async () => {
-          await authorize();
-          const live = await client.status(actor, input.resourceKey, {
-            reservationId: reservation.id,
+        submitting = false;
+        await authorize();
+        const { row: reservation } = await currentBookingReceipt(
+          client,
+          actor,
+          input,
+          receipt,
+        );
+        if (!privateReply)
+          return continuation("已收到這次操作。請在本人私訊查看預約結果。", {
+            actorUserId: input.expectedActorUserId,
+            bindingGeneration: input.expectedBindingGeneration,
           });
-          if (
-            live.actorUserId !== input.expectedActorUserId ||
-            live.bindingGeneration !== input.expectedBindingGeneration
-          )
-            throw Error("booking_binding_changed");
+        return {
+          text:
+            ownerStatus(reservation) +
+            "：" +
+            period(reservation.startsAt, reservation.endsAt) +
+            "（台灣時間）。" +
+            returnLink([reservation], this.ports.vehicleHistoryUrl),
+          beforeReply: authorize,
         };
-        return response;
       }
       const allowed = this.groups[group.id]!;
       // Older queued private questions have no trusted reference instant.
@@ -739,7 +744,8 @@ export class Bookings {
                       c.version === r.version &&
                       c.reviewOutcome === r.reviewOutcome &&
                       c.reviewDeadline === r.reviewDeadline &&
-                      c.handoffState === r.handoffState,
+                      c.handoffState === r.handoffState &&
+                      c.canReturn === r.canReturn,
                   ),
               )
             )
@@ -845,9 +851,23 @@ export class Bookings {
       if (intent.action === "resources" || !resource) {
         if (!privateReply && intent.action !== "resources")
           return continuePrivately();
-        const names = resources
-          .map((r) => r.name + (r.temporaryUnavailable ? "（暫不可借）" : ""))
-          .join("、");
+        // Leave room for the group continuation. With up to 40 names,
+        // 50 code points each fit even when every character is a surrogate pair.
+        const catalog = (compact: boolean) =>
+          resources
+            .map((r) => {
+              const chars = [...r.name];
+              const name =
+                compact && chars.length > 50
+                  ? chars.slice(0, 36).join("") +
+                    "…" +
+                    chars.slice(-14).join("")
+                  : r.name;
+              return name + (r.temporaryUnavailable ? "（暫不可借）" : "");
+            })
+            .join("、");
+        const full = catalog(false);
+        const names = full.length > 4800 ? catalog(true) : full;
         const text =
           (privateReply ? "目前可查詢：" : "本群可公開查詢：") +
           names +
@@ -1020,7 +1040,7 @@ export class Bookings {
     } catch (e) {
       if (
         e instanceof DependencyError &&
-        kind === "booking-confirm" &&
+        submitting &&
         payload.id &&
         [409, 412].includes(e.status)
       ) {
@@ -1037,7 +1057,10 @@ export class Bookings {
         return { text: vehicleUnavailable, beforeReply: authorize };
       if (e instanceof DependencyError && !privateReply && origin) {
         const message =
-          kind === "booking-confirm" && (!e.status || e.status >= 500)
+          kind === "booking-confirm" &&
+          (!e.status ||
+            e.status >= 500 ||
+            (!submitting && [409, 412].includes(e.status)))
             ? "暫時無法確認送件結果。請用原確認按鈕重試，或到本人私訊查詢。"
             : "請在本帳號私訊確認預約資訊。首次使用請先輸入「綁定」，再使用以下指令。";
         return continuation(message, undefined, !!payload.query);

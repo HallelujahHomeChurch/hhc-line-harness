@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ServiceClient } from "./http.ts";
+import { DependencyError, ServiceClient } from "./http.ts";
 
 const publicErrors = new Map<string, number>([
   ["nonmember_limit_reached", 409],
@@ -71,6 +71,7 @@ const result = interval.extend({
       actions.filter((a) => a === "cancel" || a === "reschedule"),
     )
     .optional(),
+  canReturn: z.boolean().optional(),
   handoffState: z
     .enum([
       "not_due",
@@ -173,11 +174,9 @@ export class BookingClient {
   }
   async request(actor: string, input: BookingRequest, key: string) {
     const r = result.parse(await this.call("requests", actor, input, key));
-    if (
-      r.resourceKey !== input.resourceKey ||
-      Date.parse(r.startsAt) !== Date.parse(input.startsAt) ||
-      Date.parse(r.endsAt) !== Date.parse(input.endsAt)
-    )
+    // A replay may refer to a reservation that has since moved. Both channels
+    // resolve the current owner projection by immutable ID before showing it.
+    if (r.resourceKey !== input.resourceKey)
       throw Error("invalid_operations_response");
     return r;
   }
@@ -273,4 +272,32 @@ export class BookingClient {
       throw Error("invalid_operations_response");
     return projection;
   }
+}
+
+export async function currentBookingReceipt(
+  client: Pick<BookingClient, "status">,
+  actor: string,
+  expected: Pick<
+    BookingRequest,
+    "expectedActorUserId" | "expectedBindingGeneration"
+  >,
+  receipt: BookingResult,
+) {
+  const owner = await client.status(actor, receipt.resourceKey, {
+    reservationId: receipt.id,
+  });
+  if (
+    owner.actorUserId !== expected.expectedActorUserId ||
+    owner.bindingGeneration !== expected.expectedBindingGeneration
+  )
+    throw new DependencyError(403);
+  const row = owner.reservations[0];
+  if (
+    owner.reservations.length !== 1 ||
+    !row ||
+    row.id !== receipt.id ||
+    row.resourceKey !== receipt.resourceKey
+  )
+    throw new DependencyError(503);
+  return { owner, row };
 }

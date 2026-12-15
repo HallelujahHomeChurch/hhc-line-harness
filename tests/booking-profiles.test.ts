@@ -73,6 +73,7 @@ for (const liffEnabled of [true, false])
         const mode = bookingKind === "vehicle" ? "automatic" : "manual";
         const challengeId = randomUUID(),
           replayKey = randomUUID(),
+          rescheduledKey = randomUUID(),
           proof = "p".repeat(43),
           maskedEmail = "te***@example.invalid";
         let inspectGroupCatalogue = false,
@@ -143,6 +144,8 @@ for (const liffEnabled of [true, false])
         let fleetFixture: "busy" | "failed" | "free" | undefined;
         let many = false;
         let outcome: Record<string, unknown> = {};
+        let afterWrite: Record<string, unknown> | undefined;
+        let missingReceipt = false;
         let held = false;
         let windowHeld = false;
         let failure: { status: number; error: string } | undefined;
@@ -242,8 +245,8 @@ for (const liffEnabled of [true, false])
               ...identity,
               resources: [{ key: resourceKey, name: resourceName }],
               reservations: data.reservationId
-                ? data.reservationId === id
-                  ? [receipt]
+                ? data.reservationId === id && !missingReceipt
+                  ? [{ ...receipt, ...afterWrite }]
                   : []
                 : many && !data.cursor
                   ? recentIds.map((number) => ({
@@ -303,9 +306,8 @@ for (const liffEnabled of [true, false])
           }
           if (u.pathname.endsWith("/requests")) {
             if (data.purpose === "x".repeat(601)) {
-              if (
-                new Headers(init?.headers).get("idempotency-key") === replayKey
-              )
+              const key = new Headers(init?.headers).get("idempotency-key");
+              if (key === replayKey || key === rescheduledKey)
                 return Response.json(receipt);
               return Response.json(
                 { error: "invalid_request" },
@@ -562,6 +564,26 @@ for (const liffEnabled of [true, false])
           assert.deepEqual(replay.json().availableActions, []);
           outcome = {};
           status = "approved";
+          // Same key and original request after an approved reschedule. A cancellation
+          // can then land between the write response and the exact owner lookup.
+          const original = {
+            ...legacy,
+            startsAt: "2026-12-01T01:00:00Z",
+            endsAt: "2026-12-01T02:00:00Z",
+          };
+          const retry = () =>
+            liff("requests", original, "mine", bookingKind, rescheduledKey);
+          const moved = await retry();
+          assert.equal(moved.statusCode, 200);
+          assert.equal(moved.json().startsAt, startsAt);
+          afterWrite = { status: "cancelled", version: 4 };
+          const cancelled = await retry();
+          assert.equal(cancelled.json().status, "cancelled");
+          assert.equal(cancelled.json().version, 4);
+          missingReceipt = true;
+          assert.equal((await retry()).statusCode, 503);
+          missingReceipt = false;
+          afterWrite = undefined;
           assert.equal(
             (await liff("requests", legacy, "mine", bookingKind, randomUUID()))
               .statusCode,
@@ -631,7 +653,7 @@ for (const liffEnabled of [true, false])
           for (const [handoffState, label] of [
             ["return_unconfirmed", "補登"],
             ["returned", "已還車"],
-            ["confirmed_by_staff", "同工已確認"],
+            ["confirmed_by_staff", "同工已確認交接"],
             ["issue", "異常"],
             ["resolved", "已處理"],
           ] as const) {
@@ -653,7 +675,16 @@ for (const liffEnabled of [true, false])
             assert.equal(booking.handoffState, "resolved");
             assert.deepEqual(booking.availableActions, []);
             assert.equal(booking.issueNotes, undefined);
+            for (const canReturn of [true, false, undefined]) {
+              outcome = { canReturn };
+              const row = (await liff("status", {})).json().reservations[0];
+              assert.equal(row.canReturn, canReturn);
+            }
           }
+          outcome = { handoffState: "return_unconfirmed", canReturn: false };
+          await ask("我的預約");
+          assert.match(outputs.at(-1)!.text, /還車待確認/);
+          assert.doesNotMatch(outputs.at(-1)!.text, /補登|reservations/);
         }
         outcome = {};
         many = true;
@@ -999,9 +1030,23 @@ for (const liffEnabled of [true, false])
           outputs.at(-1)!.quickReply!.items[0]!.action.data!;
         await event("group", confirm(restrictedConfirm));
         assert.equal(created, 1);
+        afterWrite =
+          bookingKind === "vehicle"
+            ? { status: "cancelled", version: 5 }
+            : {
+                status: "requested",
+                reviewOutcome: "expired",
+                availableActions: [],
+              };
         await event("user", confirm(restrictedConfirm));
         assert.equal(created, 2);
         assert.match(outputs.at(-1)!.text, /台灣時間/);
+        assert.match(
+          outputs.at(-1)!.text,
+          bookingKind === "vehicle" ? /已取消/ : /已到期/,
+        );
+        assert.doesNotMatch(outputs.at(-1)!.text, /預約成立|待審核/);
+        afterWrite = undefined;
         if (bookingKind === "vehicle") {
           await ask("預約");
           const blocked = outputs.at(-1)!.quickReply!.items[0]!.action.data!;

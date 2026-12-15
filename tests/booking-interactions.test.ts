@@ -70,6 +70,15 @@ test(
     const records = new Map<string, BookingRequest>();
     let partialBusy = false;
     let held = false;
+    let windowDenied = false;
+    let longList = false;
+    const fleet = Array.from({ length: 40 }, (_, index) => ({
+      ...resources[0]!,
+      key: "fleet-" + index,
+      name: "車輛" + index + "🚙".repeat(190) + "末" + index,
+      temporaryUnavailable: true,
+    }));
+    const allowed = ["van", "room"];
     let writes = 0;
     let onlyVehiclesEligible = false;
     const result = (key: string, x: BookingRequest) => ({
@@ -90,16 +99,17 @@ test(
     };
     const bookings = new Bookings(
       store,
-      { [group]: ["van", "room"] },
+      { [group]: allowed },
       {
         interpret: async (q) => {
-          assert.ok(q.resources.every((r) => ["van", "room"].includes(r.key)));
+          assert.ok(q.resources.every((r) => allowed.includes(r.key)));
           return intent;
         },
         member: async () => currentMember,
         client: {
           resources: async () => {
             if (paused) throw new DependencyError(428);
+            if (longList) return { ...current(), resources: fleet };
             return {
               ...current(),
               resources: onlyVehiclesEligible
@@ -110,24 +120,28 @@ test(
                   })),
             };
           },
-          availability: async () => ({
-            groupVisible: true,
-            ...current(),
-            busyIntervals: partialBusy
-              ? [
-                  {
-                    startsAt: "2026-12-02T08:30:00Z",
-                    endsAt: "2026-12-02T09:00:00Z",
-                  },
-                  {
-                    startsAt: "2026-12-02T08:20:00Z",
-                    endsAt: "2026-12-02T08:45:00Z",
-                  },
-                ]
-              : busy
-                ? [{ startsAt: intent.from!, endsAt: intent.to! }]
-                : [],
-          }),
+          availability: async () => {
+            if (windowDenied)
+              throw new DependencyError(409, "vehicle_unavailable");
+            return {
+              groupVisible: true,
+              ...current(),
+              busyIntervals: partialBusy
+                ? [
+                    {
+                      startsAt: "2026-12-02T08:30:00Z",
+                      endsAt: "2026-12-02T09:00:00Z",
+                    },
+                    {
+                      startsAt: "2026-12-02T08:20:00Z",
+                      endsAt: "2026-12-02T08:45:00Z",
+                    },
+                  ]
+                : busy || held
+                  ? [{ startsAt: intent.from!, endsAt: intent.to! }]
+                  : [],
+            };
+          },
           request: async (id, x, key) => {
             writes++;
             assert.equal(id, actor);
@@ -142,7 +156,7 @@ test(
             if (rebindAfterWrite) generation++;
             return result(key, records.get(key)!);
           },
-          status: async (id, key) => {
+          status: async (id, key, lookup) => {
             assert.equal(id, actor);
             const selected = typeof key === "string" ? [key] : key;
             return {
@@ -151,7 +165,11 @@ test(
                 .filter((r) => selected.includes(r.key))
                 .map(({ key, name }) => ({ key, name })),
               reservations: [...records]
-                .filter(([, x]) => selected.includes(x.resourceKey))
+                .filter(
+                  ([i, x]) =>
+                    selected.includes(x.resourceKey) &&
+                    (!lookup?.reservationId || i === lookup.reservationId),
+                )
                 .map(([i, x]) => result(i, x)),
             };
           },
@@ -285,6 +303,12 @@ test(
     assert.equal(sent.length, n);
     // A later hold must not prevent Operations from replaying a committed receipt.
     held = true;
+    windowDenied = true;
+    await dispatch({ type: "postback", postback: van });
+    assert.equal(writes, 1, "no public confirmation without visibility");
+    assert.match(sent.at(-1)!.text, /重試/);
+    assert.doesNotMatch(sent.at(-1)!.text, /還車|歸還|補登|暫不可借|預約成立/);
+    windowDenied = false;
     await dispatch({ type: "postback", postback: van });
     assert.equal(records.size, 1);
     assert.equal(writes, 2);
@@ -295,6 +319,25 @@ test(
     assert.doesNotMatch(sent.at(-1)!.text, /還車|歸還|補登|探訪|異常/);
     assert.equal(sent.at(-1)!.actions?.[0]?.data, undefined);
     held = false;
+    await t.test(
+      "group catalogue fits 40 long Unicode names and holds plus private continuation",
+      async () => {
+        const previous = intent;
+        allowed.splice(0, allowed.length, ...fleet.map((car) => car.key));
+        longList = true;
+        intent = { ...intent, action: "resources", resource: null };
+        await dispatch();
+        intent = previous;
+        longList = false;
+        allowed.splice(0, allowed.length, "van", "room");
+        const answer = sent.at(-1)!.text;
+        assert.ok(answer.length <= 5000);
+        assert.equal(answer.match(/暫不可借/g)?.length, 40);
+        assert.match(answer, /車輛39.*末39/);
+        assert.match(answer, /預約 [0-9a-f-]{36} 繼續/);
+        assert.equal(Buffer.from(answer).toString(), answer);
+      },
+    );
     intent = { ...intent, resource: "room" };
     await dispatch();
     assert.match(sent.at(-1)!.text, /私下確認/);
