@@ -69,10 +69,12 @@ test(
       rebindAfterWrite = false;
     const records = new Map<string, BookingRequest>();
     let partialBusy = false;
+    let held = false;
     let writes = 0;
     let onlyVehiclesEligible = false;
     const result = (key: string, x: BookingRequest) => ({
       id: key,
+      handoffState: "return_unconfirmed" as const,
       resourceKey: x.resourceKey,
       startsAt: x.startsAt,
       endsAt: x.endsAt,
@@ -102,7 +104,10 @@ test(
               ...current(),
               resources: onlyVehiclesEligible
                 ? resources.filter((r) => r.key === "van")
-                : resources,
+                : resources.map((r) => ({
+                    ...r,
+                    temporaryUnavailable: held && r.key === "van",
+                  })),
             };
           },
           availability: async () => ({
@@ -274,11 +279,22 @@ test(
     const delivery = randomUUID();
     await dispatch({ type: "postback", postback: van }, delivery);
     assert.match(sent.at(-1)!.text, /已收到這次操作/);
+    assert.doesNotMatch(sent.at(-1)!.text, /還車|歸還|補登|return_unconfirmed/);
     const n = sent.length;
     await dispatch({ type: "postback", postback: van }, delivery);
     assert.equal(sent.length, n);
+    // A later hold must not prevent Operations from replaying a committed receipt.
+    held = true;
     await dispatch({ type: "postback", postback: van });
     assert.equal(records.size, 1);
+    assert.equal(writes, 2);
+    assert.match(sent.at(-1)!.text, /已收到這次操作/);
+    assert.doesNotMatch(sent.at(-1)!.text, /還車|歸還|補登|return_unconfirmed/);
+    await dispatch();
+    assert.match(sent.at(-1)!.text, /暫不可借/);
+    assert.doesNotMatch(sent.at(-1)!.text, /還車|歸還|補登|探訪|異常/);
+    assert.equal(sent.at(-1)!.actions?.[0]?.data, undefined);
+    held = false;
     intent = { ...intent, resource: "room" };
     await dispatch();
     assert.match(sent.at(-1)!.text, /私下確認/);

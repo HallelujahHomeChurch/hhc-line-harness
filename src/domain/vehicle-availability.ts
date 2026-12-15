@@ -1,3 +1,4 @@
+import { DependencyError } from "../providers/http.ts";
 import type { BookingClient, BookingResource } from "../providers/booking.ts";
 
 // Date.parse normalizes timezone offsets but truncates PostgreSQL microseconds.
@@ -28,17 +29,23 @@ export async function availableVehicles(
 ) {
   const free: BookingResource[] = [];
   let incomplete = false;
-  for (let index = 0; index < vehicles.length; index += 4) {
+  const candidates = vehicles.filter((car) => !car.temporaryUnavailable);
+  for (let index = 0; index < candidates.length; index += 4) {
     if (!mayStartBatch()) {
       incomplete = true;
       break;
     }
-    const batch = vehicles.slice(index, index + 4);
+    const batch = candidates.slice(index, index + 4);
     const windows = await Promise.allSettled(
       batch.map((car) => client.availability(actor, car.key, from, to)),
     );
     for (const [i, result] of windows.entries()) {
       if (result.status === "rejected") {
+        if (
+          result.reason instanceof DependencyError &&
+          result.reason.publicCode === "vehicle_unavailable"
+        )
+          continue;
         incomplete = true;
         continue;
       }
@@ -49,6 +56,7 @@ export async function availableVehicles(
       ) {
         throw Error("booking_binding_changed");
       }
+      if (window.temporaryUnavailable) continue;
       if (
         window.busyIntervals.some(
           (slot) => compareInstants(slot.endsAt, slot.startsAt) <= 0,

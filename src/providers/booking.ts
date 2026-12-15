@@ -5,6 +5,7 @@ const publicErrors = new Map<string, number>([
   ["nonmember_limit_reached", 409],
   ["policy_changed", 409],
   ["resource_time_conflict", 409],
+  ["vehicle_unavailable", 409],
   ["reservation_start_elapsed", 409],
   ["version_mismatch", 412],
   ["verified_review_contact_required", 428],
@@ -44,8 +45,10 @@ const identity = z.object({
   bindingGeneration: z.number().int().positive().safe(),
 });
 const groupVisible = z.boolean().optional();
+const temporaryUnavailable = z.boolean().optional();
 const resource = z.object({
   groupVisible,
+  temporaryUnavailable,
   key: resourceKey,
   name: z
     .string()
@@ -60,10 +63,29 @@ const result = interval.extend({
   groupVisible,
   version: z.number().int().positive().optional(),
   pendingReschedule: interval.nullish(),
+  reviewDeadline: time.optional(),
+  reviewOutcome: z.enum(["pending", "expired", "change_expired"]).optional(),
+  availableActions: z
+    .array(z.string())
+    .transform((actions) =>
+      actions.filter((a) => a === "cancel" || a === "reschedule"),
+    )
+    .optional(),
+  handoffState: z
+    .enum([
+      "not_due",
+      "return_unconfirmed",
+      "returned",
+      "confirmed_by_staff",
+      "issue",
+      "resolved",
+    ])
+    .optional(),
   id: z.uuid(),
   resourceKey,
   status: z.enum(["requested", "approved", "rejected", "cancelled"]),
 });
+export type BookingResult = z.infer<typeof result>;
 export type BookingProfile = "vehicle" | "venue";
 export type BookingChange = {
   resourceKey: string;
@@ -140,7 +162,11 @@ export class BookingClient {
   }
   async availability(actor: string, key: string, from: string, to: string) {
     return identity
-      .extend({ groupVisible, busyIntervals: z.array(interval).max(2000) })
+      .extend({
+        groupVisible,
+        temporaryUnavailable,
+        busyIntervals: z.array(interval).max(2000),
+      })
       .parse(
         await this.call("availability", actor, { resourceKey: key, from, to }),
       );

@@ -139,6 +139,7 @@ export class BookingLiff {
       await fence(result);
       return {
         busyIntervals: result.busyIntervals,
+        temporaryUnavailable: result.temporaryUnavailable,
         maskedEmail: result.maskedEmail,
       };
     }
