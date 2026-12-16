@@ -16,6 +16,7 @@ export function createServer(options: {
   vehicleProof?: VehicleProof;
   searchAccess?: SearchAccess;
   management?: { service: Management; token: string };
+  helperBookingLiff?: BookingLiff;
   bookingChannels?: {
     profile: "vehicle" | "venue";
     standby?: boolean;
@@ -290,6 +291,8 @@ export function createServer(options: {
         .header("Retry-After", "60")
         .send({ ok: false, error: "intake_not_enabled" });
     });
+  if (options.helperBookingLiff)
+    bookingLiffRoutes(app, "vehicle", options.helperBookingLiff);
   for (const channel of options.bookingChannels ?? [])
     if (!channel.standby && channel.liff)
       bookingLiffRoutes(app, channel.profile, channel.liff);

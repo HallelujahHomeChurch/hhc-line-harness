@@ -1,3 +1,5 @@
+import { BookingLiff } from "../src/bootstrap/booking-liff.ts";
+import type { BookingClient } from "../src/providers/booking.ts";
 import { DependencyError } from "../src/providers/http.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -20,6 +22,20 @@ const config = { group, resource: "van", previousChannel: "12345" };
 test("helper group is one explicit scope with no vehicle webhook or overlapping accounts", () => {
   const env = { HELPER_VEHICLE_CONFIG: JSON.stringify(config) };
   assert.deepEqual(loadHelperVehicle(env, []), config);
+  const valid = {
+    ...env,
+    LINE_LOGIN_CHANNEL_ID: "900",
+    LINE_LIFF_ID: "900-oldapp",
+    HELPER_VEHICLE_LIFF_ID: "900-booking",
+  };
+  assert.equal(loadHelperVehicle(valid, [])?.liffId, "900-booking");
+  for (const bad of ["900-oldapp", "901-wrong", "900-", ""])
+    assert.throws(() =>
+      loadHelperVehicle({ ...valid, HELPER_VEHICLE_LIFF_ID: bad }, []),
+    );
+  assert.throws(() =>
+    loadHelperVehicle({ ...valid, HELPER_VEHICLE_CONFIG: undefined }, []),
+  );
   for (const other of [
     { ...config, group: "other" },
     { ...config, previousChannel: channel },
@@ -192,6 +208,68 @@ test(
     );
     assert.equal(await click("search:list:" + randomUUID()), false);
     assert.equal(reads, 0);
+    const oldContexts = await pool.query("SELECT 1 FROM booking_contexts");
+    assert.equal(oldContexts.rowCount, 0);
+    bookings.ports.liffId = "900-booking";
+    const open = async (text: string) => {
+      assert.equal(await ask(text), true);
+      const answer = answers.at(-1)!;
+      assert.ok(!answer.text.includes(owner) && !answer.text.includes(actor));
+      const url = new URL(answer.actions![0]!.uri!);
+      assert.equal(
+        url.origin + url.pathname,
+        "https://liff.line.me/900-booking",
+      );
+      return url.searchParams.get("context")!;
+    };
+    const ctx = await open("小哈 預約行事曆");
+    const portal = new BookingLiff(
+      store,
+      assigned,
+      bookings.ports.client as BookingClient,
+      async (value) => value,
+      async () => member,
+      async () => "https://account.invalid/line/bind#token=fixture",
+      "https://booking.invalid",
+      true,
+    );
+    const call = (
+      verb: "resources" | "bind" | "status",
+      user = actor,
+      id = ctx,
+    ) => portal.call(verb, user, id, {});
+    await assert.rejects(call("resources", other));
+    await assert.rejects(call("bind"));
+    assert.ok("resources" in (await call("resources")));
+    await assert.rejects(
+      portal.call("availability", actor, ctx, {
+        resourceKey: "other",
+        from: start,
+        to: end,
+      }),
+    );
+    enabled = false;
+    await assert.rejects(call("status"));
+    enabled = true;
+    member = false;
+    await assert.rejects(call("resources"));
+    member = true;
+    gen++;
+    await assert.rejects(call("status"));
+    const saved = bookings.ports.client.resources;
+    bookings.ports.client.resources = async () => {
+      throw new DependencyError(403);
+    };
+    const unbound = await open("小哈 我的預約");
+    await assert.rejects(call("bind", other, unbound));
+    assert.ok("bindingUrl" in (await call("bind", actor, unbound)));
+    bookings.ports.client.resources = saved;
+    await call("resources", actor, unbound);
+    await assert.rejects(call("bind", actor, unbound));
+    await pool.query("UPDATE booking_contexts SET expires_at=$1", [now]);
+    await assert.rejects(call("resources", actor, unbound));
+    await pool.query("DELETE FROM booking_contexts");
+    assert.equal(writes, 0);
     for (const missing of ["name", "time", "future"]) {
       selected = missing === "name" ? null : "van";
       from =
@@ -358,4 +436,31 @@ test("group confirmation is a durable postback, not a link or a text command", a
   await assert.rejects(
     client.reply("test", "preview", [{ ...a, data: "manage:pause" }]),
   );
+});
+
+test("helper calendar retains its own link in a durable card and rejects foreign destinations", async () => {
+  let sent: any;
+  const client = new LineClient("fixture", async (_, init) => {
+    sent = JSON.parse(String(init?.body));
+    return Response.json({});
+  });
+  const uri = "https://liff.line.me/900-booking?context=" + randomUUID();
+  for (const history of [false, true]) {
+    const a = {
+      label: history ? "查看我的預約" : "開啟預約行事曆",
+      uri: uri + (history ? "&view=history" : ""),
+      bookingPortal: true as const,
+    };
+    await client.reply("fixture", "test", [a]);
+    assert.deepEqual(sent.messages[1].contents.footer.contents[0].action, {
+      type: "uri",
+      uri: a.uri,
+      label: a.label,
+    });
+    await assert.rejects(
+      client.reply("fixture", "test", [
+        { ...a, uri: "https://invalid.example/" },
+      ]),
+    );
+  }
 });

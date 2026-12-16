@@ -62,6 +62,7 @@ type Action = keyof typeof inputs;
 type Identity = { actorUserId: string; bindingGeneration: number };
 export class BookingLiff {
   readonly publicOrigin: string;
+  readonly helperVehicle: boolean;
   readonly store: Store;
   readonly groups: Record<string, string[]>;
   readonly client: BookingClient;
@@ -76,7 +77,11 @@ export class BookingLiff {
     member: (group: string, actor: string) => Promise<boolean>,
     binding: (actor: string) => Promise<string>,
     publicOrigin: string,
+    helperVehicle = false,
   ) {
+    this.helperVehicle = helperVehicle;
+    if (helperVehicle && client.profile !== "vehicle")
+      throw Error("invalid_helper_profile");
     this.publicOrigin = publicOrigin;
     this.store = store;
     this.groups = groups;
@@ -110,7 +115,11 @@ export class BookingLiff {
       !keys.includes(input.resourceKey)
     )
       throw new DependencyError(403);
-    if (action === "bind") return { bindingUrl: await this.binding(actor) };
+    if (action === "bind") {
+      if (this.helperVehicle && ctx.actor_user_id)
+        throw new DependencyError(403);
+      return { bindingUrl: await this.binding(actor) };
+    }
     const fence = async (current: Identity) => {
       const row = await this.store.pool.query(
         `UPDATE booking_contexts b SET actor_user_id=$2,binding_generation=$3 FROM groups g,runtime_state r WHERE b.id=$1 AND g.id=b.group_id AND g.state='active' AND g.revision=b.group_revision AND r.mode='open' AND r.generation=b.runtime_generation AND (b.actor_user_id IS NULL OR (b.actor_user_id=$2 AND b.binding_generation=$3)) AND b.expires_at>$4 AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=b.source_key)`,
@@ -124,9 +133,33 @@ export class BookingLiff {
       if (!row.rowCount || !(await this.member(ctx.line_group_id, actor)))
         throw new DependencyError(403);
     };
+    // Scope is independent of the ordinary public catalogue. Recheck it for
+    // every helper request, even private history reads and changes.
+    const scoped = this.helperVehicle
+      ? await this.client.resources(actor, keys).catch((e: unknown) => {
+          if (
+            action === "resources" &&
+            !ctx.actor_user_id &&
+            e instanceof DependencyError &&
+            e.status === 403
+          )
+            throw new DependencyError(403, "booking_link_required");
+          throw e;
+        })
+      : undefined;
+    if (scoped) {
+      if (
+        keys.length !== 1 ||
+        scoped.resources.length !== 1 ||
+        scoped.resources[0]?.key !== keys[0] ||
+        scoped.resources[0]?.vehicleGroupVisible !== true
+      )
+        throw new DependencyError(403);
+      await fence(scoped);
+    }
     if (action === "resources") {
-      const result = await this.client.resources(actor, keys);
-      await fence(result);
+      const result = scoped ?? (await this.client.resources(actor, keys));
+      if (!scoped) await fence(result);
       return { resources: result.resources, maskedEmail: result.maskedEmail };
     }
     if (action === "availability") {
@@ -137,6 +170,8 @@ export class BookingLiff {
         r.from,
         r.to,
       );
+      if (scoped && result.vehicleGroupVisible !== true)
+        throw new DependencyError(403);
       await fence(result);
       return {
         busyIntervals: result.busyIntervals,

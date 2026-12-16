@@ -46,6 +46,7 @@ async function main() {
           management: runtime.management,
           intake: runtime.intake,
           bookingChannels: runtime.bookingChannels,
+          helperBookingLiff: runtime.helperBookingLiff,
           sourceAccess: runtime.sourceAccess,
           content: runtime.content,
           searchAccess: runtime.searchAccess,

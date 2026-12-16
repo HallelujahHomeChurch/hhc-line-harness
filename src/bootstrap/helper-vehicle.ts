@@ -14,11 +14,21 @@ const scope = z
     previousChannel: z.string().regex(/^\d{1,32}$/),
   })
   .strict();
-export type HelperVehicle = z.infer<typeof scope>;
+export type HelperVehicle = z.infer<typeof scope> & { liffId?: string };
 export function loadHelperVehicle(
   env: NodeJS.ProcessEnv,
   profiles: BookingProfileConfig[],
-) {
+): HelperVehicle | undefined {
+  const liffId = env.HELPER_VEHICLE_LIFF_ID;
+  if (
+    liffId !== undefined &&
+    (!env.HELPER_VEHICLE_CONFIG ||
+      !/^[0-9]{1,32}-[a-zA-Z0-9]{4,32}$/.test(liffId) ||
+      liffId.split("-")[0] !== env.LINE_LOGIN_CHANNEL_ID ||
+      liffId === env.LINE_LIFF_ID ||
+      profiles.some((p) => p.liffId === liffId))
+  )
+    throw Error("invalid_helper_booking_liff");
   if (env.HELPER_VEHICLE_CONFIG === undefined) return;
   const setting = scope.parse(JSON.parse(env.HELPER_VEHICLE_CONFIG));
   if (
@@ -33,7 +43,7 @@ export function loadHelperVehicle(
     )
   )
     throw Error("overlapping_vehicle_scope");
-  return setting;
+  return liffId ? { ...setting, liffId } : setting;
 }
 export function vehicleDigest(channel: string, setting: HelperVehicle) {
   return createHash("sha256")

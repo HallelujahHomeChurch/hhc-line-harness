@@ -5,8 +5,65 @@ export interface ReplyReceipt {
 export type ReplyAction = (
   | { label: string; data: string; uri?: never }
   | { label: string; uri: string; data?: never }
-) & { setupCard?: true; vehicleCard?: true; vehicleConfirm?: true };
+) & {
+  setupCard?: true;
+  vehicleCard?: true;
+  vehicleConfirm?: true;
+  bookingPortal?: true;
+};
 
+function bookingPortal(actions: ReplyAction[]) {
+  const a = actions[0];
+  if (
+    actions.length !== 1 ||
+    !a?.bookingPortal ||
+    a.setupCard ||
+    a.vehicleConfirm ||
+    a.vehicleCard ||
+    a.data !== undefined ||
+    !a.uri ||
+    !/^https:\/\/liff\.line\.me\/\d{1,32}-[A-Za-z0-9]{4,32}\?context=[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}(?:&view=history)?$/.test(
+      a.uri,
+    ) ||
+    a.label !==
+      (a.uri.endsWith("&view=history") ? "查看我的預約" : "開啟預約行事曆")
+  )
+    throw Error("invalid_reply");
+  return {
+    type: "flex",
+    altText: "福音車預約・請用手機開啟本人入口",
+    contents: {
+      type: "bubble",
+      body: {
+        type: "box",
+        layout: "vertical",
+        spacing: "md",
+        contents: [
+          { type: "text", text: "福音車預約", weight: "bold", size: "lg" },
+          {
+            type: "text",
+            text: "僅限發起人使用，30 分鐘內有效。",
+            wrap: true,
+            color: "#53645D",
+            size: "sm",
+          },
+        ],
+      },
+      footer: {
+        type: "box",
+        layout: "vertical",
+        contents: [
+          {
+            type: "button",
+            style: "primary",
+            color: "#176553",
+            action: { type: "uri", label: a.label, uri: a.uri },
+          },
+        ],
+      },
+    },
+  };
+}
 function vehicleConfirmation(actions: ReplyAction[], text: string) {
   const a = actions[0];
   if (
@@ -207,13 +264,15 @@ export class LineClient {
     actions?: ReplyAction[],
     options?: { quoteToken?: string },
   ): Promise<ReplyReceipt> {
-    const card = actions?.some((a) => a.vehicleConfirm)
-      ? vehicleConfirmation(actions, text)
-      : actions?.some((a) => a.vehicleCard)
-        ? vehicleMessage(actions, this.vehicleBase)
-        : actions?.some((a) => a.setupCard)
-          ? setupMessage(actions, this.adminOrigin)
-          : undefined;
+    const card = actions?.some((a) => a.bookingPortal)
+      ? bookingPortal(actions)
+      : actions?.some((a) => a.vehicleConfirm)
+        ? vehicleConfirmation(actions, text)
+        : actions?.some((a) => a.vehicleCard)
+          ? vehicleMessage(actions, this.vehicleBase)
+          : actions?.some((a) => a.setupCard)
+            ? setupMessage(actions, this.adminOrigin)
+            : undefined;
     if (
       !token ||
       token.length > 512 ||

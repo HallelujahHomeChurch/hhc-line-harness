@@ -68,6 +68,9 @@ def render(stage, image, secrets, serving=None):
         group, = former['groups']
         serving['HELPER_VEHICLE_CONFIG'] = json.dumps(dict(group=group, resource=former['groups'][group][0],
                                                        previousChannel=former['channelId']),separators=(',',':'))
+        liff = os.environ.get('HELPER_VEHICLE_LIFF_ID','')
+        if liff and image != PRE_VEHICLE_LIFF_IMAGE:
+            serving['HELPER_VEHICLE_LIFF_ID'] = liff
     if serving is not None and 'GROUP_TURNS_GROUP_IDS' in serving:
         groups = serving['GROUP_TURNS_GROUP_IDS'].split(',') if serving['GROUP_TURNS_GROUP_IDS'] else []
         if len(groups) > 20 or len(groups) != len(set(groups)) or any(not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', g) for g in groups):
@@ -277,10 +280,11 @@ def verify(actual, expected):
 # Source e0efc00d00b2d7c515750ad4326b954c8eec5069, attested by release 46952102180.
 BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
 
-# Source 4146d348b570ebcdbf2b4131f05e3d479f1b904a, attested by release 49729447420 attempt 1.
+# Source 520343022dceeb555e3c8394d73015885c58783a, attested by release 49737173593 attempt 1.
 # Only the immutable pre-transfer API uses the former credentials.
 PRE_TRANSFER_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:f7d6418d257d327a047c50fe8149c7b59177da67c0254085ba74600c8966b17b'
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:f7d6418d257d327a047c50fe8149c7b59177da67c0254085ba74600c8966b17b'
+PRE_VEHICLE_LIFF_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:0b9f081fa48a08a8c64ff40718a386b7add2da2da61d853f858655ede2b51c09'
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:0b9f081fa48a08a8c64ff40718a386b7add2da2da61d853f858655ede2b51c09'
 
 # The deployed API already serves the scoped pilot. Both prior and candidate
 # writers must match the exact same reviewed identities and group policy.
@@ -288,6 +292,10 @@ def require_vehicle_scope(serving, application_only):
     approval = os.environ.get('VEHICLE_PILOT_SHA256', '')
     keys = {k for k in serving or {} if k.startswith('BOOKING_')}
     helper = os.environ.get('HELPER_VEHICLE_SHA256','')
+    liff = os.environ.get('HELPER_VEHICLE_LIFF_ID','')
+    if liff and (not helper or not serving or liff == serving.get('LINE_LIFF_ID') or
+                 not re.fullmatch(re.escape(serving.get('LINE_LOGIN_CHANNEL_ID','')) + r'-[A-Za-z0-9]{4,32}',liff)):
+        raise ValueError('invalid vehicle LIFF deployment')
     if helper and not approval:
         raise ValueError('helper transfer requires confirmed prior pilot')
     if not keys and not approval:
