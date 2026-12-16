@@ -1,4 +1,4 @@
-import { VehicleProof, serveProof } from "./bootstrap/vehicle-proof.ts";
+import { openVehicleProof } from "./bootstrap/vehicle-proof.ts";
 import { Retention } from "./domain/retention.ts";
 import { Operations, BudgetAlerts } from "./operations.ts";
 import pg from "pg";
@@ -34,13 +34,13 @@ async function main() {
       throw new Error("runtime_initialization_failed");
     }
   }
-  const vehicleProof = runtime?.bookingChannels.some(
+  const local = runtime?.bookingChannels.some(
     (c) => c.profile === "vehicle" && c.standby,
   )
-    ? new VehicleProof()
+    ? await openVehicleProof()
     : undefined;
   const app = createServer({
-    vehicleProof,
+    vehicleProof: local?.proof,
     ...(runtime
       ? {
           management: runtime.management,
@@ -57,8 +57,7 @@ async function main() {
       else await pool.query("SELECT 1");
     },
   });
-  if (vehicleProof) {
-    const local = await serveProof(vehicleProof);
+  if (local) {
     app.addHook("onClose", async () => {
       await local.close();
     });

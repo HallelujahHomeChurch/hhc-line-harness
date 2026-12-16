@@ -110,3 +110,15 @@ export function controlProof(path: string, verb: string) {
     client.end(verb);
   });
 }
+
+// Operator support is optional even on a standby replica.
+export async function openVehicleProof(listen = serveProof) {
+  try {
+    const proof = new VehicleProof();
+    const local = await listen(proof);
+    return { proof, close: local.close };
+  } catch {
+    process.stderr.write("vehicle_proof_unavailable\n");
+    return undefined;
+  }
+}

@@ -6,6 +6,7 @@ import {
   VehicleProof,
   controlProof,
   serveProof,
+  openVehicleProof,
 } from "../src/bootstrap/vehicle-proof.ts";
 test("only an armed vehicle standby accepts a fresh exact signed group proof, never booking intake", async (t) => {
   let now = Date.now();
@@ -94,4 +95,60 @@ test("local control socket arms and clears without exposing a network endpoint",
   assert.equal(await controlProof(local.path, "read"), "pending");
   assert.equal(await controlProof(local.path, "clear"), "idle");
   assert.equal(await controlProof(local.path, "read"), "idle");
+});
+
+test("a failed standby socket leaves the helper healthy and verification disabled", async (t) => {
+  const local = await openVehicleProof(async () => {
+    throw Error("unavailable");
+  });
+  assert.equal(local, undefined);
+  const app = createServer({
+    checkDatabase: async () => {},
+    channelSecret: "helper",
+    vehicleProof: local,
+    bookingChannels: [
+      {
+        profile: "vehicle",
+        secret: "vehicle",
+        standby: true,
+        intake: {
+          botId: "U" + "b".repeat(32),
+          ingest: async () => {
+            assert.fail();
+          },
+        },
+      },
+    ],
+  });
+  t.after(() => app.close());
+  assert.equal(
+    (await app.inject({ method: "GET", url: "/readyz" })).statusCode,
+    200,
+  );
+  for (const [url, key, events, expected] of [
+    ["/api/line/webhook", "helper", [], 200],
+    [
+      "/api/line/webhook/booking-vehicle",
+      "vehicle",
+      [{ type: "message" }],
+      403,
+    ],
+  ] as const) {
+    const payload = JSON.stringify({
+      events,
+      destination: "U" + "b".repeat(32),
+    });
+    const response = await app.inject({
+      method: "POST",
+      url,
+      payload,
+      headers: {
+        "content-type": "application/json",
+        "x-line-signature": createHmac("sha256", key)
+          .update(payload)
+          .digest("base64"),
+      },
+    });
+    assert.equal(response.statusCode, expected);
+  }
 });
