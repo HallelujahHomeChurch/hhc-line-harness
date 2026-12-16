@@ -384,7 +384,7 @@ export class Interactions {
           `interaction:${row.id}`,
         ),
       ) as {
-        shortcut?: "multiple" | "missing";
+        shortcut?: "multiple" | "missing" | "invalid";
         messageId?: string;
         turnRequest?: TurnRequest;
         quoteToken?: string;
@@ -441,11 +441,13 @@ export class Interactions {
         const command =
           this.ports.bookingProfile === "vehicle" ? "福音車預約" : "場地預約";
         text =
-          payload.shortcut === "multiple"
-            ? "有多筆查詢。請回原群組點對應按鈕，或在指令後加上該筆的 R 開頭代碼，再填借車需求。"
-            : payload.shortcut === "missing"
-              ? "找不到可接續的查詢。請由發起人在 30 分鐘內使用，或回原群組重新查詢。"
-              : `請在指定群組輸入「${command}」加上資源、日期與起訖時間，再依提示操作。需要連結教會帳號時，請在這裡輸入「綁定」。`;
+          payload.shortcut === "invalid"
+            ? "代碼格式不符。請使用原群組按鈕，或輸入完整代碼（R- 加上八碼）。"
+            : payload.shortcut === "multiple"
+              ? "有多筆查詢。請回原群組點對應按鈕，或在指令後加上該筆的 R- 開頭代碼，再填借車需求。"
+              : payload.shortcut === "missing"
+                ? "找不到可接續的查詢。請由發起人在 30 分鐘內使用，或回原群組重新查詢。"
+                : `請在指定群組輸入「${command}」加上資源、日期與起訖時間，再依提示操作。需要連結教會帳號時，請在這裡輸入「綁定」。`;
       } else if (
         row.kind === "booking-query" ||
         row.kind === "booking-confirm"

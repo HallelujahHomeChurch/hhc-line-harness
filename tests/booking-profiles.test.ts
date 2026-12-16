@@ -577,7 +577,7 @@ for (const liffEnabled of [true, false])
           const command = decodeURIComponent(link.slice(base.length));
           const id = command.match(/^預約 ([a-f0-9-]{36}) 繼續$/)![1]!;
           assert.equal(link, base + encodeURIComponent(command));
-          assert.ok(response.text.includes("R" + id.slice(0, 8)));
+          assert.ok(response.text.includes("R-" + id.slice(0, 8)));
           return id;
         };
         const confirm = (data: string) => ({
@@ -692,16 +692,29 @@ for (const liffEnabled of [true, false])
               );
               assert.equal(await event("user", text(mobile)), true);
               assert.match(outputs.at(-1)!.text, /預約成立/);
-              const short = "R" + first.slice(0, 8);
+              const short = "R-" + first.slice(0, 8);
               assert.equal(
                 await event("user", text("預約 " + first + " 繼續"), other),
                 false,
               );
               const calls = operationsCalls;
+              assert.equal(
+                await event("user", text("我要預約 R-123 探訪")),
+                true,
+              );
+              assert.match(outputs.at(-1)!.text, /代碼格式/);
               await event("user", text("繼續預約 " + short), other);
               assert.equal(operationsCalls, calls);
               assert.equal(await event("user", text("繼續預約")), true);
               assert.match(outputs.at(-1)!.text, /預約成立/);
+              assert.equal(
+                await event(
+                  "user",
+                  text("我要預約 RAV4 明早十點到十一點 探訪"),
+                ),
+                true,
+              );
+              assert.match(lastModelInput, /RAV4/);
               const previous = intent;
               try {
                 intent = {
@@ -1546,7 +1559,7 @@ for (const liffEnabled of [true, false])
           await event(
             "user",
             text(
-              "我要預約 R" +
+              "我要預約 R-" +
                 resume.slice(0, 8) +
                 " 福音車明早十點到十一點，用途探訪",
             ),

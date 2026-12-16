@@ -17,19 +17,19 @@ import { Interactions } from "../domain/interactions.ts";
 import { Store, type IntakeGroup } from "../persistence/store.ts";
 import { ReplyTokenCipher } from "../reply/token.ts";
 function privateShortcut(input: string) {
-  const resume = input.match(/^繼續預約(?:\s+R([a-f0-9]{8}))?$/i);
+  const resume = input.match(/^繼續預約(?:\s+R-([a-f0-9]{8}))?$/i);
   if (resume) return { ref: resume[1]?.toLowerCase(), question: undefined };
-  const scoped = input.match(/^(我要預約|預約)\s+R([a-f0-9]{8})\s+([\s\S]+)$/i);
+  const scoped = input.match(
+    /^(我要預約|預約)\s+R-([a-f0-9]{8})\s+([\s\S]+)$/i,
+  );
   if (scoped)
     return {
       ref: scoped[2]!.toLowerCase(),
       question: scoped[1] === "我要預約" ? "我要預約 " + scoped[3] : scoped[3]!,
     };
-  if (
-    input.startsWith("我要預約") &&
-    input.length > 4 &&
-    !/^我要預約\s*R/i.test(input)
-  )
+  if (/^(?:繼續預約|我要預約|預約)\s*R-/i.test(input))
+    return { invalid: true as const };
+  if (input.startsWith("我要預約") && input.length > 4)
     return { ref: undefined, question: input };
 }
 export function createBookingChannel(
@@ -277,6 +277,13 @@ export function createBookingChannel(
           }
           let request = match ? { id: match[1]!, query: match[2]! } : undefined;
           if (shortcut) {
+            if (shortcut.invalid) {
+              await interactions.record(c, e, undefined, {
+                kind: "booking-help",
+                payload: { shortcut: "invalid" },
+              });
+              return;
+            }
             // A short reference is a selector only. Never guess which of
             // several requests the sender intended. Reuse all checks below.
             const rows = (

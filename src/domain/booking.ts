@@ -374,7 +374,7 @@ export class Bookings {
             (button
               ? "點下方按鈕，在私訊送出預填訊息。電腦版可"
               : "請在 30 分鐘內") +
-            "私訊「繼續預約」。多筆時請加上 R" +
+            "私訊「繼續預約」。多筆時請加上 R-" +
             context.id.slice(0, 8) +
             "。",
           actions: button ? [button] : undefined,
@@ -1011,7 +1011,7 @@ export class Bookings {
         const { from, to } = intent;
         if (!payload.contextId) throw Error("booking_context_unavailable");
         const follow = this.ports.vehicleAction
-          ? "預約 R" + payload.contextId.slice(0, 8) + " "
+          ? "預約 R-" + payload.contextId.slice(0, 8) + " "
           : "預約 " + payload.contextId + " ";
         if (
           !from ||
@@ -1176,7 +1176,7 @@ export class Bookings {
             (privateReply && this.ports.vehicleAction && payload.contextId
               ? "\n如要借車，請直接在這裡輸入「我要預約 " +
                 resource.name +
-                " 日期、起訖時間、用途」。多筆時在「我要預約」後加上 R" +
+                " 日期、起訖時間、用途」。多筆時在「我要預約」後加上 R-" +
                 payload.contextId.slice(0, 8) +
                 "。"
               : ""),
