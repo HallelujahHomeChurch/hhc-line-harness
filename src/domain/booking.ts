@@ -78,6 +78,7 @@ type BookingRow = InteractionFence & {
   published_at: Date;
 };
 type Reply = {
+  vehiclePrompt?: boolean;
   text: string;
   actions?: ReplyAction[];
   beforeReply?: () => Promise<unknown>;
@@ -314,6 +315,7 @@ export class Bookings {
     payload: {
       query?: string;
       queryPublishedAt?: string;
+      vehicleTurn?: { parentId: string };
       id?: string;
       contextId?: string;
       pageCursor?: string;
@@ -794,6 +796,14 @@ export class Bookings {
       const visible = (r: BookingResource) =>
         allowed.includes(r.key) && (privateReply || visibleToGroup(r));
       const resources = list.resources.filter(visible);
+      if (
+        payload.vehicleTurn &&
+        (!inGroup ||
+          resources.length !== 1 ||
+          resources[0]?.kind !== "vehicle" ||
+          allowed.length !== 1)
+      )
+        throw Error("booking_forbidden");
       if (!privateReply && !resources.length) return continuePrivately();
       const fresh = async () => {
         await authorize();
@@ -859,19 +869,33 @@ export class Bookings {
         );
         return { ...response, text: message + "\n" + response.text };
       };
-      const prompt = async (parsed: { parts: VehicleParts; ask: string }) => {
+      const prompt = async (parsed: {
+        parts: VehicleParts;
+        ask: string;
+        needsTime?: boolean;
+      }) => {
         if (!single || !origin) throw Error("booking_forbidden");
         if (priorSources.length >= 3)
           return { text: guidance, beforeReply: authorize };
         await authorize();
         await askVehicle(this.store, row, group, list, origin, {
           parts: parsed.parts,
+          needsTime: parsed.needsTime,
           resource: single.key,
           sources: [...priorSources, origin],
         });
         if (parsed.parts.action === "reschedule")
-          return ownerLink(parsed.ask + "也可直接在本人頁面選擇借單改期。");
-        return { text: parsed.ask, beforeReply: authorize };
+          return {
+            ...(await ownerLink(
+              parsed.ask + "也可直接在本人頁面選擇借單改期。",
+            )),
+            vehiclePrompt: true,
+          };
+        return {
+          text: parsed.ask,
+          beforeReply: authorize,
+          vehiclePrompt: true,
+        };
       };
       let spoken: BookingIntent | undefined;
       if (single && origin) {
@@ -879,8 +903,17 @@ export class Bookings {
           return ownerLink("請在本人頁面查看借單，或選取要改期的借單。");
         const replyOnly = followUp(payload.query);
         const previous = replyOnly
-          ? await resumeVehicle(this.store, row, group, list, single.key)
+          ? await resumeVehicle(
+              this.store,
+              row,
+              group,
+              list,
+              single.key,
+              payload.vehicleTurn?.parentId,
+            )
           : undefined;
+        if (payload.vehicleTurn && !previous)
+          throw Error("booking_context_unavailable");
         if (replyOnly && !previous)
           return {
             text: "這次追問已失效，請重新告訴小哈借車日期和時間。",
@@ -895,7 +928,7 @@ export class Bookings {
         );
 
         if (parsed?.parts && parsed.ask) return prompt(parsed);
-        if (parsed && "action" in parsed)
+        if (parsed && "action" in parsed && parsed.action)
           spoken = {
             action: parsed.action,
             resource: single.key,
@@ -904,6 +937,8 @@ export class Bookings {
             purpose: parsed.purpose ?? null,
           };
       }
+      if (payload.vehicleTurn && !spoken)
+        throw Error("booking_context_unavailable");
       const intent: BookingIntent =
         spoken ??
         (payload.pageCursor || exactHistory
@@ -1546,6 +1581,7 @@ export class Bookings {
         beforeReply: checkWindow,
       };
     } catch (e) {
+      if (payload.vehicleTurn) throw e;
       if (
         e instanceof DependencyError &&
         phase === "submitting" &&

@@ -1,3 +1,4 @@
+import { vehicleAnswer, rememberPrompt } from "./vehicle-dialog.ts";
 import {
   bookingInteraction,
   bookingResultUnknown,
@@ -154,9 +155,18 @@ export class Interactions {
         return;
       if (!this.ports.bookings?.groups[group.id]) return;
       const action = bookingInteraction(event, this.ports.bookingProfile);
-      if (!action) return;
-      kind = action.kind;
-      payload = action.payload;
+      if (action) {
+        kind = action.kind;
+        payload = action.payload;
+      } else if (
+        this.ports.bookings.ports.helperVehicle &&
+        group.booking_only
+      ) {
+        const answer = await vehicleAnswer(this.store, c, event, group);
+        if (!answer) return;
+        kind = "booking-query";
+        payload = answer;
+      } else return;
     } else if (event.type === "accountLink" && event.accountLink) {
       kind = "binding";
       payload = event.accountLink;
@@ -400,6 +410,7 @@ export class Interactions {
         shortcut?: "multiple" | "missing" | "invalid";
         messageId?: string;
         turnRequest?: TurnRequest;
+        vehicleTurn?: { parentId: string };
         quoteToken?: string;
         edit?: { kind: "description"; text: string } | { kind: "delete" };
         query?: string;
@@ -413,11 +424,13 @@ export class Interactions {
         result?: "ok" | "failed";
       };
       mayReply =
-        !payload.turnRequest || payload.turnRequest.mode === "explicit";
+        !payload.vehicleTurn &&
+        (!payload.turnRequest || payload.turnRequest.mode === "explicit");
       let publicTurn: PublicTurnDraft | undefined;
       let beforeReply: (() => Promise<unknown>) | undefined;
       let text: string | undefined;
       let send = this.ports.send;
+      let promptIds: string[] | undefined;
       // Only persist the prompt. Add the one-time URL after reserve has
       // checked the interaction lease and consumed this private reply.
       const prepareBinding = async (prompt: string) => {
@@ -468,6 +481,12 @@ export class Interactions {
         const bookings = this.ports.bookings;
         if (!bookings) throw Error("booking_disabled");
         const response = await bookings.reply(row, row.kind, payload);
+        if (response.vehiclePrompt)
+          send = async (...args) => {
+            const receipt = await this.ports.send(...args);
+            promptIds = receipt?.messageIds;
+            return receipt;
+          };
         text = response.text;
         actions = response.actions;
         beforeReply = response.beforeReply;
@@ -996,7 +1015,14 @@ export class Interactions {
           quoteToken: payload.quoteToken,
         });
         await beforeReply?.();
-        await this.deliveries.deliver(row.delivery_id, send);
+        const outcome = await this.deliveries.deliver(row.delivery_id, send);
+        if (outcome === "delivered" && promptIds) {
+          // Receipt correlation is optional. Failure can only disable quoting,
+          // never turn a successful LINE send into another reply.
+          await rememberPrompt(this.store, row.id, promptIds).catch(
+            () => undefined,
+          );
+        }
       } else if (row.delivery_id)
         await this.store.pool.query(
           "UPDATE deliveries SET state='cancelled',token_ciphertext=NULL,body=NULL,actions=NULL,turn_ciphertext=NULL,quote_token_ciphertext=NULL WHERE id=$1 AND state='pending'",

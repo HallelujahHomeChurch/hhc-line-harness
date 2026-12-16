@@ -146,12 +146,15 @@ test(
         }),
       },
     });
+    let receipt = randomUUID();
     const answers: { text: string; actions?: ReplyAction[] }[] = [];
     const interactions = new Interactions(store, undefined, {
       bookings,
       adminOrigin: "https://admin.invalid",
       send: async (_, text, actions) => {
         answers.push({ text, actions });
+        receipt = randomUUID();
+        return { messageIds: [receipt] };
       },
       binding: async () => {
         throw Error("unexpected");
@@ -379,14 +382,101 @@ test(
       }),
       false,
     );
-    assert.equal(await ask("上午11點到下午2點"), false);
+    const bare = "上午11點到下午2點";
+    const reply = (
+      text: string,
+      extra: Partial<NonNullable<LineEvent["message"]>> = {},
+      actorId = actor,
+    ) =>
+      event({
+        actorId,
+        message: {
+          id: randomUUID(),
+          type: "text",
+          text,
+          mentionsBot: false,
+          ...extra,
+        },
+      });
+    const before = answers.length;
+    const initialReads = reads;
+    for (const msg of [
+      "午餐吃什麼？",
+      "上午11點到下午2點一起吃飯",
+      "下午2點見",
+      "週日",
+      "搜尋週報",
+      "好",
+      "確認送出",
+      "驗證碼 123456",
+      "@阿明 上午11點到下午2點",
+    ])
+      assert.equal(await ask(msg), false);
+    assert.equal(await reply(bare, {}, other), false);
+    assert.equal(await reply(bare, { quotedMessageId: receipt }, other), false);
+    assert.equal(await reply(bare, { quotedMessageId: randomUUID() }), false);
+    assert.equal(await reply(bare, { mentionsOthers: true }, other), false);
     assert.equal(await ask("小哈，今晚一起吃飯嗎"), false);
-    assert.equal(await ask(follow), true);
+    assert.equal(answers.length, before);
+    assert.equal(reads, initialReads);
+    assert.equal(await ask(bare), true);
     assert.match(answers.at(-1)!.text, /12\/5.*11:00.*14:00/);
     const withdrawn = confirm();
     await event({ type: "unsend", unsentMessageId: firstMessage });
     await click(withdrawn);
     assert.equal(writes, 0);
+    assert.equal(await ask(bare), false);
+    await ask(question);
+    const staleReceipt = receipt;
+    await ask(question);
+    assert.equal(await reply(bare, { quotedMessageId: staleReceipt }), false);
+    assert.equal(await reply(bare, { quotedMessageId: receipt }), true);
+    assert.ok(confirm());
+    for (const ending of [
+      "不用了",
+      "先不用了",
+      "謝謝你，先不用了！",
+      "不用了 謝謝",
+      "不用了，謝謝",
+      "謝謝，不用了",
+      "小哈，不用了",
+      "小哈，先這樣，謝謝",
+      "@小哈 不用了",
+    ]) {
+      await ask(question);
+      const was = answers.length;
+      await reply(
+        ending,
+        ending.startsWith("@")
+          ? { mentionsBot: true, botMentionRanges: [{ start: 0, end: 3 }] }
+          : {},
+      );
+      assert.equal(await ask(bare), false, ending);
+      assert.equal(answers.length, was);
+    }
+    for (const invalid of ["3點到5點", "下午3點到上午11點"]) {
+      await ask("小哈，借車" + invalid);
+      assert.match(answers.at(-1)!.text, /起訖時間/);
+      assert.equal(await ask(bare), true);
+      assert.match(answers.at(-1)!.text, /哪一天/);
+      assert.equal(await ask("週六"), true);
+      assert.ok(confirm());
+    }
+    await ask(question);
+    assert.equal(await reply(bare, { mentionsOthers: true }), false);
+    assert.equal(await ask(bare), false);
+    await ask(question);
+    gen++;
+    const count = answers.length;
+    await ask(bare);
+    assert.equal(answers.length, count);
+    await ask("小哈 幫我預約週六上午11點");
+    assert.equal(await ask("那改下午三點還車呢？"), true);
+    assert.match(answers.at(-1)!.text, /11:00.*15:00/);
+    await ask("小哈 幫我預約上午11點到下午2點");
+    assert.equal(await ask("下午兩點"), false);
+    assert.equal(await ask("這個週六"), true);
+    assert.ok(confirm());
     await ask(question);
     await ask("小哈 3點到5點");
     assert.match(answers.at(-1)!.text, /上午.*下午/);
@@ -403,6 +493,7 @@ test(
     assert.match(answers.at(-1)!.text, /12\/2.*09:00.*12:00/);
     await ask(question);
     now = new Date(now.getTime() + 301000);
+    assert.equal(await ask(bare), false);
     assert.equal(await ask(follow), false);
     await ask("小哈 我之前有預約嗎");
     assert.ok(answers.at(-1)!.actions?.[0]?.uri?.endsWith("&view=history"));
