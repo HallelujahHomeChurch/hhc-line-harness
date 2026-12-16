@@ -210,6 +210,11 @@ test(
     assert.equal(reads, 0);
     const oldContexts = await pool.query("SELECT 1 FROM booking_contexts");
     assert.equal(oldContexts.rowCount, 0);
+    let bound = true,
+      lookups = 0,
+      bindingCalls = 0;
+    const isBound = async () => bound;
+    bookings.ports.isBound = isBound;
     bookings.ports.liffId = "900-booking";
     const open = async (text: string) => {
       assert.equal(await ask(text), true);
@@ -223,15 +228,25 @@ test(
       return url.searchParams.get("context")!;
     };
     const ctx = await open("小哈 預約行事曆");
+    let expireDuringLookup = "";
     const portal = new BookingLiff(
       store,
       assigned,
       bookings.ports.client as BookingClient,
       async (value) => value,
-      async () => member,
-      async () => "https://account.invalid/line/bind#token=fixture",
+      async () => {
+        if (++lookups === 2 && expireDuringLookup)
+          await pool.query("DELETE FROM booking_contexts WHERE id=$1", [
+            expireDuringLookup,
+          ]);
+        return member;
+      },
+      async () => {
+        bindingCalls++;
+        return "https://account.invalid/line/bind#token=fixture";
+      },
       "https://booking.invalid",
-      true,
+      { isBound },
     );
     const call = (
       verb: "resources" | "bind" | "status",
@@ -256,11 +271,47 @@ test(
     member = true;
     gen++;
     await assert.rejects(call("status"));
+    expireDuringLookup = await open("小哈 預約行事曆");
+    lookups = 0;
+    await assert.rejects(
+      portal.call(
+        "requests",
+        actor,
+        expireDuringLookup,
+        {
+          resourceKey: "van",
+          startsAt: start,
+          endsAt: end,
+          expectedApprovalMode: "automatic",
+          purpose: "教會用車",
+        },
+        randomUUID(),
+      ),
+      { status: 403 },
+    );
+    assert.equal(lookups, 2);
+    assert.equal(writes, 0);
+    expireDuringLookup = "";
     const saved = bookings.ports.client.resources;
     bookings.ports.client.resources = async () => {
       throw new DependencyError(403);
     };
+    await ask("小哈 我的預約");
+    assert.equal(answers.at(-1)?.actions, undefined);
+    bound = false;
     const unbound = await open("小哈 我的預約");
+    await assert.rejects(call("resources", actor, unbound), {
+      status: 403,
+      publicCode: "booking_link_required",
+    });
+    bound = true;
+    await assert.rejects(call("resources", actor, unbound), {
+      status: 403,
+      publicCode: undefined,
+    });
+    await assert.rejects(call("bind", actor, unbound), { status: 403 });
+    assert.equal(bindingCalls, 0);
+    bound = false;
     await assert.rejects(call("bind", other, unbound));
     assert.ok("bindingUrl" in (await call("bind", actor, unbound)));
     bookings.ports.client.resources = saved;

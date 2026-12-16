@@ -250,6 +250,7 @@ type Ports = {
   > &
     Partial<Pick<BookingClient, "profile" | "change" | "emailChallenge">>;
   liffId?: string;
+  isBound?: (actor: string) => Promise<boolean>;
   vehicleHistoryUrl?: string;
   vehicleAction?: (context: string, resume: boolean) => Promise<ReplyAction>;
   member: (group: string, actor: string) => Promise<boolean>;
@@ -711,6 +712,7 @@ export class Bookings {
         return { text: "請用 1000 字以內說明資源、用途和時段。" };
       const calendar =
         inGroup &&
+        this.ports.helperVehicle &&
         !!this.ports.liffId &&
         /^(?:(?:小哈|福音車預約)[，,、\s]+)?(?:開啟)?(?:預約行事曆|預約月曆|預約|我的預約|借車)[。.!！?？]*$/u.test(
           payload.query.trim().replace(/^[，,、]\s*/u, ""),
@@ -737,7 +739,11 @@ export class Bookings {
       } catch (e) {
         if (!(e instanceof DependencyError) || ![403, 428].includes(e.status))
           throw e;
-        if (calendar && e.status === 403)
+        if (
+          calendar &&
+          e.status === 403 &&
+          (await this.ports.isBound?.(actor)) === false
+        )
           return continuation("", undefined, false, false, true);
         if (inGroup) throw e;
         eligibilityError = e;

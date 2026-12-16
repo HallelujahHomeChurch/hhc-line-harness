@@ -160,8 +160,12 @@ export function createRuntime(
   const scope = config.booking?.helperVehicle;
   const groups: Record<string, string[]> = {};
   const identity = new LineIdentity(config.lineLoginChannelId, fetcher);
-  const binding = async (id: string) =>
-    account.binding(id, await line.bindingDetails(id, config.botId));
+  const isBound = async (id: string) => (await account.authority(id)).bound;
+  const binding = async (id: string, guard?: () => Promise<void>) => {
+    const details = await line.bindingDetails(id, config.botId);
+    await guard?.();
+    return account.binding(id, details);
+  };
   let helperBookingLiff: BookingLiff | undefined;
   let bookings: Bookings | undefined;
   if (scope && models && config.booking) {
@@ -185,11 +189,12 @@ export function createRuntime(
         member,
         binding,
         origins.booking,
-        true,
+        { isBound },
       );
     bookings = new Bookings(store, groups, {
       helperVehicle: true,
       liffId: scope.liffId,
+      isBound,
       vehicleHistoryUrl: origins.booking + "/reservations",
       client,
       member,
