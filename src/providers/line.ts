@@ -5,8 +5,58 @@ export interface ReplyReceipt {
 export type ReplyAction = (
   | { label: string; data: string; uri?: never }
   | { label: string; uri: string; data?: never }
-) & { setupCard?: true; vehicleCard?: true };
+) & { setupCard?: true; vehicleCard?: true; vehicleConfirm?: true };
 
+function vehicleConfirmation(actions: ReplyAction[], text: string) {
+  const a = actions[0];
+  if (
+    actions.length !== 1 ||
+    !a?.vehicleConfirm ||
+    a.setupCard ||
+    a.vehicleCard ||
+    a.uri !== undefined ||
+    !["確認送出", "重試送件"].includes(a.label) ||
+    !a.data ||
+    !/^booking:confirm:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(
+      a.data,
+    )
+  )
+    throw Error("invalid_reply");
+  return {
+    type: "flex",
+    altText: "用車確認・僅限原發起人操作",
+    contents: {
+      type: "bubble",
+      body: {
+        type: "box",
+        layout: "vertical",
+        spacing: "md",
+        contents: [
+          { type: "text", text, wrap: true },
+          {
+            type: "text",
+            size: "sm",
+            color: "#53645D",
+            wrap: true,
+            text: "僅限發起人操作，預覽後 10 分鐘內有效。",
+          },
+        ],
+      },
+      footer: {
+        type: "box",
+        layout: "vertical",
+        contents: [
+          {
+            type: "button",
+            style: "primary",
+            color: "#176553",
+            action: { type: "postback", label: a.label, data: a.data },
+          },
+        ],
+      },
+    },
+  };
+}
 function vehicleMessage(actions: ReplyAction[], base?: string) {
   const a = actions[0];
   if (
@@ -157,11 +207,13 @@ export class LineClient {
     actions?: ReplyAction[],
     options?: { quoteToken?: string },
   ): Promise<ReplyReceipt> {
-    const card = actions?.some((a) => a.vehicleCard)
-      ? vehicleMessage(actions, this.vehicleBase)
-      : actions?.some((a) => a.setupCard)
-        ? setupMessage(actions, this.adminOrigin)
-        : undefined;
+    const card = actions?.some((a) => a.vehicleConfirm)
+      ? vehicleConfirmation(actions, text)
+      : actions?.some((a) => a.vehicleCard)
+        ? vehicleMessage(actions, this.vehicleBase)
+        : actions?.some((a) => a.setupCard)
+          ? setupMessage(actions, this.adminOrigin)
+          : undefined;
     if (
       !token ||
       token.length > 512 ||

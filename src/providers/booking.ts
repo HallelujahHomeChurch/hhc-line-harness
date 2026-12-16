@@ -48,6 +48,7 @@ const groupVisible = z.boolean().optional();
 const temporaryUnavailable = z.boolean().optional();
 const resource = z.object({
   groupVisible,
+  vehicleGroupVisible: groupVisible,
   temporaryUnavailable,
   key: resourceKey,
   name: z
@@ -109,15 +110,29 @@ export type BookingRequest = z.infer<typeof interval> & {
 
 export class BookingClient {
   readonly http: ServiceClient;
+  private readonly scoped?: ServiceClient;
   readonly profile: BookingProfile;
   constructor(
     origin: string,
     token: string,
     profile: BookingProfile,
     fetcher: typeof fetch = fetch,
+    vehicleScope?: string,
   ) {
     if (!/^[0-9a-f]{64}$/.test(token)) throw Error("invalid_operations_token");
     this.profile = profile;
+    if (vehicleScope !== undefined) {
+      if (profile !== "vehicle" || !/^[0-9a-f]{64}$/.test(vehicleScope))
+        throw Error("invalid_vehicle_scope");
+      this.scoped = new ServiceClient(
+        origin,
+        {
+          "X-HHC-Operations-Token": token,
+          "X-Booking-Group-Scope": vehicleScope,
+        },
+        fetcher,
+      );
+    }
     this.http = new ServiceClient(
       origin,
       { "X-HHC-Operations-Token": token },
@@ -140,7 +155,11 @@ export class BookingClient {
   ) {
     if (!/^U[0-9a-f]{32}$/.test(lineUserId))
       throw Error("invalid_line_identity");
-    return this.http.json(
+    const client =
+      this.scoped && (action === "resources" || action === "availability")
+        ? this.scoped
+        : this.http;
+    return client.json(
       "/priv/operations/line-booking/" + action,
       "POST",
       { ...payload, lineUserId, profile: this.profile },
@@ -165,6 +184,7 @@ export class BookingClient {
     return identity
       .extend({
         groupVisible,
+        vehicleGroupVisible: groupVisible,
         temporaryUnavailable,
         busyIntervals: z.array(interval).max(2000),
       })

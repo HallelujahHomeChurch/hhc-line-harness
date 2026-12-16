@@ -60,6 +60,14 @@ def render(stage, image, secrets, serving=None):
             raise ValueError('invalid booking scope')
         groups_used.update(groups)
         booking.append(profile)
+    transfer = stage == 'api' and image != APPLICATION_BASE_IMAGE and os.environ.get('HELPER_VEHICLE_SHA256')
+    if transfer:
+        require_vehicle_scope(serving, True)
+        serving = dict(serving)
+        former = json.loads(serving.pop('BOOKING_VEHICLE_CONFIG'))
+        group, = former['groups']
+        serving['HELPER_VEHICLE_CONFIG'] = json.dumps(dict(group=group, resource=former['groups'][group][0],
+                                                       previousChannel=former['channelId']),separators=(',',':'))
     if serving is not None and 'GROUP_TURNS_GROUP_IDS' in serving:
         groups = serving['GROUP_TURNS_GROUP_IDS'].split(',') if serving['GROUP_TURNS_GROUP_IDS'] else []
         if len(groups) > 20 or len(groups) != len(set(groups)) or any(not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', g) for g in groups):
@@ -81,6 +89,11 @@ def render(stage, image, secrets, serving=None):
     if booking and stage == 'api':
         bindings['OPERATIONS_BOOKING_TOKEN'] = 'operations-booking-token'
         for profile in booking:
+            if transfer and profile == 'vehicle':
+                # ACA shares the app secret catalogue with the draining baseline.
+                # Neither credential is bound into the helper revision.
+                keys += ['booking-vehicle-channel-secret','booking-vehicle-access-token']
+                continue
             for slot in ['channel-secret','access-token']:
                 bindings['BOOKING_' + profile.upper() + '_' + slot.upper().replace('-','_')] = 'booking-' + profile + '-' + slot
     if stage == 'worker':
@@ -264,14 +277,17 @@ def verify(actual, expected):
 # Source e0efc00d00b2d7c515750ad4326b954c8eec5069, attested by release 46952102180.
 BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
 
-# Source fea7a1a975f2ccec6157d92eb65948274210c93b, attested by release 49718767837 attempt 1.
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:f163abdc362c72ae4e1782fbee0e01b0bef540655e17201e3c174d0b383e59fb'
+# Source 4146d348b570ebcdbf2b4131f05e3d479f1b904a, attested by release 49729447420 attempt 1.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:f7d6418d257d327a047c50fe8149c7b59177da67c0254085ba74600c8966b17b'
 
 # The deployed API already serves the scoped pilot. Both prior and candidate
 # writers must match the exact same reviewed identities and group policy.
 def require_vehicle_scope(serving, application_only):
     approval = os.environ.get('VEHICLE_PILOT_SHA256', '')
     keys = {k for k in serving or {} if k.startswith('BOOKING_')}
+    helper = os.environ.get('HELPER_VEHICLE_SHA256','')
+    if helper and not approval:
+        raise ValueError('helper transfer requires confirmed prior pilot')
     if not keys and not approval:
         return
     if not application_only or keys != {'BOOKING_VEHICLE_CONFIG'}:
@@ -290,6 +306,14 @@ def require_vehicle_scope(serving, application_only):
             raw != json.dumps(profile,separators=(',',':')) or
             hashlib.sha256(raw.encode()).hexdigest() != approval):
         raise ValueError('expected one confirmed vehicle group and one resource')
+    if helper:
+        group, = groups
+        key, = groups[group]
+        if profile.get('privateOnly') is not True or not isinstance(key,str):
+            raise ValueError('expected private vehicle pilot')
+        scope = ':'.join(['helper-vehicle-v1',serving['LINE_CHANNEL_ID'],group,key])
+        if hashlib.sha256(scope.encode()).hexdigest() != helper:
+            raise ValueError('wrong helper group scope')
 
 
 def verify_failed_candidate(actual, revisions, image, secrets, serving):

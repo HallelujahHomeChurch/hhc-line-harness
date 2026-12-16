@@ -69,7 +69,12 @@ type Reply = {
   actions?: ReplyAction[];
   beforeReply?: () => Promise<unknown>;
 };
-export function bookingResultUnknown(profile?: BookingProfile) {
+export function bookingResultUnknown(
+  profile?: BookingProfile,
+  history?: string,
+) {
+  if (history)
+    return "暫時無法確認結果，請勿重複送件。請至「我的申請」查詢。\n" + history;
   const prefix =
     profile === "vehicle" ? "腓利" : profile === "venue" ? "場地預約" : "小哈";
   return `暫時無法確認最新結果，請勿重複送件。請回原群組傳送「${prefix} 我的預約」，再依指示私訊查看。`;
@@ -238,6 +243,7 @@ function availableWindows(
 const help =
   "本群提供查空檔、送出預約、查本人紀錄、取消與改期。請 @預約助手 說明資源與時段。";
 type Ports = {
+  helperVehicle?: true;
   client: Pick<
     BookingClient,
     "resources" | "request" | "availability" | "status"
@@ -329,6 +335,22 @@ export class Bookings {
     };
     const client = this.ports.client;
     const privateReply = row.scope_id === actor;
+    const inGroup = this.ports.helperVehicle === true;
+    if (
+      inGroup &&
+      (privateReply ||
+        client.profile !== "vehicle" ||
+        !this.ports.vehicleHistoryUrl)
+    )
+      throw Error("booking_forbidden");
+    const visibleToGroup = (r: {
+      groupVisible?: boolean;
+      vehicleGroupVisible?: boolean;
+    }) => (inGroup ? r.vehicleGroupVisible === true : r.groupVisible === true);
+    const guidance =
+      "本群僅提供用車預約。請輸入「小哈 預約車名 日期 開始時間 到 結束時間」。";
+    const manage =
+      "請至「我的申請」查詢或管理本人借單。\n" + this.ports.vehicleHistoryUrl;
     const continuation = async (
       preamble: string,
       identity?: { actorUserId: string; bindingGeneration: number },
@@ -336,6 +358,13 @@ export class Bookings {
       retrying = false,
     ) => {
       await authorize();
+      if (inGroup)
+        return {
+          text: retrying
+            ? "暫時無法確認結果，請重試同一筆送件。"
+            : "目前無法在群內辦理。尚未綁定者請先私訊小哈「綁定」。\n" + manage,
+          beforeReply: authorize,
+        };
       if (!origin) throw Error("booking_context_unavailable");
       const contextId = randomUUID();
       const context = (
@@ -450,7 +479,14 @@ export class Bookings {
           ).rows[0];
         const draft = await activeDraft();
         if (!draft)
-          return { text: bookingResultUnknown(this.ports.client.profile) };
+          return {
+            text: bookingResultUnknown(
+              this.ports.client.profile,
+              this.ports.helperVehicle
+                ? this.ports.vehicleHistoryUrl
+                : undefined,
+            ),
+          };
         origin = draft.source_key;
         const requireCurrentDraft = async () => {
           const live = await activeDraft();
@@ -495,7 +531,11 @@ export class Bookings {
           return {
             text: response.text,
             actions: [
-              { label: "重試送件", data: "booking:confirm:" + id },
+              {
+                label: "重試送件",
+                data: "booking:confirm:" + id,
+                ...(inGroup ? { vehicleConfirm: true as const } : {}),
+              },
               ...(response.actions ?? []),
             ],
             beforeReply: async () => {
@@ -520,7 +560,8 @@ export class Bookings {
           );
           if (
             "action" in input ||
-            eligible?.groupVisible !== true ||
+            !eligible ||
+            !visibleToGroup(eligible) ||
             eligible.approvalMode !== "automatic" ||
             eligible.requiresEmailVerification
           )
@@ -539,7 +580,7 @@ export class Bookings {
             window.bindingGeneration !== current.bindingGeneration
           )
             throw Error("booking_binding_changed");
-          if (window.groupVisible !== true)
+          if (!visibleToGroup(window))
             return continuation(
               "請在本人私訊查看預約紀錄，並確認要辦理的事項。",
               current,
@@ -562,6 +603,41 @@ export class Bookings {
           input,
           receipt,
         );
+        if (inGroup) {
+          if ("action" in input) throw Error("booking_forbidden");
+          const approved = (r: BookingResult) =>
+            r.status === "approved" &&
+            compareInstants(r.startsAt, input.startsAt) === 0 &&
+            compareInstants(r.endsAt, input.endsAt) === 0;
+          if (!approved(reservation))
+            return { text: manage, beforeReply: authorize };
+          const resource = (await currentResources()).resources.find(
+            (r) => r.key === input.resourceKey && visibleToGroup(r),
+          );
+          if (!resource) throw Error("booking_forbidden");
+          return {
+            text:
+              resource.name +
+              " " +
+              period(input.startsAt, input.endsAt) +
+              "（台灣時間）預約成立。",
+            beforeReply: async () => {
+              await authorize();
+              const live = (await currentResources()).resources.find(
+                (r) => r.key === input.resourceKey && visibleToGroup(r),
+              );
+              if (
+                !live ||
+                !sameResource(resource, live) ||
+                !approved(
+                  (await currentBookingReceipt(client, actor, input, receipt))
+                    .row,
+                )
+              )
+                throw Error("booking_status_changed");
+            },
+          };
+        }
         if (!privateReply) {
           const response = await continuation(
             "已收到這次操作。請在本人私訊查看預約結果。",
@@ -634,6 +710,7 @@ export class Bookings {
       } catch (e) {
         if (!(e instanceof DependencyError) || ![403, 428].includes(e.status))
           throw e;
+        if (inGroup) throw e;
         eligibilityError = e;
         history = await client.status(actor, allowed);
         list = {
@@ -657,7 +734,7 @@ export class Bookings {
       const continuePrivately = () =>
         continuation("請在本人私訊繼續查詢或辦理預約。", list, true);
       const visible = (r: BookingResource) =>
-        allowed.includes(r.key) && (privateReply || r.groupVisible === true);
+        allowed.includes(r.key) && (privateReply || visibleToGroup(r));
       const resources = list.resources.filter(visible);
       if (!privateReply && !resources.length) return continuePrivately();
       const fresh = async () => {
@@ -740,6 +817,13 @@ export class Bookings {
                   purpose: null,
                 };
               });
+      if (inGroup && !["availability", "reserve"].includes(intent.action))
+        return {
+          text: ["status", "cancel", "reschedule"].includes(intent.action)
+            ? manage
+            : guidance,
+          beforeReply: authorize,
+        };
       if (intent.action === "unsupported")
         return privateReply ? { text: help } : continuePrivately();
       if (
@@ -1129,8 +1213,7 @@ export class Bookings {
         window.bindingGeneration !== list.bindingGeneration
       )
         throw Error("booking_binding_changed");
-      if (!privateReply && window.groupVisible !== true)
-        return continuePrivately();
+      if (!privateReply && !visibleToGroup(window)) return continuePrivately();
       const checkWindow = async () => {
         await valid();
         if (!privateReply) {
@@ -1141,7 +1224,10 @@ export class Bookings {
             to,
           );
           if (
-            current.groupVisible !== true ||
+            !visibleToGroup(current) ||
+            (inGroup &&
+              !!current.busyIntervals.length !==
+                !!window.busyIntervals.length) ||
             !!current.temporaryUnavailable !== !!window.temporaryUnavailable ||
             current.actorUserId !== list.actorUserId ||
             current.bindingGeneration !== list.bindingGeneration
@@ -1153,6 +1239,11 @@ export class Bookings {
         return { text: vehicleUnavailable, beforeReply: checkWindow };
       const when = period(from, to) + "（台灣時間）";
       if (window.busyIntervals.length) {
+        if (inGroup)
+          return {
+            text: resource.name + " " + when + " 已占用。",
+            beforeReply: checkWindow,
+          };
         const free = availableWindows(from, to, window.busyIntervals);
         return {
           text:
@@ -1182,7 +1273,13 @@ export class Bookings {
               : ""),
           beforeReply: checkWindow,
         };
-      const purpose = intent.purpose?.trim();
+      const stated = intent.purpose?.trim();
+      if (inGroup && stated && !payload.query.includes(stated))
+        return {
+          text: "請在預約訊息中明確標示用途，或省略以使用預設用途「教會用車」。",
+          beforeReply: authorize,
+        };
+      const purpose = stated || (inGroup ? "教會用車" : undefined);
       if (purpose && !bookingPurpose.safeParse(purpose).success)
         return { text: "借用用途最多 600 字，請縮短用途後再提出預約。" };
       if (
@@ -1230,6 +1327,24 @@ export class Bookings {
       if (resource.approvalMode === "manual" && !list.maskedEmail)
         return { text: "請先在教會帳戶補驗通知信箱再提出申請。" };
       await this.saveDraft(row, group, origin, input, payload.contextId);
+      if (inGroup)
+        return {
+          text:
+            resource.name +
+            " " +
+            when +
+            " 目前可借。" +
+            (!stated ? "\n預設用途：教會用車" : "") +
+            "\n尚未送出，僅發起人可確認。",
+          actions: [
+            {
+              label: "確認送出",
+              data: "booking:confirm:" + row.id,
+              vehicleConfirm: true,
+            },
+          ],
+          beforeReply: checkWindow,
+        };
       return {
         text:
           "請確認借用 " +
@@ -1267,7 +1382,12 @@ export class Bookings {
       // A denied receipt lookup (including a changed binding) says nothing
       // about the write that already succeeded. Never offer a new submission.
       if (phase === "submitted" && e instanceof DependencyError)
-        return { text: bookingResultUnknown(this.ports.client.profile) };
+        return {
+          text: bookingResultUnknown(
+            this.ports.client.profile,
+            this.ports.helperVehicle ? this.ports.vehicleHistoryUrl : undefined,
+          ),
+        };
       if (
         privateReply &&
         e instanceof DependencyError &&
@@ -1320,7 +1440,12 @@ export class Bookings {
         return { text: "時段、借用資格或審核規則已變更，請重新查詢並確認。" };
       }
       if (e instanceof DependencyError && kind === "booking-confirm")
-        return { text: bookingResultUnknown(this.ports.client.profile) };
+        return {
+          text: bookingResultUnknown(
+            this.ports.client.profile,
+            this.ports.helperVehicle ? this.ports.vehicleHistoryUrl : undefined,
+          ),
+        };
       throw e;
     }
   }

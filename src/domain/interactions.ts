@@ -111,6 +111,13 @@ export class Interactions {
           event.message.text ?? "",
         ));
     if (
+      bookingOnly &&
+      setup &&
+      this.ports.bookings?.ports.helperVehicle &&
+      this.ports.bookings.groups[group.id]
+    )
+      return;
+    if (
       this.ports.bookingProfile &&
       privateBooking &&
       group?.booking_only &&
@@ -359,7 +366,12 @@ export class Interactions {
       row.kind === "booking-bind"
         ? "暫時無法取得教會帳號連結，請稍後在這裡重新輸入「綁定」。"
         : row.kind === "booking-confirm"
-          ? bookingResultUnknown(this.ports.bookingProfile)
+          ? bookingResultUnknown(
+              this.ports.bookingProfile,
+              this.ports.bookings?.ports.helperVehicle
+                ? this.ports.bookings.ports.vehicleHistoryUrl
+                : undefined,
+            )
           : "目前無法完成預約操作，請確認群組、帳號及借用資格後再試。若預約資料有變動，請重新預覽。";
     try {
       if (

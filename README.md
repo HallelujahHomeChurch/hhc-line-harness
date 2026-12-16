@@ -94,3 +94,18 @@ This does not confirm a booking. Without the button, privately send
 R- reference after the command. References select only the sender's eligible
 context. The normal membership, binding, source and confirmation checks still
 apply. If bot identity cannot be verified, no link is offered.
+
+### 小哈租車專群
+
+經核准移交的單一群組中，已綁定且有借用資格的成員可傳「小哈 預約大白 12 月 22 日 10:00 到 11:00」。預覽顯示台灣時間，省略用途時顯示預設用途「教會用車」。自填用途不會由機器人重述，但原訊息對群友可見，請避免敏感資訊。發起人須在十分鐘內點「確認送出」。查詢空檔不會建立借單。帳號連結請私訊小哈「綁定」，個人紀錄與歸還請至「我的申請」。
+
+The application-only transfer requires the prior private pilot digest and a second
+`helper_vehicle_sha256` matching the Operations scope. Hash the UTF-8 string
+formed by joining `helper-vehicle-v1`, helper channel, group and resource key with
+a colon. Never log the source values. Confirm the Operations release first.
+The new API gets only the scoped helper configuration, without the former
+vehicle credentials. Retain the previous app secret slots while the old revision drains.
+Verify the signed join before testing a preview. Check the active booking-only
+group and zero general sources. A rollback after membership changes requires
+restoring a working LINE identity and a new join. Retiring the former account
+permanently removes that option. Keep Login and LIFF separate.

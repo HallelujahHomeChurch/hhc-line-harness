@@ -141,6 +141,19 @@ class ReleaseTest(unittest.TestCase):
         with patch.dict(release.os.environ,VEHICLE_PILOT_SHA256=hashlib.sha256(private.encode()).hexdigest()):
             private_scope = dict(admitted,BOOKING_VEHICLE_CONFIG=private)
             check(application=True,target=private_scope,previous=private_scope)
+            digest = hashlib.sha256((':'.join(['helper-vehicle-v1',serving['LINE_CHANNEL_ID'],group,'van'])).encode()).hexdigest()
+            with patch.dict(release.os.environ,HELPER_VEHICLE_SHA256='a'*64):
+                with self.assertRaises(ValueError): release.require_vehicle_scope(private_scope,True)
+            with patch.dict(release.os.environ,HELPER_VEHICLE_SHA256=digest):
+                check(application=True,target=private_scope,previous=private_scope)
+                def environment(image):
+                    template=release.render('api',image,secrets,private_scope)['resources'][0]['properties']['template']
+                    return {e['name']:e.get('value') for e in template['containers'][0]['env']}
+                self.assertIn('BOOKING_VEHICLE_CONFIG',environment(release.APPLICATION_BASE_IMAGE))
+                target=environment(IMAGE)
+                self.assertFalse(any(k.startswith('BOOKING_VEHICLE_') for k in target))
+                self.assertEqual(json.loads(target['HELPER_VEHICLE_CONFIG']),dict(group=group,resource='van',previousChannel=active['channelId']))
+                self.assertIn('OPERATIONS_BOOKING_TOKEN',target)
             with self.assertRaises(ValueError): check(application=True,target=private_scope,previous=admitted)
             with self.assertRaises(ValueError): check(application=True,target=private_scope,previous=standby)
             with self.assertRaises(ValueError): check(application=True,target=admitted,previous=previous)
@@ -326,7 +339,7 @@ class ReleaseTest(unittest.TestCase):
             writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True)
 
     def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
-        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:f163abdc362c72ae4e1782fbee0e01b0bef540655e17201e3c174d0b383e59fb')
+        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:f7d6418d257d327a047c50fe8149c7b59177da67c0254085ba74600c8966b17b')
         expected = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
         expected['id'] = release.resource_id('migrate')
         expected['properties']['template']['containers'][0]['command'].append('verify-applied')

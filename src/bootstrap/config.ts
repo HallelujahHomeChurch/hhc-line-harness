@@ -1,3 +1,4 @@
+import { loadHelperVehicle } from "./helper-vehicle.ts";
 import { loadBookingProfiles } from "./booking-profiles.ts";
 import {
   managedAssetToken,
@@ -112,9 +113,11 @@ export function loadConfig(env: NodeJS.ProcessEnv) {
       new AuditClient(runtime.audit.origin, runtime.audit.token);
     }
     const profiles = loadBookingProfiles(env);
-    if (profiles.length) {
+    const helperVehicle = loadHelperVehicle(env, profiles);
+    if (profiles.length || helperVehicle) {
       if (!runtime.agent) throw Error("booking_model_required");
       runtime.booking = {
+        helperVehicle,
         profiles,
         origin: required(env, "OPERATIONS_API_ORIGIN"),
         token: required(env, "OPERATIONS_BOOKING_TOKEN"),
