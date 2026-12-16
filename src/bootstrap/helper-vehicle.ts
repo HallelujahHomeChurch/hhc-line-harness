@@ -44,7 +44,7 @@ export function vehicleDigest(channel: string, setting: HelperVehicle) {
 }
 
 // A single helper intake and interaction consumer own this group. Never feed it
-// to conversation, attachment, search or setup handling, including before join.
+// to conversation, attachment, search or general controls. Preserve the existing paused-group admin recovery.
 export function helperVehicle(
   store: Store,
   setting: HelperVehicle,
@@ -68,7 +68,7 @@ export function helperVehicle(
         if (conflict.rowCount) throw Error("booking_group_already_assigned");
         const row = (
           await c.query(
-            "INSERT INTO groups(channel_id,line_group_id,state,booking_only) VALUES ($1,$2,'left',true) ON CONFLICT(channel_id,line_group_id) DO UPDATE SET booking_only=true WHERE groups.booking_only AND groups.state IN ('left','active','paused') RETURNING id",
+            "INSERT INTO groups(channel_id,line_group_id,state,booking_only) VALUES ($1,$2,'left',true) ON CONFLICT(channel_id,line_group_id) DO UPDATE SET booking_only=true WHERE groups.booking_only AND groups.state IN ('left','active','paused','pending','deleting','deleted') RETURNING id",
             [channel, group],
           )
         ).rows[0];
@@ -80,7 +80,19 @@ export function helperVehicle(
       const lifecycle = ["join", "leave", "unsend", "memberLeft"].includes(
         e.type,
       );
-      if (!lifecycle) {
+      const recovery =
+        !!e.actorId &&
+        ((e.type === "message" &&
+          e.message?.type === "text" &&
+          e.message.mentionsBot &&
+          /^(?:@\S+\s+)?(?:設定|恢復)[。！!]?\s*$/.test(
+            e.message.text ?? "",
+          )) ||
+          (e.type === "postback" &&
+            /^setup:(preview|confirm):[0-9a-f-]{36}(?::[A-Za-z0-9_-]{43})?$/.test(
+              e.postback ?? "",
+            )));
+      if (!lifecycle && !recovery) {
         const action = bookingInteraction(e);
         if (!action) return;
         if (e.type === "message") {
@@ -90,7 +102,7 @@ export function helperVehicle(
               text,
             ) ||
             /^\s*場地預約/u.test(text) ||
-            /(?:驗證(?:碼)?|OTP|verification code)[^\n]{0,80}\d{6}|(?:^|\s)\d{6}(?:\s|$)/i.test(
+            /(?:驗證(?:碼)?|OTP|verification code)|(?:^|\D)\d{6}(?:\D|$)/i.test(
               text,
             )
           )
@@ -100,6 +112,11 @@ export function helperVehicle(
       await store.ingest(e, async (c, event, g) => {
         if (!g?.booking_only || !groups[g.id])
           throw Error("vehicle_scope_missing");
+        if (recovery) {
+          if (g.state === "paused" && event.replyToken)
+            await interactions.record(c, event, g);
+          return;
+        }
         if (event.type === "join") {
           if (g.state !== "left" && g.state !== "active") return;
           const joined = await c.query(

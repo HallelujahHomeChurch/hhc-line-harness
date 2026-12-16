@@ -1,3 +1,4 @@
+import { DependencyError } from "../src/providers/http.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -74,6 +75,7 @@ test(
     let purpose: string | null = null,
       custom = "",
       busy = false;
+    let conflict = false;
     const records = new Set<string>();
     const bookings = new Bookings(store, assigned, {
       helperVehicle: true,
@@ -113,6 +115,8 @@ test(
         }),
         request: async (_, input, id) => {
           writes++;
+          if (conflict)
+            throw new DependencyError(409, "resource_time_conflict");
           records.add(id);
           custom = input.purpose;
           return committed;
@@ -175,6 +179,7 @@ test(
       "場地預約 教室",
       "小哈 設定",
       "小哈 預約 測試車 驗證碼 123456",
+      "小哈 預約測試車，驗證碼\n123456。",
     ])
       assert.equal(await ask(s), false);
     assert.equal(
@@ -225,6 +230,16 @@ test(
     assert.equal(answers.at(-1)!.actions, undefined);
     mode = "automatic";
     await ask();
+    const stale = confirm();
+    conflict = true;
+    await click(stale);
+    assert.match(answers.at(-1)!.text, /未成立.*占用/);
+    assert.equal(answers.at(-1)!.actions, undefined);
+    const attempts = writes;
+    conflict = false;
+    await click(stale);
+    assert.equal(writes, attempts);
+    await ask();
     const last = confirm();
     member = false;
     await click(last);
@@ -232,6 +247,60 @@ test(
     await event({ type: "leave" });
     await click(last);
     assert.equal(records.size, 2);
+    const change = async (state: string) =>
+      pool.query(
+        "UPDATE groups SET state=$1,revision=revision+1 WHERE channel_id=$2",
+        [state, channel],
+      );
+    const setup = () =>
+      scoped.ingest({
+        id: randomUUID(),
+        scopeId: group,
+        scope: "group",
+        type: "message",
+        actorId: actor,
+        publishedAt: now,
+        replyToken: randomUUID(),
+        message: {
+          id: randomUUID(),
+          type: "text",
+          text: "@小哈 恢復",
+          mentionsBot: true,
+        },
+      });
+    await setup();
+    await change("paused");
+    await setup();
+    assert.equal(
+      (await pool.query("SELECT 1 FROM interactions WHERE kind='bootstrap'"))
+        .rowCount,
+      1,
+    );
+    for (const state of ["deleting", "deleted"]) {
+      await change(state);
+      await scoped.initialize();
+      await setup();
+      await scoped.ingest({
+        type: "join",
+        scope: "group",
+        scopeId: group,
+        id: randomUUID(),
+        publishedAt: new Date(now.getTime() + 1),
+      });
+      assert.equal(
+        (
+          await pool.query("SELECT state FROM groups WHERE channel_id=$1", [
+            channel,
+          ])
+        ).rows[0].state,
+        state,
+      );
+      assert.equal(
+        (await pool.query("SELECT 1 FROM interactions WHERE kind='bootstrap'"))
+          .rowCount,
+        1,
+      );
+    }
     for (const table of ["sources", "group_turns", "booking_contexts"])
       assert.equal(
         (await pool.query("SELECT count(*)::int n FROM " + table)).rows[0].n,

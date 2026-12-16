@@ -60,7 +60,7 @@ def render(stage, image, secrets, serving=None):
             raise ValueError('invalid booking scope')
         groups_used.update(groups)
         booking.append(profile)
-    transfer = stage == 'api' and image != APPLICATION_BASE_IMAGE and os.environ.get('HELPER_VEHICLE_SHA256')
+    transfer = stage == 'api' and image != PRE_TRANSFER_IMAGE and os.environ.get('HELPER_VEHICLE_SHA256')
     if transfer:
         require_vehicle_scope(serving, True)
         serving = dict(serving)
@@ -278,6 +278,8 @@ def verify(actual, expected):
 BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
 
 # Source 4146d348b570ebcdbf2b4131f05e3d479f1b904a, attested by release 49729447420 attempt 1.
+# Only the immutable pre-transfer API uses the former credentials.
+PRE_TRANSFER_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:f7d6418d257d327a047c50fe8149c7b59177da67c0254085ba74600c8966b17b'
 APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:f7d6418d257d327a047c50fe8149c7b59177da67c0254085ba74600c8966b17b'
 
 # The deployed API already serves the scoped pilot. Both prior and candidate

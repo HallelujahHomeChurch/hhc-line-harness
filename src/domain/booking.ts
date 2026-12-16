@@ -1377,6 +1377,29 @@ export class Bookings {
           [payload.id, actor, group.id],
         );
       }
+      if (
+        inGroup &&
+        phase === "submitting" &&
+        e instanceof DependencyError &&
+        e.status === 409
+      ) {
+        if (e.publicCode === "resource_time_conflict")
+          return {
+            text: "預約未成立，時段已占用，請另選時段。",
+            beforeReply: authorize,
+          };
+        if (
+          [
+            "vehicle_unavailable",
+            "reservation_start_elapsed",
+            "policy_changed",
+          ].includes(e.publicCode ?? "")
+        )
+          return {
+            text: "預約未成立，時段或借用條件已變更，請重新預覽。",
+            beforeReply: authorize,
+          };
+      }
       if (retry && retryableConfirmation(e, phase === "submitting"))
         return retry();
       // A denied receipt lookup (including a changed binding) says nothing

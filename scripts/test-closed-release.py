@@ -154,6 +154,8 @@ class ReleaseTest(unittest.TestCase):
                 self.assertFalse(any(k.startswith('BOOKING_VEHICLE_') for k in target))
                 self.assertEqual(json.loads(target['HELPER_VEHICLE_CONFIG']),dict(group=group,resource='van',previousChannel=active['channelId']))
                 self.assertIn('OPERATIONS_BOOKING_TOKEN',target)
+                with patch.object(release,'APPLICATION_BASE_IMAGE',IMAGE):
+                    self.assertEqual(environment(IMAGE),target)
             with self.assertRaises(ValueError): check(application=True,target=private_scope,previous=admitted)
             with self.assertRaises(ValueError): check(application=True,target=private_scope,previous=standby)
             with self.assertRaises(ValueError): check(application=True,target=admitted,previous=previous)

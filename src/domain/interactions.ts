@@ -114,7 +114,8 @@ export class Interactions {
       bookingOnly &&
       setup &&
       this.ports.bookings?.ports.helperVehicle &&
-      this.ports.bookings.groups[group.id]
+      this.ports.bookings.groups[group.id] &&
+      group.state !== "paused"
     )
       return;
     if (
