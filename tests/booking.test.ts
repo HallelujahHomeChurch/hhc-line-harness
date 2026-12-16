@@ -50,6 +50,33 @@ test("booking group accepts only explicit text or booking confirmation", () => {
     "booking-confirm",
   );
 });
+test("the vehicle name addresses only the vehicle profile", () => {
+  const event: LineEvent = {
+    id: "event",
+    type: "message",
+    publishedAt: new Date(),
+    actorId: actor,
+    scope: "group",
+    scopeId: "C" + "1".repeat(32),
+    message: {
+      id: "msg",
+      type: "text",
+      mentionsBot: false,
+      text: "腓利 我要還車",
+    },
+  };
+  assert.equal(bookingInteraction(event, "vehicle")?.kind, "booking-query");
+  assert.equal(bookingInteraction(event, "venue"), undefined);
+  assert.equal(bookingInteraction(event), undefined);
+  assert.equal(
+    bookingInteraction(
+      { ...event, message: { ...event.message!, text: "腓利，今天在嗎？" } },
+      "vehicle",
+    ),
+    undefined,
+  );
+});
+
 test("delegated operations calls carry original actor and a stable retry identity", async () => {
   const calls: Array<{ url: string; init?: RequestInit }> = [];
   const client = new BookingClient(

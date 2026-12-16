@@ -536,10 +536,14 @@ for (const liffEnabled of [true, false])
             "我要還車 @福音車預約",
             "@福音車預約 我要還福音車",
             "小哈，如何歸還車輛？",
+            "腓利，我要還車",
           ]) {
             const checks = membershipChecks;
             const reads = operationsCalls;
-            assert.equal(await event("group", text(query, true)), true);
+            assert.equal(
+              await event("group", text(query, !query.startsWith("腓利"))),
+              true,
+            );
             assert.ok(
               outputs.at(-1)!.text.endsWith(bookingOrigin + "/reservations"),
               query,
@@ -571,10 +575,22 @@ for (const liffEnabled of [true, false])
         await t.test(
           "plain-text owner history command needs no LINE mention",
           async () => {
-            const prior = outputs.length;
-            assert.equal(await event("group", text("小哈 我的預約")), true);
-            assert.equal(outputs.length, prior + 1);
-            assert.match(outputs.at(-1)!.text, /本人預約資料.*私訊/);
+            assert.equal(await event("group", text("腓利，平安")), false);
+            if (bookingKind === "venue")
+              assert.equal(await event("group", text("腓利 我的預約")), false);
+            for (const command of bookingKind === "vehicle"
+              ? ["小哈", "福音車預約", "腓利"]
+              : ["小哈", "場地預約"]) {
+              const prior = outputs.length;
+              lastModelInput = "";
+              assert.equal(
+                await event("group", text(command + " 我的預約")),
+                true,
+              );
+              assert.equal(lastModelInput, "");
+              assert.equal(outputs.length, prior + 1);
+              assert.match(outputs.at(-1)!.text, /本人預約資料.*私訊/);
+            }
           },
         );
         const response = outputs.at(-1)!;
@@ -1865,7 +1881,7 @@ for (const liffEnabled of [true, false])
                   );
                   assert.equal(
                     outputs.at(-1)!.text,
-                    "暫時無法確認最新結果，請勿重複送件。請回原群組傳送「小哈 我的預約」，再依指示私訊查看。",
+                    `暫時無法確認最新結果，請勿重複送件。請回原群組傳送「${bookingKind === "vehicle" ? "腓利" : "場地預約"} 我的預約」，再依指示私訊查看。`,
                   );
                 } finally {
                   failure = undefined;
