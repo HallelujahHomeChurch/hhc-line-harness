@@ -16,6 +16,22 @@ import type { LineEvent } from "../domain/events.ts";
 import { Interactions } from "../domain/interactions.ts";
 import { Store, type IntakeGroup } from "../persistence/store.ts";
 import { ReplyTokenCipher } from "../reply/token.ts";
+function privateShortcut(input: string) {
+  const resume = input.match(/^繼續預約(?:\s+R-([a-f0-9]{8}))?$/i);
+  if (resume) return { ref: resume[1]?.toLowerCase(), question: undefined };
+  const scoped = input.match(
+    /^(我要預約|預約)\s+R-([a-f0-9]{8})\s+([\s\S]+)$/i,
+  );
+  if (scoped)
+    return {
+      ref: scoped[2]!.toLowerCase(),
+      question: scoped[1] === "我要預約" ? "我要預約 " + scoped[3] : scoped[3]!,
+    };
+  if (/^(?:繼續預約|我要預約|預約)\s*R-/i.test(input))
+    return { invalid: true as const };
+  if (input.startsWith("我要預約") && input.length > 4)
+    return { ref: undefined, question: input };
+}
 export function createBookingChannel(
   pool: Pool,
   config: Pick<
@@ -57,6 +73,9 @@ export function createBookingChannel(
     client,
     member,
     interpret: bookingInterpreter(store, models),
+    vehicleAction: profile.privateOnly
+      ? (context, resume) => line.vehicleAction(profile.botId, context, resume)
+      : undefined,
     liffId: profile.privateOnly ? undefined : profile.liffId,
     vehicleHistoryUrl:
       profile.profile === "vehicle"
@@ -137,6 +156,12 @@ export function createBookingChannel(
           )
         )
           return;
+        const shortcut =
+          profile.privateOnly &&
+          event.scope === "user" &&
+          event.message?.type === "text"
+            ? privateShortcut(event.message.text?.trim() ?? "")
+            : undefined;
         const match =
           event.scope === "user" && event.message?.type === "text"
             ? event.message.text
@@ -169,6 +194,7 @@ export function createBookingChannel(
           !(
             code ||
             match ||
+            shortcut ||
             confirm ||
             page ||
             event.type === "accountLink" ||
@@ -249,8 +275,52 @@ export function createBookingChannel(
             });
             return;
           }
-          if (match || page || confirm) {
-            const table = match || page ? "booking_contexts" : "booking_drafts";
+          let request = match ? { id: match[1]!, query: match[2]! } : undefined;
+          if (shortcut) {
+            if (shortcut.invalid) {
+              await interactions.record(c, e, undefined, {
+                kind: "booking-help",
+                payload: { shortcut: "invalid" },
+              });
+              return;
+            }
+            // A short reference is a selector only. Never guess which of
+            // several requests the sender intended. Reuse all checks below.
+            const rows = (
+              await c.query<{ id: string; resume: boolean }>(
+                `SELECT b.id,b.resume_ciphertext IS NOT NULL AS resume
+              FROM booking_contexts b JOIN groups g ON g.id=b.group_id AND g.revision=b.group_revision
+              JOIN runtime_state r ON r.mode='open' AND r.generation=b.runtime_generation
+              WHERE b.actor_id=$1 AND g.channel_id=$2 AND b.expires_at>$3
+              AND g.booking_only AND g.state='active'
+              AND ($4::text IS NULL OR left(b.id::text,8)=$4)
+              AND NOT EXISTS (SELECT 1 FROM source_tombstones WHERE source_key=b.source_key)
+              AND (b.query_published_at IS NULL OR b.query_published_at <= $5) LIMIT 2`,
+                [
+                  e.actorId,
+                  store.channelId,
+                  store.now(),
+                  shortcut.ref,
+                  e.publishedAt,
+                ],
+              )
+            ).rows;
+            const selected = rows[0];
+            if (!selected || rows.length !== 1) {
+              await interactions.record(c, e, undefined, {
+                kind: "booking-help",
+                payload: { shortcut: rows.length ? "multiple" : "missing" },
+              });
+              return;
+            }
+            request = {
+              id: selected.id,
+              query: shortcut.question ?? (selected.resume ? "繼續" : "查詢"),
+            };
+          }
+          if (request || page || confirm) {
+            const table =
+              request || page ? "booking_contexts" : "booking_drafts";
             const result = (
               await c.query<
                 IntakeGroup & {
@@ -258,9 +328,9 @@ export function createBookingChannel(
                   query_published_at?: Date;
                 }
               >(
-                `SELECT g.*,${match ? "b.resume_ciphertext,b.query_published_at" : "NULL AS resume_ciphertext"} FROM ${table} b JOIN groups g ON g.id=b.group_id AND g.revision=b.group_revision JOIN runtime_state r ON r.mode='open' AND r.generation=b.runtime_generation WHERE b.id=$1 AND b.actor_id=$2 AND g.channel_id=$3 AND b.expires_at>$4 AND g.booking_only AND g.state='active' AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=b.source_key) ${confirm ? "AND b.private_reply" : ""}`,
+                `SELECT g.*,${request ? "b.resume_ciphertext,b.query_published_at" : "NULL AS resume_ciphertext"} FROM ${table} b JOIN groups g ON g.id=b.group_id AND g.revision=b.group_revision JOIN runtime_state r ON r.mode='open' AND r.generation=b.runtime_generation WHERE b.id=$1 AND b.actor_id=$2 AND g.channel_id=$3 AND b.expires_at>$4 AND g.booking_only AND g.state='active' AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=b.source_key) ${confirm ? "AND b.private_reply" : ""}`,
                 [
-                  match?.[1] ?? page?.[1] ?? confirm?.[1],
+                  request?.id ?? page?.[1] ?? confirm?.[1],
                   e.actorId,
                   store.channelId,
                   store.now(),
@@ -282,27 +352,27 @@ export function createBookingChannel(
                         pageCursor: page[3],
                       },
                     }
-                  : match
+                  : request
                     ? {
                         kind: "booking-query",
                         payload: {
                           queryPublishedAt:
-                            match[2] === "繼續" && result.resume_ciphertext
+                            request.query === "繼續" && result.resume_ciphertext
                               ? result.query_published_at?.toISOString()
                               : e.publishedAt.toISOString(),
                           query:
-                            match[2] === "繼續" && result.resume_ciphertext
+                            request.query === "繼續" && result.resume_ciphertext
                               ? store.cipher.openPayload(
                                   result.resume_ciphertext,
-                                  "booking-context:" + match[1],
+                                  "booking-context:" + request.id,
                                 )
-                              : match[2] === "查詢"
+                              : request.query === "查詢"
                                 ? "我的預約"
-                                : [...match[2]!].length <= 1000
-                                  ? match[2]
+                                : [...request.query].length <= 1000
+                                  ? request.query
                                   : undefined,
                           messageId: e.message!.id,
-                          contextId: match[1],
+                          contextId: request.id,
                         },
                       }
                     : { kind: "booking-confirm", payload: { id: confirm![1] } },

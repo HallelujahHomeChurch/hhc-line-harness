@@ -164,6 +164,7 @@ for (const liffEnabled of [true, false])
           writes = 0;
         let operationsCalls = 0,
           membershipChecks = 0;
+        const cards = new Map<object, string>();
         const outputs: {
           text: string;
           quickReply?: {
@@ -215,7 +216,15 @@ for (const liffEnabled of [true, false])
               return Response.json({ userId: member ? actor : other });
             }
             if (u.pathname === "/v2/bot/message/reply") {
-              outputs.push(JSON.parse(String(init!.body)).messages[0]);
+              const [message, card] = JSON.parse(String(init!.body)).messages;
+              outputs.push(message);
+              if (card) {
+                assert.equal(card.type, "flex");
+                const action = card.contents.footer.contents[0].action;
+                assert.equal(action.type, "uri");
+                assert.equal(action.label, "繼續預約");
+                cards.set(message, action.uri);
+              }
               return Response.json({ sentMessages: [] });
             }
           }
@@ -556,6 +565,21 @@ for (const liffEnabled of [true, false])
               : {}),
           },
         });
+        const getContext = (response: (typeof outputs)[number]) => {
+          if (!profile.privateOnly) {
+            assert.equal(cards.get(response), undefined);
+            return response.text.match(/預約 ([a-f0-9-]{36}) 繼續/)![1]!;
+          }
+          assert.doesNotMatch(response.text, /貼上|複製|[a-f0-9-]{36}/);
+          const link = cards.get(response)!;
+          const base = "https://line.me/R/oaMessage/%40vehicle/?";
+          assert.ok(link.startsWith(base));
+          const command = decodeURIComponent(link.slice(base.length));
+          const id = command.match(/^預約 ([a-f0-9-]{36}) 繼續$/)![1]!;
+          assert.equal(link, base + encodeURIComponent(command));
+          assert.ok(response.text.includes("R-" + id.slice(0, 8)));
+          return id;
+        };
         const confirm = (data: string) => ({
           type: "postback",
           postback: { data },
@@ -653,6 +677,94 @@ for (const liffEnabled of [true, false])
             );
           }
         }
+        if (profile.privateOnly) {
+          await t.test(
+            "vehicle private handoff is actor-scoped and never assumes a choice",
+            async () => {
+              const before = writes;
+              await pool.query(
+                "UPDATE booking_contexts SET expires_at=now()-interval '1 second'",
+              );
+              await event("group", text("腓利 我的預約"));
+              const first = getContext(outputs.at(-1)!);
+              const mobile = decodeURIComponent(
+                new URL(cards.get(outputs.at(-1)!)!).search.slice(1),
+              );
+              assert.equal(await event("user", text(mobile)), true);
+              assert.match(outputs.at(-1)!.text, /預約成立/);
+              const short = "R-" + first.slice(0, 8);
+              assert.equal(
+                await event("user", text("預約 " + first + " 繼續"), other),
+                false,
+              );
+              const calls = operationsCalls;
+              assert.equal(
+                await event("user", text("我要預約 R-123 探訪")),
+                true,
+              );
+              assert.match(outputs.at(-1)!.text, /代碼格式/);
+              await event("user", text("繼續預約 " + short), other);
+              assert.equal(operationsCalls, calls);
+              assert.equal(await event("user", text("繼續預約")), true);
+              assert.match(outputs.at(-1)!.text, /預約成立/);
+              assert.equal(
+                await event(
+                  "user",
+                  text("我要預約 RAV4 明早十點到十一點 探訪"),
+                ),
+                true,
+              );
+              assert.match(lastModelInput, /RAV4/);
+              const previous = intent;
+              try {
+                intent = {
+                  action: "reserve",
+                  resource: resourceKey,
+                  from: startsAt,
+                  to: endsAt,
+                  purpose: "探訪",
+                };
+                assert.equal(
+                  await event(
+                    "user",
+                    text("我要預約福音車明天十點到十一點，用途探訪"),
+                  ),
+                  true,
+                );
+                assert.match(outputs.at(-1)!.text, /請確認借用/);
+                assert.match(lastModelInput, /我要預約福音車明天/);
+              } finally {
+                intent = previous;
+              }
+              await event("group", text("腓利 我的預約"));
+              const reads = operationsCalls;
+              assert.equal(await event("user", text("繼續預約")), true);
+              assert.match(outputs.at(-1)!.text, /多筆/);
+              assert.equal(operationsCalls, reads);
+              assert.equal(
+                await event("user", text("繼續預約 " + short)),
+                true,
+              );
+              assert.match(outputs.at(-1)!.text, /預約成立/);
+              await pool.query(
+                "UPDATE booking_contexts SET expires_at=now()-interval '1 second' WHERE id=$1",
+                [first],
+              );
+              const remaining = operationsCalls;
+              await event("user", text("繼續預約 " + short));
+              assert.equal(operationsCalls, remaining);
+              assert.equal(writes, before);
+              botIdentity = other;
+              try {
+                await event("group", text("腓利 我的預約"));
+                assert.equal(cards.has(outputs.at(-1)!), false);
+                assert.match(outputs.at(-1)!.text, /繼續預約/);
+              } finally {
+                botIdentity = spec.botId;
+              }
+            },
+          );
+        } else assert.equal(await event("user", text("繼續預約")), false);
         assert.equal(await event("group", text("我的預約", true)), true);
         await t.test(
           "plain-text owner history command needs no LINE mention",
@@ -677,7 +789,7 @@ for (const liffEnabled of [true, false])
         );
         const response = outputs.at(-1)!;
         assert.doesNotMatch(response.text, /預約成立|已拒絕/);
-        const context = response.text.match(/預約 ([a-f0-9-]{36}) 繼續/)![1]!;
+        const context = getContext(response);
         if (liffEnabled)
           assert.equal(
             new URL(
@@ -1238,9 +1350,7 @@ for (const liffEnabled of [true, false])
             timestamp: groupInstant,
           });
           assert.doesNotMatch(outputs.at(-1)!.text, /僅限指定同工|福音車/);
-          const fleetContext = outputs
-            .at(-1)!
-            .text.match(/預約 ([a-f0-9-]{36}) 繼續/)![1]!;
+          const fleetContext = getContext(outputs.at(-1)!);
           const askFleet = () =>
             event("user", text("預約 " + fleetContext + " 繼續"));
           if (liffEnabled) {
@@ -1430,9 +1540,7 @@ for (const liffEnabled of [true, false])
         groupVisible = undefined;
         isLinked = false;
         await event("group", text("預約限定資源", true));
-        const resume = outputs
-          .at(-1)!
-          .text.match(/預約 ([a-f0-9-]{36}) 繼續/)![1]!;
+        const resume = getContext(outputs.at(-1)!);
         isLinked = true;
         await event("group", text("預約限定資源", true));
         assert.doesNotMatch(
@@ -1446,6 +1554,20 @@ for (const liffEnabled of [true, false])
         await event("user", text("預約 " + resume + " 繼續"));
         assert.match(outputs.at(-1)!.text, /請確認借用/);
         assert.ok(outputs.at(-1)!.text.includes(resourceName));
+        if (profile.privateOnly) {
+          const oldWrites = writes;
+          await event(
+            "user",
+            text(
+              "我要預約 R-" +
+                resume.slice(0, 8) +
+                " 福音車明早十點到十一點，用途探訪",
+            ),
+          );
+          assert.match(outputs.at(-1)!.text, /請確認借用/);
+          assert.match(lastModelInput, /我要預約 福音車明早/);
+          assert.equal(writes, oldWrites);
+        }
         const restrictedConfirm =
           outputs.at(-1)!.quickReply!.items[0]!.action.data!;
         await event("group", confirm(restrictedConfirm));
