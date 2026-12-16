@@ -174,7 +174,9 @@ test(
       await scoped.ingest(e);
       return interactions.processOne();
     };
-    const ask = (text = "小哈 預約測試車 12 月 22 日 10:00 到 11:00") =>
+    const ask = (
+      text = "小哈 可以替我預約測試車 12 月 22 日 10:00 到 11:00 嗎",
+    ) =>
       event({
         message: { id: randomUUID(), type: "text", text, mentionsBot: false },
       });
@@ -321,6 +323,114 @@ test(
     await assert.rejects(call("resources", actor, unbound));
     await pool.query("DELETE FROM booking_contexts");
     assert.equal(writes, 0);
+    // A group with exactly one authorized vehicle needs no repeated name.
+    const interpreter = bookings.ports.interpret;
+    bookings.ports.interpret = async () => {
+      throw Error("unavailable");
+    };
+    const sentence = "小哈，幫我預約週六上午11點到下午2點";
+    await ask(sentence);
+    assert.match(
+      answers.at(-1)!.text,
+      /測試車.*12\/5.*11:00.*14:00.*教會用車/s,
+    );
+    assert.ok(confirm());
+    const follow = "小哈，上午11點到下午2點";
+    assert.equal(await ask(follow), false);
+    const question = "小哈，幫我預約週六";
+    const firstMessage = randomUUID();
+    await event({
+      message: {
+        id: firstMessage,
+        type: "text",
+        text: question,
+        mentionsBot: false,
+      },
+    });
+    assert.match(answers.at(-1)!.text, /幾點.*幾點/);
+    assert.equal(
+      await event({
+        actorId: other,
+        message: {
+          id: randomUUID(),
+          type: "text",
+          text: follow,
+          mentionsBot: false,
+        },
+      }),
+      false,
+    );
+    assert.equal(await ask("上午11點到下午2點"), false);
+    assert.equal(await ask("小哈，今晚一起吃飯嗎"), false);
+    assert.equal(await ask(follow), true);
+    assert.match(answers.at(-1)!.text, /12\/5.*11:00.*14:00/);
+    const withdrawn = confirm();
+    await event({ type: "unsend", unsentMessageId: firstMessage });
+    await click(withdrawn);
+    assert.equal(writes, 0);
+    await ask(question);
+    gen++;
+    await ask(follow);
+    assert.equal(answers.at(-1)!.actions, undefined);
+    await ask("小哈，我想借車明天");
+    await ask("小哈 上午九點");
+    assert.match(answers.at(-1)!.text, /還車|結束/);
+    await ask("小哈 中午十二點");
+    assert.match(answers.at(-1)!.text, /12\/2.*09:00.*12:00/);
+    await ask(question);
+    now = new Date(now.getTime() + 301000);
+    assert.equal(await ask(follow), false);
+    await ask("小哈 我之前有預約嗎");
+    assert.ok(answers.at(-1)!.actions?.[0]?.uri?.endsWith("&view=history"));
+    assert.ok(!answers.at(-1)!.text.includes(committed.id));
+    await ask("小哈 我想改期到週六");
+    assert.match(answers.at(-1)!.text, /幾點.*幾點/);
+    await ask(follow);
+    const changeUrl = new URL(answers.at(-1)!.actions![0]!.uri!);
+    const privateId = changeUrl.searchParams.get("context")!;
+    assert.equal(changeUrl.searchParams.get("view"), "history");
+    await assert.rejects(call("status", other, privateId));
+    const personal = await call("status", actor, privateId);
+    assert.ok("vehicleWindow" in personal);
+    assert.deepEqual(personal.vehicleWindow, {
+      kind: "reschedule",
+      startsAt: "2026-12-05T11:00:00+08:00",
+      endsAt: "2026-12-05T14:00:00+08:00",
+    });
+    busy = true;
+    await ask(sentence);
+    const occupied = answers.at(-1)!;
+    assert.match(occupied.text, /已占用/);
+    assert.doesNotMatch(occupied.text, /是你|你已|本人已有|你的借單/);
+    const overlap = new URL(occupied.actions![0]!.uri!);
+    assert.equal(overlap.searchParams.get("view"), "history");
+    const overlapStatus = await call(
+      "status",
+      actor,
+      overlap.searchParams.get("context")!,
+    );
+    assert.ok("vehicleWindow" in overlapStatus);
+    assert.equal(overlapStatus.vehicleWindow?.kind, "overlap");
+    busy = false;
+    await ask("小哈 幫我預約另一台車週六上午11點到下午2點");
+    assert.equal(answers.at(-1)!.actions, undefined);
+    await ask("小哈 預約週六下午兩點到一點");
+    assert.equal(answers.at(-1)!.actions, undefined);
+    assert.equal(writes, 0);
+    bookings.ports.interpret = async () => ({
+      action: "reserve",
+      resource: "van",
+      purpose: null,
+      from: null,
+      to: null,
+      partial: { day: "2026-12-05", start: "09:00", end: null },
+    });
+    await ask("小哈，週六早上九點想借車接人");
+    assert.match(answers.at(-1)!.text, /幾點還車/);
+    await ask("小哈，下午三點");
+    assert.match(answers.at(-1)!.text, /12\/5.*09:00.*15:00/);
+    bookings.ports.interpret = interpreter;
+    await pool.query("DELETE FROM booking_contexts");
     for (const missing of ["name", "time", "future"]) {
       selected = missing === "name" ? null : "van";
       from =
@@ -466,7 +576,11 @@ test(
         1,
       );
     }
-    for (const table of ["sources", "group_turns", "booking_contexts"])
+    // The one busy response issued a private history link, now revoked by leave.
+    const contexts = await pool.query("SELECT id FROM booking_contexts");
+    assert.equal(contexts.rowCount, 1);
+    await assert.rejects(call("status", actor, contexts.rows[0].id));
+    for (const table of ["sources", "group_turns"])
       assert.equal(
         (await pool.query("SELECT count(*)::int n FROM " + table)).rows[0].n,
         0,

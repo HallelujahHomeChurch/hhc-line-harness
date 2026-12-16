@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { resourceKey } from "../providers/booking.ts";
+import { followUp, pendingEntry } from "../domain/vehicle-dialog.ts";
 import { bookingInteraction } from "../domain/booking.ts";
 import type { Interactions } from "../domain/interactions.ts";
 import type { LineEvent } from "../domain/events.ts";
@@ -107,10 +108,13 @@ export function helperVehicle(
         if (!action) return;
         if (e.type === "message") {
           const text = e.message?.text ?? "";
+          const fragment =
+            action.kind === "booking-query" && followUp(action.payload.query!);
           if (
-            !/(預約|借車|還車|借用|福音車|用車|可借|有空|空檔|改期|歸還|停借)/u.test(
-              text,
-            ) ||
+            (!fragment &&
+              !/(預約|借車|還車|借用|福音車|用車|可借|有空|空檔|改期|歸還|停借|借單|改時間|改到|改成|能借|可以借|查空檔|想借|要借|幫我借|借大白)/u.test(
+                text,
+              )) ||
             /^\s*場地預約/u.test(text) ||
             /(?:驗證(?:碼)?|OTP|verification code)|(?:^|\D)\d{6}(?:\D|$)/i.test(
               text,
@@ -139,6 +143,15 @@ export function helperVehicle(
               [previousChannel, group, event.publishedAt],
             );
           return;
+        }
+        if (event.type === "message") {
+          const parsed = bookingInteraction(event);
+          if (
+            parsed?.payload.query &&
+            followUp(parsed.payload.query) &&
+            !(await pendingEntry(c, g, event.actorId!, store.now()))
+          )
+            return;
         }
         if (event.type === "postback") {
           const id = event.postback?.slice("booking:confirm:".length);

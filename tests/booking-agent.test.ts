@@ -32,6 +32,7 @@ test(
       to: "2026-12-02T09:00:00+08:00",
       purpose: null,
     };
+    let response: unknown = intent;
     let recordedInput = "";
     let calls = 0,
       guards = 0;
@@ -52,7 +53,9 @@ test(
               type: "message",
               role: "assistant",
               status: "completed",
-              content: [{ type: "output_text", text: JSON.stringify(intent) }],
+              content: [
+                { type: "output_text", text: JSON.stringify(response) },
+              ],
             },
           ],
           usage: new Usage({ inputTokens: 10, outputTokens: 10 }),
@@ -117,6 +120,22 @@ test(
     });
     assert.notEqual(recordedPair, recordedInput);
     assert.equal(calls, 4);
+    response = {
+      ...intent,
+      action: "reserve",
+      from: null,
+      to: null,
+      partial: { day: "2026-12-05", start: null, end: null },
+    };
+    assert.deepEqual(
+      await interpret({
+        ...q,
+        id: randomUUID(),
+        singleVehicle: true,
+        question: "查福音車，週六可否幫我預約",
+      }),
+      response,
+    );
     assert.ok(guards > 0);
   },
 );

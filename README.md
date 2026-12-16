@@ -123,3 +123,11 @@ webhook. The server verifies the Login audience, LINE actor, active membership,
 group revision, resource scope and current Account binding. A blank booking ID
 on the pre-launch baseline keeps the entry closed. Retain the reviewed
 configuration for baseline verification on later releases.
+
+### 小哈的用車對話
+
+在已核准的單車群組，輸入「小哈，幫我預約週六上午11點到下午2點」即可查詢和預覽。也可先說「小哈，幫我預約週六」，收到追問後再說「小哈，上午11點到下午2點」。每次請用「小哈」或提及小哈起頭，避免將其他人的聊天當作回答。簡短日期、時段用台灣時間解析，其他語句由預約專用模型擷取資訊。模型不接收歷史聊天或本人借單。日期或時間不清楚時請補充，系統不代替確認。
+
+每次追問有效五分鐘，最多三次。只接續本人在原群組最近一則已送達的追問，檢查群籍、群組版本、綁定版本與撤回狀態。以加密欄位短暫保留已知時間、動作與明示的用途，不建立一般群組對話或搜尋來源。新問題會取代未完成的追問，已發出的確認卡仍有自己的期限。
+
+「小哈，我之前有預約嗎」可查看本人紀錄。「小哈，我想改期到下週六上午9點到中午12點」會引導本人選擇原借單，核對新時段及確認。群組只收到通用入口，時段重疊時不透露借用者。本人開啟後由 status 取得已授權的借單和選用的 vehicleWindow 提示，overlap 標出相符紀錄，reschedule 預填新時間。仍以 Operations 最後送件時的版本、資格與衝突檢查為準。
