@@ -1,3 +1,12 @@
+import {
+  helperVehicle,
+  vehicleDigest,
+  type HelperVehicle,
+} from "./helper-vehicle.ts";
+import { bookingOrigins } from "../providers/booking-origins.ts";
+import { bookingInterpreter } from "../agent/booking.ts";
+import { BookingClient } from "../providers/booking.ts";
+import { Bookings } from "../domain/booking.ts";
 import type { BookingProfileConfig } from "./booking-profiles.ts";
 import { createBookingChannel } from "./booking-channel.ts";
 import { GroupTurns } from "../domain/group-turns.ts";
@@ -30,7 +39,12 @@ import { AssetClient } from "../providers/asset.ts";
 import { LineClient } from "../providers/line.ts";
 import type { LineEvent } from "../domain/events.ts";
 export interface RuntimeConfig {
-  booking?: { profiles: BookingProfileConfig[]; origin: string; token: string };
+  booking?: {
+    helperVehicle?: HelperVehicle;
+    profiles: BookingProfileConfig[];
+    origin: string;
+    token: string;
+  };
   groupTurnsGroups?: string[];
   runtimeGeneration?: string;
   audit?: { origin: string; token: string };
@@ -142,7 +156,29 @@ export function createRuntime(
           ),
         )
       : [];
+  const scope = config.booking?.helperVehicle;
+  const groups: Record<string, string[]> = {};
+  let bookings: Bookings | undefined;
+  if (scope && models && config.booking) {
+    const origins = bookingOrigins(config.accountOrigin);
+    if (origins.operations !== config.booking.origin)
+      throw Error("invalid_booking_deployment");
+    bookings = new Bookings(store, groups, {
+      helperVehicle: true,
+      vehicleHistoryUrl: origins.booking + "/reservations",
+      client: new BookingClient(
+        config.booking.origin,
+        config.booking.token,
+        "vehicle",
+        fetcher,
+        vehicleDigest(config.channelId, scope),
+      ),
+      member: (g, u) => line.member(g, u),
+      interpret: bookingInterpreter(store, models),
+    });
+  }
   const interactions = new Interactions(store, registration, {
+    bookings,
     management,
     adminQueries,
     conversations,
@@ -157,6 +193,9 @@ export function createRuntime(
       line.reply(token, text, actions, options),
     adminOrigin: config.adminOrigin,
   });
+  const vehicle = scope
+    ? helperVehicle(store, scope, groups, interactions)
+    : undefined;
   const sourceAccess = new SourceAccess(store);
   const retainedAccess = new RetainedAccess(store);
   const identity = new LineIdentity(config.lineLoginChannelId, fetcher);
@@ -218,6 +257,7 @@ export function createRuntime(
       await requireRuntimeGeneration(pool, config.runtimeGeneration ?? "1");
       await asset.checkPolicy();
       await embeddings?.prepare();
+      await vehicle?.initialize();
       for (const channel of bookingChannels)
         if (!channel.standby) await channel.initialize();
       await pool.query("SELECT generation FROM runtime_state");
@@ -228,15 +268,17 @@ export function createRuntime(
     intake: {
       botId: config.botId,
       ingest: (event: LineEvent) =>
-        event.scope === "group" &&
-        bookingChannels.some((channel) =>
-          channel.groups.includes(event.scopeId),
-        ) &&
-        !["leave", "unsend", "memberLeft"].includes(event.type)
-          ? Promise.resolve()
-          : store.ingest(event, (client, accepted, group) =>
-              interactions.record(client, accepted, group),
-            ),
+        event.scope === "group" && vehicle?.group === event.scopeId
+          ? vehicle.ingest(event)
+          : event.scope === "group" &&
+              bookingChannels.some((channel) =>
+                channel.groups.includes(event.scopeId),
+              ) &&
+              !["leave", "unsend", "memberLeft"].includes(event.type)
+            ? Promise.resolve()
+            : store.ingest(event, (client, accepted, group) =>
+                interactions.record(client, accepted, group),
+              ),
     },
   };
 }

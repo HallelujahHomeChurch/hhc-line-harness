@@ -19,6 +19,11 @@ on:
         type: string
         required: false
         default: ''
+      helper_vehicle_sha256:
+        description: Reviewed Operations scope digest for single-group transfer to the existing helper.
+        type: string
+        required: false
+        default: ''
       booking_expand_034:
         description: Migrate the reviewed booking 032–034 expansion while the verified helper continues serving.
         type: boolean
@@ -94,6 +99,7 @@ jobs:
       SERVING: ${{ inputs.serving }}
       FILE_WRITES_LIVE: ${{ inputs.file_writes_live }}
       APPLICATION_ONLY: ${{ inputs.application_only }}
+      HELPER_VEHICLE_SHA256: ${{ inputs.helper_vehicle_sha256 }}
       VEHICLE_PILOT_SHA256: ${{ inputs.vehicle_pilot_sha256 }}
       BOOKING_EXPAND_034: ${{ inputs.booking_expand_034 }}
       RUNTIME_SECRET_URIS: ${{ vars.RUNTIME_SECRET_URIS }}

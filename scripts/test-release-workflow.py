@@ -24,9 +24,11 @@ assert 'FILE_WRITES_LIVE: ${{ inputs.file_writes_live }}' in workflow
 gate = 'if: inputs.application_only || inputs.file_writes_live\n        run: python3 scripts/serving-cutover.py gateway-policy'
 assert workflow.index(gate) < workflow.index('closed-release.py migrate')
 assert workflow.index('closed-release.py embedding') < workflow.index('serving-cutover.py dispatchers-retired')
-assert 'git worktree add --detach "$current" fea7a1a975f2ccec6157d92eb65948274210c93b' in ci
+assert 'git worktree add --detach "$current" 4146d348b570ebcdbf2b4131f05e3d479f1b904a' in ci
 assert 'test-booking-online.mjs "$previous" "$serving" "$deployed" "$current"' in ci
 assert "VEHICLE_PILOT_SHA256: ${{ inputs.vehicle_pilot_sha256 }}" in workflow
 assert "default: ''" in workflow.split('      vehicle_pilot_sha256:',1)[1].split('      booking_expand_034:',1)[0]
 assert 'vars.LINE_RUNTIME_IDENTITIES' not in workflow
 assert 'LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}' in workflow
+
+assert "HELPER_VEHICLE_SHA256: ${{ inputs.helper_vehicle_sha256 }}" in workflow
