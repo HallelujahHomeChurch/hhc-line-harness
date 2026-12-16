@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import importlib.util
 import json
 import unittest
@@ -14,15 +16,25 @@ SECRETS = {k: 'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-' + 
 ROOT = '/subscriptions/3765a72c-2c30-492c-8b88-7a26522903f8/resourceGroups/hhc-line-harness/providers/Microsoft.App/'
 
 class ReleaseTest(unittest.TestCase):
+    def test_identity_input_never_falls_back_to_public_variables(self):
+        with patch.dict(release.os.environ,{'LINE_RUNTIME_IDENTITIES':'{}'},clear=True):
+            for invalid in ['', '***', 'e30=!', base64.b64encode(b'[]').decode()]:
+                release.os.environ['LINE_RUNTIME_IDENTITIES_B64'] = invalid
+                with self.assertRaises(ValueError):
+                    release.read_identities()
+            supplied = {'LINE_LOGIN_CHANNEL_ID':'123'}
+            release.os.environ['LINE_RUNTIME_IDENTITIES_B64'] = base64.b64encode(json.dumps(supplied).encode()).decode()
+            self.assertEqual(release.read_identities(),supplied)
+
     def test_online_booking_validates_every_current_and_draining_writer_before_writes(self):
         slots = ['api-line-token','reply-key','source-gate-token','account-token','gateway-token','audit-token','openai-key','openai-proxy','worker-database-url','download-token']
         secrets = SECRETS | {k:'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-'+k+'/'+'b'*32 for k in slots}
         serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1','EMBEDDING_CLIENT_ID':'11111111-1111-4111-8111-111111111111'}
         # Last fully deployed helper, source e0efc00, Release Harness run 46952102180.
         old = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
-        def check(mutation=None, application=False, target=None):
+        def check(mutation=None, application=False, target=None, previous=None):
             old_image = release.APPLICATION_BASE_IMAGE if application else old
-            apps = {s:release.render(s,old_image,secrets,serving)['resources'][0] for s in ['api','worker','embedding']}
+            apps = {s:release.render(s,old_image,secrets,previous or serving)['resources'][0] for s in ['api','worker','embedding']}
             api = apps['api']['properties']
             api.update({'latestRevisionName':'ready','latestReadyRevisionName':'ready','runningStatus':'Running'})
             revisions = [{'name':'ready','properties':{'active':True,'replicas':1,'healthState':'Healthy','template':api['template']}}]
@@ -57,7 +69,8 @@ class ReleaseTest(unittest.TestCase):
             app = release.render('api', IMAGE, secrets, target)['resources'][0]
             apps['api']['properties'].update(app['properties'])
             revisions[0]['properties']['template'] = app['properties']['template']
-        check(application=True, target=target)
+        with self.assertRaises(ValueError): check(application=True, target=target)
+        check(application=True, target=target, previous=target)
         check(candidate, application=True, target=target)
         with self.assertRaises(ValueError): check(target=target)
         with self.assertRaises(ValueError): check(application=True,target=dict(target,LINE_LIFF_ID='123456-xxxx'))
@@ -68,6 +81,32 @@ class ReleaseTest(unittest.TestCase):
         def missing_standby(apps,revisions,executions):
             apps['api']['properties']['template']['containers'][0]['image'] = IMAGE
         with self.assertRaises(ValueError): check(missing_standby, application=True, target=target)
+        group = 'C'+'1'*32
+        active = {k:v for k,v in closed.items() if k!='standby'}
+        active['groups'] = {group:['van']}
+        raw = json.dumps(active,separators=(',',':'))
+        admitted = dict(serving,BOOKING_VEHICLE_CONFIG=raw)
+        previous = dict(serving,BOOKING_VEHICLE_CONFIG=json.dumps(closed,separators=(',',':')))
+        def pilot(apps,revisions,executions):
+            new = release.render('api', IMAGE, secrets, admitted)['resources'][0]
+            revisions.append(dict(name='draining',properties=dict(active=False,replicas=1,template=revisions[0]['properties']['template'])))
+            apps['api']['properties'].update(new['properties'])
+            revisions[0]['properties']['template'] = new['properties']['template']
+        for digest in ['', 'a'*64]:
+            with patch.dict(release.os.environ,VEHICLE_PILOT_SHA256=digest):
+                with self.assertRaises(ValueError): check(application=True,target=admitted,previous=previous)
+        with patch.dict(release.os.environ,VEHICLE_PILOT_SHA256=hashlib.sha256(raw.encode()).hexdigest()):
+            check(application=True,target=admitted,previous=previous)
+            check(pilot,application=True,target=admitted,previous=previous)
+            for before in (serving,admitted,dict(previous,BOOKING_VEHICLE_CONFIG=previous['BOOKING_VEHICLE_CONFIG'].replace('333','444'))):
+                with self.assertRaises(ValueError): check(application=True,target=admitted,previous=before)
+            for after in (serving,previous,dict(admitted,BOOKING_VEHICLE_CONFIG=raw.replace('van','other'))):
+                with self.assertRaises(ValueError): check(application=True,target=after,previous=previous)
+            with self.assertRaises(ValueError): check(target=admitted,previous=previous)
+        for invalid in [dict(active,groups={group:['van','truck']}),dict(active,groups={group:['van'],'C'+'2'*32:['van']}),dict(active,liffId=None),dict(active,standby=False),closed]:
+            bad = json.dumps(invalid,separators=(',',':'))
+            with patch.dict(release.os.environ,VEHICLE_PILOT_SHA256=hashlib.sha256(bad.encode()).hexdigest()):
+                with self.assertRaises(ValueError): check(application=True,target=dict(serving,BOOKING_VEHICLE_CONFIG=bad),previous=previous)
         for count in (0, 1, 2):
             def ready_count(apps,revisions,executions):
                 revisions[0]['properties']['replicas'] = count
@@ -246,7 +285,7 @@ class ReleaseTest(unittest.TestCase):
             writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True)
 
     def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
-        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:6192051b0403071dd99ae488e52f3bb418fb81c016904be268b51fcaddd1d438')
+        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:b5042d69a78c16338e5b5aa6e756510548c5425f52c780218926bb5bfee5baf6')
         expected = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
         expected['id'] = release.resource_id('migrate')
         expected['properties']['template']['containers'][0]['command'].append('verify-applied')
@@ -439,7 +478,8 @@ class ReleaseTest(unittest.TestCase):
 
     def test_cli_preview_uses_json_and_rejects_writes_outside_target(self):
         for stage in ['api', 'migrate']:
-            def fake_output(args):
+            def fake_output(args, *, stderr):
+                self.assertEqual(stderr, release.subprocess.PIPE)
                 if args[1:3] == ['account', 'show']:
                     return json.dumps({'id': release.SUBSCRIPTION}).encode()
                 if args[1] == 'containerapp' and 'list' in args:

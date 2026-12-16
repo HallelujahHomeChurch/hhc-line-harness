@@ -55,7 +55,7 @@ content intake stays disabled in this stage.
 
 ## Configured runtime release
 
-The same manual workflow accepts `serving=true` after peer credentials and Asset policy are ready. `LINE_RUNTIME_IDENTITIES` pins the helper destination as both LINE channel scope and bot ID, the existing LINE Login channel, and the independently verified runtime generation. `RUNTIME_SECRET_URIS` supplies exact versioned Harness secret slots; secret values never enter workflow variables. The API remains private and the event worker consumes only `hhc-line-harness-wakes`, at most one execution with its own three-connection role. API credentials are not provided to the worker. Agent/embeddings remain disabled.
+The same manual workflow accepts `serving=true` after peer credentials and Asset policy are ready. The decoded `LINE_RUNTIME_IDENTITIES_B64` map pins the helper destination as both LINE channel scope and bot ID, the existing LINE Login channel, and the independently verified runtime generation. `RUNTIME_SECRET_URIS` supplies exact versioned Harness secret slots; secret values never enter workflow variables. The API remains private and the event worker consumes only `hhc-line-harness-wakes`, at most one execution with its own three-connection role. API credentials are not provided to the worker. Agent/embeddings remain disabled.
 
 This option does not open database admission, change the LINE webhook, import old sources or retire their cleanup owner. Migration refuses a configured API or enabled/undrained queue worker; stop/drain writers through the existing recovery procedure before later schema releases. Human LINE/mobile/Presenter acceptance follows the usable deployment; the old version and cleanup responsibilities remain available during rollback.
 
@@ -71,7 +71,7 @@ Pricing snapshot checked 2026-11-15: [OpenAI standard pricing](https://developer
 
 ## Mobile search and download entry
 
-`LINE_RUNTIME_IDENTITIES.LINE_LIFF_ID` optionally enables the existing mobile app and result links. The renderer accepts only a LIFF ID belonging to the configured existing LINE Login channel, and passes it only to the API. The provider-side app uses `https://www.alive.org.tw/api/line/harness/app`, full view, and only `openid`; no existing channel token is rotated. The existing member checks still authorize every result/download. LINE mobile login and actual group membership remain device acceptance checks after deployment.
+The optional `LINE_LIFF_ID` in this map enables the existing mobile app and result links. The renderer accepts only a LIFF ID belonging to the configured existing LINE Login channel, and passes it only to the API. The provider-side app uses `https://www.alive.org.tw/api/line/harness/app`, full view, and only `openid`; no existing channel token is rotated. The existing member checks still authorize every result/download. LINE mobile login and actual group membership remain device acceptance checks after deployment.
 
 ### Online booking schema expansion through 034
 
@@ -83,7 +83,7 @@ The release CI builds the pinned previous source with its own dependency lock. I
 
 ### Application rollout on the serving helper
 
-The reviewed baseline is Release Harness run 49531962302, attempt 2 (source `e3523a01aa8f641142239875c4778fcd7a87a35f`). Verify the API, queue and embedding workers and the existing `verify-applied` Job against that receipt. Dispatch Release Harness on merged main with `serving=true`, `application_only=true`, and `booking_expand_034=false`.
+The reviewed baseline is Release Harness run 49690310273, attempt 2 (source `2577571b05f08da5a201a8c797a3ecd26ecbc379`). Verify the API, queue and embedding workers and the existing `verify-applied` Job against that receipt. Dispatch Release Harness on merged main with `serving=true`, `application_only=true`, and `booking_expand_034=false`.
 
 For an application update after file writes have already opened, explicitly set `file_writes_live=true`. Both pinned and candidate dispatchers and recovery tools must understand the file actions. CI exercises the serving build and candidate together, retaining the pre-file incompatibility test. Before deployment and after dispatcher retirement, both unauthenticated empty probes must return 401. The receipt records `authentication-required`. This only confirms rejection of those probes. Verify the serving and standby Gateway configuration separately. Do not change route policy during the rollout. The default remains closed with both probes requiring 404 for the initial cutover. This option never enables file writes.
 
@@ -100,10 +100,14 @@ A different deployed baseline requires review of the writer pin and mixed-versio
 
 On a same-run failed-deploy retry, a terminally failed latest candidate may be replaced with a fresh revision of the same digest. Recovery requires the pinned previous revision to be healthy, have a replica and have 100% effective traffic. The failed candidate must have zero traffic and the expected image and configuration; other active or draining revisions block recovery. The new suffix identifies the retained run and retry attempt. The rollback and outbox checks above still apply before activating any incompatible dispatcher.
 
-### Vehicle standby on the helper-only baseline
+### Vehicle standby and single-group pilot
 
-The first vehicle binding permits only an application-only update from the pinned helper. Use the existing protected runtime identity map with BOOKING_VEHICLE_CONFIG encoded as a JSON string. Include the dedicated channelId, botId, loginChannelId, liffId, an empty groups object and boolean standby set to true. Pin the two dedicated vehicle slots and operations-booking-token to their approved Key Vault versions. Verify the helper settings and all other versions are unchanged. No venue profile or nonempty allowlist is permitted by this rollout.
+Before dispatch, store the exact UTF-8 runtime identity map as single-line base64 in the production environment secret `LINE_RUNTIME_IDENTITIES_B64`. Use a private stdin pipe. The encoding preserves one maskable value in GitHub Actions, while the environment secret provides confidentiality. Never put a live scope in a repository variable. The release deliberately fails closed without the secret.
 
-The vehicle route checks the signature and destination for an empty verification batch. It rejects nonempty batches and registers no LIFF actions, group initialization or interaction polling. Keep provider delivery, group invitations and Operations vehicle keys disabled. After retirement verify the serving digest and configuration, the empty provider check, and the absence of active admission. An empty check does not establish member access or reservation acceptance. Real group admission requires a separate reviewed rollout.
+The pinned API already has a dedicated vehicle profile in standby. Keep the original four identity fields, their order, versioned secret references and the helper settings unchanged. With empty groups and boolean standby set to true, leave the workflow input `vehicle_pilot_sha256` empty. This route verifies signed empty events only. LINE chat membership does not grant booking authority.
 
-If deployment stops before readiness keep provider delivery disabled. For a terminal candidate failure use the same-run deployment retry only after verifying the old healthy revision owns all traffic. Keep its helper settings and the staged app-level secret references intact. Do not remove any reference while a revision depends on it. A subsequent application rollout must review the new standby baseline and writer pin together.
+Before activation verify the actual LINE group with trusted channel evidence and its current membership, check the dedicated Account channel and Operations resource scope, and keep provider delivery off. Check pending and active assignments on the other channels. Confirm that the existing audience, review rules, return and notification settings are appropriate. Keep the reviewed standby configuration available for recovery.
+
+For an approved pilot, replace the empty groups map with one group and one resource key and remove standby. Keep the config in the protected identity map. Supply the lowercase SHA-256 of the exact UTF-8 compact JSON profile string (no trailing newline) as the workflow input. This binds the dispatch to that reviewed configuration. Do not place raw identities or credentials in a dispatch input, log or receipt. Use application-only mode with the existing live file policy. Never combine this dispatch with a schema expansion or venue activation.
+
+Verify the deployed API, all jobs, previous replica retirement and the signed empty webhook before enabling provider delivery. Only the approved group may use the designated resource. Keep the provider off during any failed or partial rollout. Reconcile receipts and serving digests before a same-run retry. To suspend, turn off provider delivery first, reconcile pending work and keep existing reservations and booking-only exclusions. Reverting a completed deployment requires a reviewed update of the writer pin and configuration for the new baseline.

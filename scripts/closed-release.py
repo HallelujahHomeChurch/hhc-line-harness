@@ -1,4 +1,6 @@
 """Bounded Harness deployment; admission and webhook ownership stay operator-controlled."""
+import base64
+import hashlib
 import json
 import os
 import re
@@ -188,7 +190,7 @@ def check_preview(preview, stage):
         raise ValueError('target absent from preview')
 
 def az(*args):
-    return json.loads(subprocess.check_output(['az', *args, '--only-show-errors', '-o', 'json']))
+    return json.loads(subprocess.check_output(['az', *args, '--only-show-errors', '-o', 'json'], stderr=subprocess.PIPE))
 
 def verify_entrypoint(template, expected):
     def array(obj, key):
@@ -260,25 +262,40 @@ def verify(actual, expected):
 # Source e0efc00d00b2d7c515750ad4326b954c8eec5069, attested by release 46952102180.
 BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
 
-# Source e3523a01aa8f641142239875c4778fcd7a87a35f, attested by release 49531962302 attempt 2.
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:6192051b0403071dd99ae488e52f3bb418fb81c016904be268b51fcaddd1d438'
+# Source 2577571b05f08da5a201a8c797a3ecd26ecbc379, attested by release 49690310273 attempt 2.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:b5042d69a78c16338e5b5aa6e756510548c5425f52c780218926bb5bfee5baf6'
 
 def writer_settings(digest, serving):
-    # This pinned source predates standby. Never tolerate missing bindings on the candidate.
     if digest == APPLICATION_BASE_IMAGE and serving and 'BOOKING_VEHICLE_CONFIG' in serving:
-        return {k:v for k,v in serving.items() if k != 'BOOKING_VEHICLE_CONFIG'}
+        profile = json.loads(serving['BOOKING_VEHICLE_CONFIG'])
+        if 'standby' not in profile:
+            # Retain the exact deployed vehicle identity and empty prior scope.
+            profile.update(groups={}, standby=True)
+            return dict(serving, BOOKING_VEHICLE_CONFIG=json.dumps(profile,separators=(',',':')))
     return serving
 
 
-def require_closed_vehicle(serving, application_only):
+def require_vehicle_scope(serving, application_only):
+    approval = os.environ.get('VEHICLE_PILOT_SHA256', '')
     keys = {k for k in serving or {} if k.startswith('BOOKING_')}
-    if not keys:
+    if not keys and not approval:
         return
     if not application_only or keys != {'BOOKING_VEHICLE_CONFIG'}:
         raise ValueError('booking admission change forbidden')
-    profile = json.loads(serving['BOOKING_VEHICLE_CONFIG'])
-    if not isinstance(profile,dict) or profile.get('standby') is not True or profile.get('groups') != {}:
-        raise ValueError('only zero-group vehicle standby permitted')
+    raw = serving['BOOKING_VEHICLE_CONFIG']
+    profile = json.loads(raw)
+    if not isinstance(profile, dict) or not profile.get('liffId'):
+        raise ValueError('vehicle identity required')
+    if not approval:
+        if profile.get('standby') is not True or profile.get('groups') != {}:
+            raise ValueError('vehicle activation requires explicit scope confirmation')
+        return
+    groups = profile.get('groups')
+    if ('standby' in profile or not isinstance(groups, dict) or len(groups) != 1 or
+            not all(isinstance(keys, list) and len(keys) == 1 for keys in groups.values()) or
+            raw != json.dumps(profile,separators=(',',':')) or
+            hashlib.sha256(raw.encode()).hexdigest() != approval):
+        raise ValueError('expected one confirmed vehicle group and one resource')
 
 
 def verify_failed_candidate(actual, revisions, image, secrets, serving):
@@ -320,7 +337,7 @@ def verify_failed_candidate(actual, revisions, image, secrets, serving):
 def verify_serving_writers(image, secrets, serving, base_image, recover=False):
     if not serving:
         raise ValueError('missing serving admission settings')
-    require_closed_vehicle(serving, base_image == APPLICATION_BASE_IMAGE and image != base_image)
+    require_vehicle_scope(serving, base_image == APPLICATION_BASE_IMAGE and image != base_image)
     if 'BOOKING_VEHICLE_CONFIG' in serving:
         render('api',image,secrets,serving)
     stranded = False
@@ -406,7 +423,7 @@ def check_schema_preview(preview, image):
 def deploy(stage, image, secrets, serving=None, booking_online=False, application_only=False):
     if booking_online and application_only:
         raise ValueError('release modes are mutually exclusive')
-    require_closed_vehicle(serving, application_only)
+    require_vehicle_scope(serving, application_only)
     online = booking_online or application_only
     if az('account', 'show')['id'] != SUBSCRIPTION:
         raise ValueError('wrong subscription')
@@ -491,6 +508,15 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
         time.sleep(5)
     raise ValueError('closed API readiness not verified')
 
+def read_identities():
+    # Only the protected workflow steps receive this secret. Keep it out of child CLI environments.
+    encoded = os.environ.pop('LINE_RUNTIME_IDENTITIES_B64', '')
+    identities = json.loads(base64.b64decode(encoded, validate=True).decode('utf-8'))
+    if not isinstance(identities, dict):
+        raise ValueError('expected an identity map')
+    return identities
+
+
 if __name__ == '__main__':
     try:
         if len(sys.argv) != 3:
@@ -503,7 +529,7 @@ if __name__ == '__main__':
         serving = None
         if os.environ.get('SERVING') == 'true':
             secrets.update(json.loads(os.environ['RUNTIME_SECRET_URIS']))
-            serving = json.loads(os.environ['LINE_RUNTIME_IDENTITIES'])
+            serving = read_identities()
         deploy(sys.argv[1], sys.argv[2], secrets, serving, os.environ.get('BOOKING_EXPAND_034') == 'true', os.environ.get('APPLICATION_ONLY') == 'true')
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         sys.exit('Closed release failed: ' + type(error).__name__)

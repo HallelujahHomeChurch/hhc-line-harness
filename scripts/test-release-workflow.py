@@ -11,6 +11,7 @@ for content, prefix in [(ci, 'verified-image-'), (workflow, 'closed-release-rece
     assert '${{ github.run_attempt }}' in artifact_name, 'rerun must retain a distinct immutable artifact'
 for title in ['Deploy and verify bounded migration', 'Deploy and verify private API', 'Deploy and verify isolated queue worker', 'Deploy and verify bounded embedding worker']:
     block = re.search(r'      - name: '+re.escape(title)+r'\n(.*?)(?=\n      - |\Z)', workflow, re.S).group(1)
+    assert 'LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}' in block
     args = ['bash', '-e']
     if re.search(r'^        shell: bash$', block, re.M): args += ['-o', 'pipefail']
     with tempfile.TemporaryDirectory() as directory:
@@ -23,5 +24,9 @@ assert 'FILE_WRITES_LIVE: ${{ inputs.file_writes_live }}' in workflow
 gate = 'if: inputs.application_only || inputs.file_writes_live\n        run: python3 scripts/serving-cutover.py gateway-policy'
 assert workflow.index(gate) < workflow.index('closed-release.py migrate')
 assert workflow.index('closed-release.py embedding') < workflow.index('serving-cutover.py dispatchers-retired')
-assert 'git worktree add --detach "$current" e3523a01aa8f641142239875c4778fcd7a87a35f' in ci
+assert 'git worktree add --detach "$current" 2577571b05f08da5a201a8c797a3ecd26ecbc379' in ci
 assert 'test-booking-online.mjs "$previous" "$serving" "$deployed" "$current"' in ci
+assert "VEHICLE_PILOT_SHA256: ${{ inputs.vehicle_pilot_sha256 }}" in workflow
+assert "default: ''" in workflow.split('      vehicle_pilot_sha256:',1)[1].split('      booking_expand_034:',1)[0]
+assert 'vars.LINE_RUNTIME_IDENTITIES' not in workflow
+assert 'LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}' in workflow

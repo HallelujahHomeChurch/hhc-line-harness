@@ -14,6 +14,11 @@ on:
         description: Require the authenticated file routes on the file-capable serving baseline. Application-only updates only.
         type: boolean
         default: false
+      vehicle_pilot_sha256:
+        description: Optional SHA-256 of the reviewed single-group vehicle config. Leave empty for standby.
+        type: string
+        required: false
+        default: ''
       booking_expand_034:
         description: Migrate the reviewed booking 032–034 expansion while the verified helper continues serving.
         type: boolean
@@ -89,9 +94,9 @@ jobs:
       SERVING: ${{ inputs.serving }}
       FILE_WRITES_LIVE: ${{ inputs.file_writes_live }}
       APPLICATION_ONLY: ${{ inputs.application_only }}
+      VEHICLE_PILOT_SHA256: ${{ inputs.vehicle_pilot_sha256 }}
       BOOKING_EXPAND_034: ${{ inputs.booking_expand_034 }}
       RUNTIME_SECRET_URIS: ${{ vars.RUNTIME_SECRET_URIS }}
-      LINE_RUNTIME_IDENTITIES: ${{ vars.LINE_RUNTIME_IDENTITIES }}
       API_DATABASE_SECRET_URI: ${{ vars.API_DATABASE_SECRET_URI }}
       MIGRATE_DATABASE_SECRET_URI: ${{ vars.MIGRATE_DATABASE_SECRET_URI }}
       LINE_CHANNEL_SECRET_URI: ${{ vars.LINE_CHANNEL_SECRET_URI }}
@@ -109,17 +114,25 @@ jobs:
         run: python3 scripts/serving-cutover.py gateway-policy
       - name: Deploy and verify bounded migration
         shell: bash
+        env:
+          LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}
         run: python3 scripts/closed-release.py migrate "$IMAGE" | tee migration-receipt.json
       - name: Deploy and verify private API
         shell: bash
+        env:
+          LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}
         run: python3 scripts/closed-release.py api "$IMAGE" | tee api-receipt.json
       - name: Deploy and verify isolated queue worker
         if: inputs.serving
         shell: bash
+        env:
+          LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}
         run: python3 scripts/closed-release.py worker "$IMAGE" | tee worker-receipt.json
       - name: Deploy and verify bounded embedding worker
         if: inputs.serving
         shell: bash
+        env:
+          LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}
         run: python3 scripts/closed-release.py embedding "$IMAGE" | tee embedding-receipt.json
       - name: Verify the old API audit dispatcher has retired
         if: inputs.application_only
