@@ -16,6 +16,22 @@ SECRETS = {k: 'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-' + 
 ROOT = '/subscriptions/3765a72c-2c30-492c-8b88-7a26522903f8/resourceGroups/hhc-line-harness/providers/Microsoft.App/'
 
 class ReleaseTest(unittest.TestCase):
+    def test_waits_for_single_active_api_and_previous_drain(self):
+        ready = {"name":"new","properties":{"active":True,"replicas":1}}
+        old = {"name":"old","properties":{"active":True,"replicas":1}}
+        draining = {"name":"old","properties":{"active":False,"replicas":1}}
+        empty = {"name":"old","properties":{"active":False,"replicas":0}}
+        with patch.object(release.time,"sleep") as sleep, patch.object(release,"az") as az:
+            az.side_effect = [[ready,old],[ready,draining],[ready,empty]]
+            release.await_api_drain("new")
+            self.assertEqual(sleep.call_count,2)
+            az.side_effect = None
+            for rows in ([ready,old],[ready,draining],[old],[{"name":"new","properties":{"active":True}}],[]):
+                az.return_value = rows
+                with self.assertRaisesRegex(ValueError,"drain"):
+                    release.await_api_drain("new")
+
+
     def test_bounded_full_writer_recheck_only_for_replica_disagreement(self):
         mismatch = release.ReplicaMismatch("replica count changed")
         with patch.object(release.time, "sleep"), patch.object(release, "verify_serving_writers") as verify:

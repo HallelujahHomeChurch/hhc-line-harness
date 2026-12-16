@@ -264,7 +264,7 @@ def verify(actual, expected):
 # Source e0efc00d00b2d7c515750ad4326b954c8eec5069, attested by release 46952102180.
 BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
 
-# Source da2b5f484786420e617c755fe80d15fafbcbd3a3, attested by release 49705941062 attempt 1.
+# Source da2b5f484786420e617c755fe80d15fafbcbd3a3, attested by release 49705941062 publish attempt 1.
 APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:718058f8adaf76f6fcf15676280e0bad8dddedda860511995ff2aea01b7bdbc9'
 
 def writer_settings(digest, serving):
@@ -423,6 +423,23 @@ def check_schema_preview(preview, image):
 
 
 
+def await_api_drain(ready):
+    # Readiness can precede retirement of the previous API. This is a wait,
+    # never a substitute for the worker step's independent writer checks.
+    for attempt in range(25):
+        rows = az('containerapp','revision','list','-g',GROUP,'-n','hhc-line-harness-api','--all')
+        active = [r['name'] for r in rows if r['properties'].get('active') is True]
+        if active == [ready] and all(
+                type(r['properties'].get('replicas')) is int and
+                (r['properties']['replicas'] > 0 if r['name'] == ready else
+                 r['properties'].get('active') is False and r['properties']['replicas'] == 0)
+                for r in rows):
+            return
+        if attempt < 24:
+            time.sleep(5)
+    raise ValueError('previous API did not drain')
+
+
 def check_writers_after_cutover(*args):
     # Azure revision and replica inventory can settle at different times.
     # Retry the full read-only gate, never an individual write or a stale snapshot.
@@ -520,6 +537,8 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
         result = az('containerapp', 'revision', 'show', '-g', GROUP, '-n', name, '--revision', revision)
         if result['properties']['healthState'] == 'Healthy' and app['properties'].get('latestReadyRevisionName') == revision:
             verify(app, expected)
+            if application_only and stage == 'api':
+                await_api_drain(revision)
             print(json.dumps({'revision': revision, 'image': image, 'privateIngress': True, 'runtime': 'configured' if serving is not None else 'disabled', 'databaseAdmission': 'unchanged'})); return
         time.sleep(5)
     raise ValueError('closed API readiness not verified')
