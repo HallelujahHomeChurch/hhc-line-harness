@@ -735,11 +735,18 @@ for (const liffEnabled of [true, false])
           await event("user", text("預約 " + context + " 我的預約"), other),
           false,
         );
-        assert.equal(
-          await event("user", text("預約 " + context + " 繼續")),
-          true,
-        );
-        assert.match(outputs.at(-1)!.text, /預約成立/);
+        lastModelInput = "";
+        invalidInterpretation = true;
+        try {
+          assert.equal(
+            await event("user", text("預約 " + context + " 繼續")),
+            true,
+          );
+          assert.equal(lastModelInput, "");
+          assert.match(outputs.at(-1)!.text, /預約成立/);
+        } finally {
+          invalidInterpretation = false;
+        }
         const ask = (query: string) =>
           event("user", text("預約 " + context + " " + query));
         const expectWithdrawn = async (

@@ -676,49 +676,48 @@ export class Bookings {
       )
         throw Error("booking_forbidden");
       // Recovery commands must still work when intent inference is unavailable.
-      if (
-        !privateReply &&
+      const exactHistory =
         /^(?:(?:小哈|福音車預約|場地預約|腓利)[，,、\s]+)?我的預約[。.!！?？]*$/u.test(
           payload.query.trim(),
-        )
-      ) {
-        return continuation("本人預約資料及審核結果會在私訊顯示。", list, true);
-      }
-      const intent: BookingIntent = payload.pageCursor
-        ? {
-            action: "status",
-            resource: payload.pageResource || null,
-            from: null,
-            to: null,
-            purpose: null,
-          }
-        : await this.ports
-            .interpret({
-              id: row.id,
-              group: group.id,
-              actor,
-              question: payload.query.replace(
-                /#[a-f0-9-]{8,36}/gi,
-                "#預約編號",
-              ),
-              resources:
-                (privateReply ? history?.resources : undefined) ??
-                resources.map(({ name, key }) => ({ name, key })),
-              now: payload.queryPublishedAt
-                ? new Date(payload.queryPublishedAt)
-                : row.published_at,
-              authorize,
-            })
-            .catch((e) => {
-              if (privateReply) throw e;
-              return {
-                action: "unsupported" as const,
-                resource: null,
-                from: null,
-                to: null,
-                purpose: null,
-              };
-            });
+        ) &&
+        (!payload.query.trim().startsWith("腓利") ||
+          client.profile === "vehicle");
+      const intent: BookingIntent =
+        payload.pageCursor || exactHistory
+          ? {
+              action: "status",
+              resource: payload.pageResource || null,
+              from: null,
+              to: null,
+              purpose: null,
+            }
+          : await this.ports
+              .interpret({
+                id: row.id,
+                group: group.id,
+                actor,
+                question: payload.query.replace(
+                  /#[a-f0-9-]{8,36}/gi,
+                  "#預約編號",
+                ),
+                resources:
+                  (privateReply ? history?.resources : undefined) ??
+                  resources.map(({ name, key }) => ({ name, key })),
+                now: payload.queryPublishedAt
+                  ? new Date(payload.queryPublishedAt)
+                  : row.published_at,
+                authorize,
+              })
+              .catch((e) => {
+                if (privateReply) throw e;
+                return {
+                  action: "unsupported" as const,
+                  resource: null,
+                  from: null,
+                  to: null,
+                  purpose: null,
+                };
+              });
       if (intent.action === "unsupported")
         return privateReply ? { text: help } : continuePrivately();
       if (
