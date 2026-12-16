@@ -86,3 +86,11 @@ For a closed vehicle pilot while LINE Login is in development, set
 `liffId` for identity checks. The channel suppresses LIFF actions and routes,
 and keeps private chat continuation. Omit this flag on standby and venue
 profiles. Changes to this flag require a new exact scope digest.
+
+In the vehicle-only private pilot the group reply opens the verified official
+account chat with a prefilled continuation. Send it to resume within 30 minutes.
+This does not confirm a booking. Without the button, privately send
+「繼續預約」 or 「我要預約 車名 日期 時段 用途」. With multiple requests, add the
+R reference after the command. References select only the sender's eligible
+context. The normal membership, binding, source and confirmation checks still
+apply. If bot identity cannot be verified, no link is offered.

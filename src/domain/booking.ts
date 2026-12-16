@@ -245,6 +245,7 @@ type Ports = {
     Partial<Pick<BookingClient, "profile" | "change" | "emailChallenge">>;
   liffId?: string;
   vehicleHistoryUrl?: string;
+  vehicleAction?: (context: string, resume: boolean) => Promise<ReplyAction>;
   member: (group: string, actor: string) => Promise<boolean>;
   interpret: (input: BookingQuestion) => Promise<BookingIntent>;
 };
@@ -332,6 +333,7 @@ export class Bookings {
       preamble: string,
       identity?: { actorUserId: string; bindingGeneration: number },
       resume = false,
+      retrying = false,
     ) => {
       await authorize();
       if (!origin) throw Error("booking_context_unavailable");
@@ -359,6 +361,26 @@ export class Bookings {
         )
       ).rows[0];
       if (!context) throw Error("booking_context_unavailable");
+      if (this.ports.vehicleAction) {
+        const button = retrying
+          ? undefined
+          : await this.ports
+              .vehicleAction(context.id, resume)
+              .catch(() => undefined);
+        return {
+          text:
+            preamble +
+            "\n" +
+            (button
+              ? "點下方按鈕，在私訊送出預填訊息。電腦版可"
+              : "請在 30 分鐘內") +
+            "私訊「繼續預約」。多筆時請加上 R" +
+            context.id.slice(0, 8) +
+            "。",
+          actions: button ? [button] : undefined,
+          beforeReply: authorize,
+        };
+      }
       const actions = this.ports.liffId
         ? [
             {
@@ -469,7 +491,7 @@ export class Bookings {
             "暫時無法確認送件結果。請按「重試送件」，或在本人私訊查詢預約。";
           const response: Reply = privateReply
             ? { text: message }
-            : await continuation(message, identity);
+            : await continuation(message, identity, false, true);
           return {
             text: response.text,
             actions: [
@@ -988,7 +1010,9 @@ export class Bookings {
           };
         const { from, to } = intent;
         if (!payload.contextId) throw Error("booking_context_unavailable");
-        const follow = "預約 " + payload.contextId + " ";
+        const follow = this.ports.vehicleAction
+          ? "預約 R" + payload.contextId.slice(0, 8) + " "
+          : "預約 " + payload.contextId + " ";
         if (
           !from ||
           !to ||
@@ -1144,7 +1168,18 @@ export class Bookings {
       }
       if (intent.action === "availability")
         return {
-          text: resource.name + " " + when + " 目前有空檔。",
+          text:
+            resource.name +
+            " " +
+            when +
+            " 目前有空檔。" +
+            (privateReply && this.ports.vehicleAction && payload.contextId
+              ? "\n如要借車，請直接在這裡輸入「我要預約 " +
+                resource.name +
+                " 日期、起訖時間、用途」。多筆時在「我要預約」後加上 R" +
+                payload.contextId.slice(0, 8) +
+                "。"
+              : ""),
           beforeReply: checkWindow,
         };
       const purpose = intent.purpose?.trim();
@@ -1241,7 +1276,9 @@ export class Bookings {
         return { text: vehicleUnavailable, beforeReply: authorize };
       if (e instanceof DependencyError && !privateReply && origin) {
         return continuation(
-          "請在本帳號私訊確認預約資訊。首次使用請先輸入「綁定」，再使用以下指令。",
+          this.ports.vehicleAction
+            ? "請在本人私訊確認預約資訊。未連結教會帳號時，請先私訊「綁定」。"
+            : "請在本帳號私訊確認預約資訊。首次使用請先輸入「綁定」，再使用以下指令。",
           undefined,
           !!payload.query,
         );

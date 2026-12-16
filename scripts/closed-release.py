@@ -264,8 +264,8 @@ def verify(actual, expected):
 # Source e0efc00d00b2d7c515750ad4326b954c8eec5069, attested by release 46952102180.
 BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
 
-# Source b40c7b70b24ba59eb5bf22106f9d8765a01d19d2, attested by release 49709499206 attempt 1.
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:0c9cc92bc9f5ece84c9cd785d01e1e8b1ae81ce79b5e273dc79221a966db281f'
+# Source fea7a1a975f2ccec6157d92eb65948274210c93b, attested by release 49718767837 attempt 1.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:f163abdc362c72ae4e1782fbee0e01b0bef540655e17201e3c174d0b383e59fb'
 
 # The deployed API already serves the scoped pilot. Both prior and candidate
 # writers must match the exact same reviewed identities and group policy.

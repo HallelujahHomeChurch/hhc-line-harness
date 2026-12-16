@@ -589,3 +589,39 @@ test("invalid official identity cannot issue a binding token", async () => {
     assert.deepEqual(paths, ["/v2/bot/info"]);
   }
 });
+
+test("vehicle card cannot redirect to another official account or embed borrower content", async () => {
+  const bot = "U" + "1".repeat(32);
+  const client = new LineClient("fixture", async (url) => {
+    if (String(url).endsWith("/v2/bot/info"))
+      return Response.json({
+        userId: bot,
+        basicId: "@vehicle",
+        displayName: "Van",
+      });
+    return Response.json({ sentMessages: [] });
+  });
+  const action = await client.vehicleAction(
+    bot,
+    "11111111-1111-4111-8111-111111111111",
+    true,
+  );
+  await client.reply("token", "continue", [action]);
+  for (const uri of [
+    action.uri!.replace("%40vehicle", "%40other"),
+    action.uri! + "&extra=1",
+    action.uri!.replace("line.me", "external.invalid"),
+    action.uri!.replace("%20", "%2520"),
+    action.uri! + "%20private",
+  ])
+    await assert.rejects(
+      client.reply("token", "continue", [
+        { label: action.label, vehicleCard: true, uri },
+      ]),
+      /invalid_reply/,
+    );
+  await assert.rejects(
+    client.reply("token", "continue", [action, action]),
+    /invalid_reply/,
+  );
+});

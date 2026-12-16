@@ -5,7 +5,66 @@ export interface ReplyReceipt {
 export type ReplyAction = (
   | { label: string; data: string; uri?: never }
   | { label: string; uri: string; data?: never }
-) & { setupCard?: true };
+) & { setupCard?: true; vehicleCard?: true };
+
+function vehicleMessage(actions: ReplyAction[], base?: string) {
+  const a = actions[0];
+  if (
+    actions.length !== 1 ||
+    !a?.vehicleCard ||
+    a.setupCard ||
+    a.data !== undefined ||
+    a.label !== "繼續預約" ||
+    !a.uri ||
+    !base ||
+    !a.uri.startsWith(base)
+  )
+    throw Error("invalid_reply");
+  const id = a.uri
+    .slice(base.length)
+    .match(/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/)?.[0];
+  if (
+    !id ||
+    !["繼續", "查詢"].some(
+      (verb) => a.uri === base + encodeURIComponent("預約 " + id + " " + verb),
+    )
+  )
+    throw Error("invalid_reply");
+  return {
+    type: "flex",
+    altText: "福音車預約 · 請由發起人開啟私訊",
+    contents: {
+      type: "bubble",
+      size: "kilo",
+      body: {
+        type: "box",
+        layout: "vertical",
+        contents: [
+          { type: "text", text: "福音車預約", weight: "bold", size: "lg" },
+          {
+            type: "text",
+            text: "限本人在 30 分鐘內開啟。到私訊按傳送，確認前不會送單。",
+            wrap: true,
+            size: "sm",
+            margin: "md",
+          },
+        ],
+      },
+      footer: {
+        type: "box",
+        layout: "vertical",
+        contents: [
+          {
+            type: "button",
+            style: "primary",
+            color: "#136B55",
+            action: { type: "uri", uri: a.uri, label: a.label },
+          },
+        ],
+      },
+    },
+  };
+}
 // A setup card stays with the original group message after other participants post.
 function setupMessage(actions: ReplyAction[], adminOrigin: string | undefined) {
   if (
@@ -71,6 +130,7 @@ function setupMessage(actions: ReplyAction[], adminOrigin: string | undefined) {
 export class LineClient {
   readonly http: ServiceClient;
   readonly adminOrigin?: string;
+  private vehicleBase?: string;
   constructor(
     token: string,
     fetcher: typeof fetch = fetch,
@@ -97,9 +157,11 @@ export class LineClient {
     actions?: ReplyAction[],
     options?: { quoteToken?: string },
   ): Promise<ReplyReceipt> {
-    const card = actions?.some((a) => a.setupCard)
-      ? setupMessage(actions, this.adminOrigin)
-      : undefined;
+    const card = actions?.some((a) => a.vehicleCard)
+      ? vehicleMessage(actions, this.vehicleBase)
+      : actions?.some((a) => a.setupCard)
+        ? setupMessage(actions, this.adminOrigin)
+        : undefined;
     if (
       !token ||
       token.length > 512 ||
@@ -198,8 +260,7 @@ export class LineClient {
     }
     return result.userId === user;
   }
-  async bindingDetails(user: string, expectedBotId: string) {
-    if (!/^U[0-9a-f]{32}$/.test(user)) throw new Error("invalid_line_identity");
+  private async officialAccount(expectedBotId: string) {
     const info = await this.http.json("/v2/bot/info", "GET");
     if (
       !/^U[0-9a-f]{32}$/.test(expectedBotId) ||
@@ -213,6 +274,26 @@ export class LineClient {
       /[\p{Cc}]/u.test(info.displayName)
     )
       throw Error("invalid_line_identity");
+    return { basicId: info.basicId, name: info.displayName };
+  }
+  async vehicleAction(
+    expectedBotId: string,
+    context: string,
+    resume: boolean,
+  ): Promise<ReplyAction> {
+    const info = await this.officialAccount(expectedBotId);
+    this.vehicleBase =
+      "https://line.me/R/oaMessage/" + encodeURIComponent(info.basicId) + "/?";
+    const command = "預約 " + context + (resume ? " 繼續" : " 查詢");
+    return {
+      vehicleCard: true,
+      label: "繼續預約",
+      uri: this.vehicleBase + encodeURIComponent(command),
+    };
+  }
+  async bindingDetails(user: string, expectedBotId: string) {
+    if (!/^U[0-9a-f]{32}$/.test(user)) throw new Error("invalid_line_identity");
+    const info = await this.officialAccount(expectedBotId);
     const result = await this.http.json(
       `/v2/bot/user/${user}/linkToken`,
       "POST",
@@ -224,8 +305,7 @@ export class LineClient {
       throw new Error("dependency_unavailable");
     return {
       linkToken: result.linkToken,
-      name: info.displayName,
-      basicId: info.basicId,
+      ...info,
     };
   }
 }
