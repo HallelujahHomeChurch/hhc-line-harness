@@ -216,7 +216,7 @@ test(
     const interactions = new Interactions(store, registration, {
       binding: async () => {
         bindings++;
-        return "https://account.invalid/bind";
+        return "https://account.invalid/line/bind#token=synthetic";
       },
       finalize: async () => {},
       send,
@@ -247,7 +247,27 @@ test(
       await store.ingest(e, (c, e, g) => interactions.record(c, e, g));
       await interactions.processOne();
     }
-    await message();
+    const deliveries = interactions.deliveries;
+    const reserve = deliveries.reserve.bind(deliveries);
+    let staged: string | undefined;
+    deliveries.reserve = async (id) => {
+      staged = (
+        await pool.query(
+          "SELECT body FROM deliveries WHERE id=$1 AND state='pending'",
+          [id],
+        )
+      ).rows[0]?.body;
+      return reserve(id);
+    };
+    try {
+      await message();
+    } finally {
+      deliveries.reserve = reserve;
+    }
+    assert.ok(staged);
+    assert.doesNotMatch(staged, /#token=|https:/);
+    assert.match(sent.at(-1)!.text, /#token=synthetic/);
+
     assert.equal(bindings, 1);
     bound = true;
     await message();

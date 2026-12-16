@@ -576,7 +576,26 @@ for (const liffEnabled of [true, false])
           "private binding verifies the bot and provides the paired account name and ID",
           async () => {
             assert.equal(await event("group", text("綁定")), false);
-            assert.equal(await event("user", text("綁定")), true);
+            const deliveries = channel.interactions.deliveries;
+            const reserve = deliveries.reserve.bind(deliveries);
+            let staged: string | undefined;
+            deliveries.reserve = async (id) => {
+              staged = (
+                await pool.query(
+                  "SELECT body FROM deliveries WHERE id=$1 AND state='pending'",
+                  [id],
+                )
+              ).rows[0]?.body;
+              return reserve(id);
+            };
+            try {
+              assert.equal(await event("user", text("綁定")), true);
+            } finally {
+              deliveries.reserve = reserve;
+            }
+            assert.ok(staged);
+            assert.doesNotMatch(staged, /#token=|https:/);
+
             assert.ok(outputs.at(-1)!.text.endsWith(bindingURL));
             assert.equal(linkTokens, 1);
             assert.equal(bindingRequests, 1);
