@@ -109,3 +109,17 @@ Verify the signed join before testing a preview. Check the active booking-only
 group and zero general sources. A rollback after membership changes requires
 restoring a working LINE identity and a new join. Retiring the former account
 permanently removes that option. Keep Login and LIFF separate.
+
+### 小哈的 LINE 預約頁
+
+在已核准的租車群輸入「小哈 預約行事曆」或「小哈 我的預約」，由本人開啟 30 分鐘內有效的入口。連結不保留時段。直接指定車名、日期和時間仍使用群內確認，還車與照片在登入後的個人頁面處理。
+
+Configure a separate booking LIFF under the existing helper Login channel with
+the openid scope and the booking site's vehicle endpoint. Keep LINE_LIFF_ID
+for private search. Publish the booking frontend first. During application-only
+release supply helper_vehicle_liff_id together with both existing vehicle scope
+digests. Only the helper API receives this public ID. There is no additional
+webhook. The server verifies the Login audience, LINE actor, active membership,
+group revision, resource scope and current Account binding. A blank booking ID
+on the pre-launch baseline keeps the entry closed. Retain the reviewed
+configuration for baseline verification on later releases.

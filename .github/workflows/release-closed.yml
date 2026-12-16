@@ -24,6 +24,11 @@ on:
         type: string
         required: false
         default: ''
+      helper_vehicle_liff_id:
+        description: Public ID of the reviewed helper booking LIFF. Leave empty to keep it disabled.
+        type: string
+        required: false
+        default: ''
       booking_expand_034:
         description: Migrate the reviewed booking 032–034 expansion while the verified helper continues serving.
         type: boolean
@@ -99,6 +104,7 @@ jobs:
       SERVING: ${{ inputs.serving }}
       FILE_WRITES_LIVE: ${{ inputs.file_writes_live }}
       APPLICATION_ONLY: ${{ inputs.application_only }}
+      HELPER_VEHICLE_LIFF_ID: ${{ inputs.helper_vehicle_liff_id }}
       HELPER_VEHICLE_SHA256: ${{ inputs.helper_vehicle_sha256 }}
       VEHICLE_PILOT_SHA256: ${{ inputs.vehicle_pilot_sha256 }}
       BOOKING_EXPAND_034: ${{ inputs.booking_expand_034 }}

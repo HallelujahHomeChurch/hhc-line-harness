@@ -1,3 +1,4 @@
+import { BookingLiff } from "./booking-liff.ts";
 import {
   helperVehicle,
   vehicleDigest,
@@ -158,22 +159,45 @@ export function createRuntime(
       : [];
   const scope = config.booking?.helperVehicle;
   const groups: Record<string, string[]> = {};
+  const identity = new LineIdentity(config.lineLoginChannelId, fetcher);
+  const isBound = async (id: string) => (await account.authority(id)).bound;
+  const binding = async (id: string, guard?: () => Promise<void>) => {
+    const details = await line.bindingDetails(id, config.botId);
+    await guard?.();
+    return account.binding(id, details);
+  };
+  let helperBookingLiff: BookingLiff | undefined;
   let bookings: Bookings | undefined;
   if (scope && models && config.booking) {
     const origins = bookingOrigins(config.accountOrigin);
     if (origins.operations !== config.booking.origin)
       throw Error("invalid_booking_deployment");
+    const client = new BookingClient(
+      config.booking.origin,
+      config.booking.token,
+      "vehicle",
+      fetcher,
+      vehicleDigest(config.channelId, scope),
+    );
+    const member = (g: string, u: string) => line.member(g, u);
+    if (scope.liffId)
+      helperBookingLiff = new BookingLiff(
+        store,
+        groups,
+        client,
+        (t) => identity.verify(t),
+        member,
+        binding,
+        origins.booking,
+        { isBound },
+      );
     bookings = new Bookings(store, groups, {
       helperVehicle: true,
+      liffId: scope.liffId,
+      isBound,
       vehicleHistoryUrl: origins.booking + "/reservations",
-      client: new BookingClient(
-        config.booking.origin,
-        config.booking.token,
-        "vehicle",
-        fetcher,
-        vehicleDigest(config.channelId, scope),
-      ),
-      member: (g, u) => line.member(g, u),
+      client,
+      member,
       interpret: bookingInterpreter(store, models),
     });
   }
@@ -185,8 +209,7 @@ export function createRuntime(
     groupTurns: conversations.groupTurns,
     sourceEdits,
     liffId: config.liffId,
-    binding: async (id) =>
-      account.binding(id, await line.bindingDetails(id, config.botId)),
+    binding,
     finalize: (id, nonce, result, eventId) =>
       account.finalize(id, nonce, result, eventId),
     send: (token, text, actions, options) =>
@@ -198,7 +221,6 @@ export function createRuntime(
     : undefined;
   const sourceAccess = new SourceAccess(store);
   const retainedAccess = new RetainedAccess(store);
-  const identity = new LineIdentity(config.lineLoginChannelId, fetcher);
   const assetContent = new AssetOriginalClient(
     config.assetOrigin,
     config.assetToken,
@@ -218,6 +240,7 @@ export function createRuntime(
     : undefined;
   return {
     bookingChannels,
+    helperBookingLiff,
     checkDatabase: async () => {
       const row = (
         await pool.query("SELECT mode,generation FROM runtime_state")

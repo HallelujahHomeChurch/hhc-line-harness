@@ -250,6 +250,7 @@ type Ports = {
   > &
     Partial<Pick<BookingClient, "profile" | "change" | "emailChallenge">>;
   liffId?: string;
+  isBound?: (actor: string) => Promise<boolean>;
   vehicleHistoryUrl?: string;
   vehicleAction?: (context: string, resume: boolean) => Promise<ReplyAction>;
   member: (group: string, actor: string) => Promise<boolean>;
@@ -356,9 +357,10 @@ export class Bookings {
       identity?: { actorUserId: string; bindingGeneration: number },
       resume = false,
       retrying = false,
+      calendar = false,
     ) => {
       await authorize();
-      if (inGroup)
+      if (inGroup && !calendar)
         return {
           text: retrying
             ? "暫時無法確認結果，請重試同一筆送件。"
@@ -390,6 +392,26 @@ export class Bookings {
         )
       ).rows[0];
       if (!context) throw Error("booking_context_unavailable");
+      if (inGroup && calendar) {
+        if (!this.ports.liffId) throw Error("booking_disabled");
+        const history = payload.query?.includes("我的預約");
+        return {
+          text: "請由發起人開啟個人預約頁。入口 30 分鐘內有效，開啟不會送單。",
+          actions: [
+            {
+              label: history ? "查看我的預約" : "開啟預約行事曆",
+              bookingPortal: true as const,
+              uri:
+                "https://liff.line.me/" +
+                this.ports.liffId +
+                "?context=" +
+                context.id +
+                (history ? "&view=history" : ""),
+            },
+          ],
+          beforeReply: authorize,
+        };
+      }
       if (this.ports.vehicleAction) {
         const button = retrying
           ? undefined
@@ -688,6 +710,13 @@ export class Bookings {
         };
       if (!payload.query?.trim() || [...payload.query].length > 1000)
         return { text: "請用 1000 字以內說明資源、用途和時段。" };
+      const calendar =
+        inGroup &&
+        this.ports.helperVehicle &&
+        !!this.ports.liffId &&
+        /^(?:(?:小哈|福音車預約)[，,、\s]+)?(?:開啟)?(?:預約行事曆|預約月曆|預約|我的預約|借車)[。.!！?？]*$/u.test(
+          payload.query.trim().replace(/^[，,、]\s*/u, ""),
+        );
       // The destination authorizes the owner independently via their session or guest proof.
       if (
         this.ports.vehicleHistoryUrl &&
@@ -710,6 +739,12 @@ export class Bookings {
       } catch (e) {
         if (!(e instanceof DependencyError) || ![403, 428].includes(e.status))
           throw e;
+        if (
+          calendar &&
+          e.status === 403 &&
+          (await this.ports.isBound?.(actor)) === false
+        )
+          return continuation("", undefined, false, false, true);
         if (inGroup) throw e;
         eligibilityError = e;
         history = await client.status(actor, allowed);
@@ -719,6 +754,7 @@ export class Bookings {
           resources: [],
         };
       }
+      if (calendar) return continuation("", list, false, false, true);
       if (payload.contextId) {
         const verified = await this.store.pool.query(
           "UPDATE booking_contexts SET actor_user_id=$2,binding_generation=$3 WHERE id=$1 AND (actor_user_id IS NULL OR (actor_user_id=$2 AND binding_generation=$3)) AND expires_at>$4",

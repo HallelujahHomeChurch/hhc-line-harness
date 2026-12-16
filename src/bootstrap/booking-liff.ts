@@ -62,21 +62,29 @@ type Action = keyof typeof inputs;
 type Identity = { actorUserId: string; bindingGeneration: number };
 export class BookingLiff {
   readonly publicOrigin: string;
+  readonly helperVehicle?: { isBound: (actor: string) => Promise<boolean> };
   readonly store: Store;
   readonly groups: Record<string, string[]>;
   readonly client: BookingClient;
   readonly identity: (token: string) => Promise<string>;
   readonly member: (group: string, actor: string) => Promise<boolean>;
-  readonly binding: (actor: string) => Promise<string>;
+  readonly binding: (
+    actor: string,
+    guard?: () => Promise<void>,
+  ) => Promise<string>;
   constructor(
     store: Store,
     groups: Record<string, string[]>,
     client: BookingClient,
     identity: (token: string) => Promise<string>,
     member: (group: string, actor: string) => Promise<boolean>,
-    binding: (actor: string) => Promise<string>,
+    binding: (actor: string, guard?: () => Promise<void>) => Promise<string>,
     publicOrigin: string,
+    helperVehicle?: { isBound: (actor: string) => Promise<boolean> },
   ) {
+    this.helperVehicle = helperVehicle;
+    if (helperVehicle && client.profile !== "vehicle")
+      throw Error("invalid_helper_profile");
     this.publicOrigin = publicOrigin;
     this.store = store;
     this.groups = groups;
@@ -93,13 +101,15 @@ export class BookingLiff {
     key?: string,
   ) {
     const actor = await this.identity(token);
-    const ctx = (
-      await this.store.pool.query(
-        `SELECT b.actor_user_id,b.binding_generation,g.id,g.line_group_id FROM booking_contexts b JOIN groups g ON g.id=b.group_id AND g.revision=b.group_revision JOIN runtime_state r ON r.mode='open' AND b.runtime_generation=r.generation
+    const currentContext = async () =>
+      (
+        await this.store.pool.query(
+          `SELECT b.actor_user_id,b.binding_generation,g.id,g.line_group_id FROM booking_contexts b JOIN groups g ON g.id=b.group_id AND g.revision=b.group_revision JOIN runtime_state r ON r.mode='open' AND b.runtime_generation=r.generation
      WHERE b.id=$1 AND b.actor_id=$2 AND b.expires_at>$3 AND g.channel_id=$4 AND g.state='active' AND g.booking_only AND NOT EXISTS (SELECT 1 FROM source_tombstones WHERE source_key=b.source_key)`,
-        [context, actor, this.store.now(), this.store.channelId],
-      )
-    ).rows[0];
+          [context, actor, this.store.now(), this.store.channelId],
+        )
+      ).rows[0];
+    const ctx = await currentContext();
     const keys = ctx && this.groups[ctx.id];
     if (!keys || !(await this.member(ctx.line_group_id, actor)))
       throw new DependencyError(403);
@@ -110,8 +120,27 @@ export class BookingLiff {
       !keys.includes(input.resourceKey)
     )
       throw new DependencyError(403);
-    if (action === "bind") return { bindingUrl: await this.binding(actor) };
+    const helper = this.helperVehicle;
+    const requireUnbound = async () => {
+      if (!helper || ctx.actor_user_id || (await helper.isBound(actor)))
+        throw new DependencyError(403);
+      const current = await currentContext();
+      if (!current || current.actor_user_id || current.id !== ctx.id)
+        throw new DependencyError(403);
+    };
+    if (action === "bind") {
+      if (!helper) return { bindingUrl: await this.binding(actor) };
+      await requireUnbound();
+      const bindingUrl = await this.binding(actor, requireUnbound);
+      if (!(await this.member(ctx.line_group_id, actor)))
+        throw new DependencyError(403);
+      await requireUnbound();
+      return { bindingUrl };
+    }
     const fence = async (current: Identity) => {
+      // A group lookup can outlive the entry. Check the local revision last.
+      if (!(await this.member(ctx.line_group_id, actor)))
+        throw new DependencyError(403);
       const row = await this.store.pool.query(
         `UPDATE booking_contexts b SET actor_user_id=$2,binding_generation=$3 FROM groups g,runtime_state r WHERE b.id=$1 AND g.id=b.group_id AND g.state='active' AND g.revision=b.group_revision AND r.mode='open' AND r.generation=b.runtime_generation AND (b.actor_user_id IS NULL OR (b.actor_user_id=$2 AND b.binding_generation=$3)) AND b.expires_at>$4 AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=b.source_key)`,
         [
@@ -121,12 +150,37 @@ export class BookingLiff {
           this.store.now(),
         ],
       );
-      if (!row.rowCount || !(await this.member(ctx.line_group_id, actor)))
-        throw new DependencyError(403);
+      if (!row.rowCount) throw new DependencyError(403);
     };
+    // Scope is independent of the ordinary public catalogue. Recheck it for
+    // every helper request, even private history reads and changes.
+    const scoped = this.helperVehicle
+      ? await this.client.resources(actor, keys).catch(async (e: unknown) => {
+          if (
+            action === "resources" &&
+            !ctx.actor_user_id &&
+            e instanceof DependencyError &&
+            e.status === 403
+          ) {
+            await requireUnbound();
+            throw new DependencyError(403, "booking_link_required");
+          }
+          throw e;
+        })
+      : undefined;
+    if (scoped) {
+      if (
+        keys.length !== 1 ||
+        scoped.resources.length !== 1 ||
+        scoped.resources[0]?.key !== keys[0] ||
+        scoped.resources[0]?.vehicleGroupVisible !== true
+      )
+        throw new DependencyError(403);
+      await fence(scoped);
+    }
     if (action === "resources") {
-      const result = await this.client.resources(actor, keys);
-      await fence(result);
+      const result = scoped ?? (await this.client.resources(actor, keys));
+      if (!scoped) await fence(result);
       return { resources: result.resources, maskedEmail: result.maskedEmail };
     }
     if (action === "availability") {
@@ -137,6 +191,8 @@ export class BookingLiff {
         r.from,
         r.to,
       );
+      if (scoped && result.vehicleGroupVisible !== true)
+        throw new DependencyError(403);
       await fence(result);
       return {
         busyIntervals: result.busyIntervals,
