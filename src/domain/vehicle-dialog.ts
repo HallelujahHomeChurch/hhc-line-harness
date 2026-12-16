@@ -84,17 +84,19 @@ function day(text: string, now: Date) {
   return today.toISOString().slice(0, 10);
 }
 function vehicleText(s: string) {
-  return (
-    s
-      .trim()
-      .replace(/^(?:小哈|福音車預約)[，,、\s]+/u, "")
-      .replace(/^[，,、]\s*/u, "")
-      .replace(/[。.!！?？]+$/u, "")
-      // Never concatenate the last date digit with a following hour.
-      .replace(/(\d)\s+(?=\d)/gu, "$1,")
-      .replace(/\s+/gu, "")
-      .replace(/：/g, ":")
-  );
+  const cleaned = s
+    .trim()
+    .replace(/^(?:小哈|福音車預約)[，,、\s]+/u, "")
+    .replace(/^[，,、]\s*/u, "")
+    .replace(/[。.!！?？]+$/u, "")
+    // Never concatenate the last date digit with a following hour.
+    .replace(/(\d)\s+(?=\d)/gu, "$1,")
+    .replace(/\s+/gu, "")
+    .replace(/：/g, ":");
+  // In the older command the address itself also supplies the booking verb.
+  return /^\s*福音車預約[，,、\s]/u.test(s) && fragment(cleaned)
+    ? "預約" + cleaned
+    : cleaned;
 }
 const datePattern =
   /^(今天|明天|後天|(?:這個|這|本|下個|下)?(?:週|周|星期|禮拜)[一二三四五六日天]|(?:\d{4}[年/-])?\d{1,2}[月/-]\d{1,2}日?)/;

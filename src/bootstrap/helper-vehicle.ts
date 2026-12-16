@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { resourceKey } from "../providers/booking.ts";
-import { followUp, pendingEntry } from "../domain/vehicle-dialog.ts";
+import {
+  followUp,
+  pendingEntry,
+  parseVehicle,
+} from "../domain/vehicle-dialog.ts";
 import { bookingInteraction } from "../domain/booking.ts";
 import type { Interactions } from "../domain/interactions.ts";
 import type { LineEvent } from "../domain/events.ts";
@@ -112,6 +116,7 @@ export function helperVehicle(
             action.kind === "booking-query" && followUp(action.payload.query!);
           if (
             (!fragment &&
+              !parseVehicle(action.payload.query!, e.publishedAt) &&
               !/(預約|借車|還車|借用|福音車|用車|可借|有空|空檔|改期|歸還|停借|借單|改時間|改到|改成|能借|可以借|查空檔|想借|要借|幫我借|借大白)/u.test(
                 text,
               )) ||

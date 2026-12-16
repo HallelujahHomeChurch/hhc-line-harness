@@ -335,6 +335,15 @@ test(
       /測試車.*12\/5.*11:00.*14:00.*教會用車/s,
     );
     assert.ok(confirm());
+    const classic = "福音車預約 12 月 22 日 10:00 到 11:00";
+    assert.equal(await ask(classic), true);
+    assert.ok(confirm());
+    await ask("小哈，幫我改期到週六");
+    assert.equal(await ask(classic), true);
+    assert.ok(confirm());
+    assert.match(answers.at(-1)!.text, /12\/22.*10:00.*11:00/);
+    assert.equal(await ask("小哈，我想改為下週六上午9點到中午12點"), true);
+    assert.ok(answers.at(-1)!.actions?.[0]?.uri?.endsWith("&view=history"));
     const follow = "小哈，上午11點到下午2點";
     assert.equal(await ask(follow), false);
     const question = "小哈，幫我預約週六";
