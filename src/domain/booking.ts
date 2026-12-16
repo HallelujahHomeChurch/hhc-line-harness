@@ -9,6 +9,7 @@ import {
   sealHint,
   windowFor,
   type VehicleWindow,
+  type VehicleParts,
 } from "./vehicle-dialog.ts";
 import { availableVehicles, compareInstants } from "./vehicle-availability.ts";
 import { randomUUID } from "node:crypto";
@@ -397,7 +398,7 @@ export class Bookings {
             identity?.actorUserId,
             identity?.bindingGeneration,
             contextId,
-            hint
+            hint || priorSources.length
               ? sealHint(this.store, contextId, hint, priorSources)
               : resume && payload.query
                 ? this.store.cipher.sealPayload(
@@ -858,10 +859,7 @@ export class Bookings {
         );
         return { ...response, text: message + "\n" + response.text };
       };
-      const prompt = async (parsed: {
-        parts: Parameters<typeof askVehicle>[5]["parts"];
-        ask: string;
-      }) => {
+      const prompt = async (parsed: { parts: VehicleParts; ask: string }) => {
         if (!single || !origin) throw Error("booking_forbidden");
         if (priorSources.length >= 3)
           return { text: guidance, beforeReply: authorize };
@@ -895,10 +893,9 @@ export class Bookings {
           previous?.parts,
           single.name,
         );
-        if (parsed && "error" in parsed)
-          return { text: parsed.error, beforeReply: authorize };
+
         if (parsed?.parts && parsed.ask) return prompt(parsed);
-        if (parsed?.action && parsed.from && parsed.to)
+        if (parsed && "action" in parsed)
           spoken = {
             action: parsed.action,
             resource: single.key,

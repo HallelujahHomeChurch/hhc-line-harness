@@ -4,14 +4,14 @@ import type { PoolClient } from "pg";
 import { z } from "zod";
 import { bookingInputTime, bookingPurpose } from "../providers/booking.ts";
 
-type Parts = {
+export type VehicleParts = {
   action: "reserve" | "availability" | "reschedule";
   purpose?: string;
   day?: string;
   start?: string;
   end?: string;
 };
-type Pending = { parts: Parts; sources: string[]; resource: string };
+type Pending = { parts: VehicleParts; sources: string[]; resource: string };
 export type VehicleWindow = {
   kind: "overlap" | "reschedule";
   startsAt: string;
@@ -84,27 +84,40 @@ function day(text: string, now: Date) {
   return today.toISOString().slice(0, 10);
 }
 function vehicleText(s: string) {
-  return s
-    .trim()
-    .replace(/^(?:小哈|福音車預約)[，,、\s]+/u, "")
-    .replace(/^[，,、]\s*/u, "")
-    .replace(/[。.!！?？]+$/u, "")
-    .replace(/\s+/gu, "")
-    .replace(/：/g, ":");
+  return (
+    s
+      .trim()
+      .replace(/^(?:小哈|福音車預約)[，,、\s]+/u, "")
+      .replace(/^[，,、]\s*/u, "")
+      .replace(/[。.!！?？]+$/u, "")
+      // Never concatenate the last date digit with a following hour.
+      .replace(/(\d)\s+(?=\d)/gu, "$1,")
+      .replace(/\s+/gu, "")
+      .replace(/：/g, ":")
+  );
 }
 const datePattern =
   /^(今天|明天|後天|(?:這個|這|本|下個|下)?(?:週|周|星期|禮拜)[一二三四五六日天]|(?:\d{4}[年/-])?\d{1,2}[月/-]\d{1,2}日?)/;
 function fragment(text: string) {
   text = text
-    .replace(/^(?:就|那就|我要|時間是|日期是|取車時間是|取車)/, "")
-    .replace(/(?:吧|就好|謝謝|還車)$/, "");
+    .replace(/^(?:就|那就|我要|時間是|日期是)/, "")
+    .replace(/(?:吧|就好|謝謝)$/, "");
   const date = text.match(datePattern)?.[0];
-  let rest = text
-    .slice(date?.length ?? 0)
-    .replace(/^[，,從]/, "")
-    .replace(/[，,](?=到|至)/, "");
-  const ending = /^(?:到|至|還車)/.test(rest);
-  if (ending) rest = rest.replace(/^(?:到|至|還車)/, "");
+  const tail = text.slice(date?.length ?? 0);
+  if (date && /\d$/.test(date) && /^\d/.test(tail)) return;
+  let rest = tail.replace(/^[，,從]/, "").replace(/[，,](?=到|至)/, "");
+  const pickup = /^(?:取車時間是|取車)/.test(rest) || /取車$/.test(rest);
+  rest = rest
+    .replace(/^(?:取車時間是|取車)/, "")
+    .replace(/取車[，,]?(?=凌晨|早上|上午|中午|下午|晚上|[0-9])/, "到")
+    .replace(/[，,](?=還車.)/, "到")
+    .replace(/取車(?=到|至|$)/, "")
+    .replace(/([到至])還車/, "$1");
+  const ending =
+    /^(?:到|至|還車)/.test(rest) ||
+    (/還車$/.test(rest) && !/[到至~～-]/.test(rest));
+  if (pickup && ending) return;
+  rest = rest.replace(/^(?:到|至|還車時間是|還車)/, "").replace(/還車$/, "");
   const times = rest.split(/(?:到|至|~|～|-)/);
   if (
     times.length > 2 ||
@@ -118,7 +131,7 @@ function fragment(text: string) {
     )
   )
     return;
-  return { date, times, ending };
+  return { date, times, ending, pickup };
 }
 export function followUp(query: string) {
   return !!fragment(vehicleText(query));
@@ -136,7 +149,7 @@ export function historyRequest(query: string) {
 export function parseVehicle(
   query: string,
   now: Date,
-  prior?: Parts,
+  prior?: VehicleParts,
   vehicle?: string,
 ) {
   let text = vehicleText(query);
@@ -169,12 +182,13 @@ export function parseVehicle(
   if (!action) return;
   const f = fragment(text);
   if (!f && text) return;
-  const parts: Parts = { ...prior, action };
+  const parts: VehicleParts = { ...prior, action };
   if (f?.date) {
     parts.day = day(f.date, now);
     if (!parts.day)
       return {
-        error: "請確認借車日期，例如「小哈，幫我預約週六上午11點到下午2點」。",
+        parts,
+        ask: "請在 5 分鐘內補上正確日期，例如「小哈，週六上午11點到下午2點」。",
       };
   }
   if (f?.times[0]) {
@@ -182,19 +196,20 @@ export function parseVehicle(
     const b = f.times[1] && clock(f.times[1]);
     if (!a || (f.times[1] && !b) || (f.ending && f.times.length > 1))
       return {
-        error:
-          "請用上午、下午或 24 小時制說明起訖時間，例如「小哈，預約週六 11:00 到 14:00」。",
+        parts,
+        ask: "請在 5 分鐘內用上午、下午或 24 小時制說明起訖時間，例如「小哈，上午11點到下午2點」。",
       };
     if (b) {
       parts.start = a;
       parts.end = b;
-    } else if (f.ending || (parts.start && !parts.end)) parts.end = a;
+    } else if (f.ending || (!f.pickup && parts.start && !parts.end))
+      parts.end = a;
     else parts.start = a;
   }
   if (parts.end && parts.start && parts.end <= parts.start)
     return {
-      error:
-        "還車時間要晚於取車時間。跨日請說明兩天的日期和時間，或輸入「小哈 預約行事曆」。",
+      parts: { ...parts, start: undefined, end: undefined },
+      ask: "還車時間要晚於取車時間。請在 5 分鐘內回覆小哈新的起訖時間，或輸入「小哈 預約行事曆」選擇跨日時段。",
     };
   return finishParts(parts);
 }
@@ -226,7 +241,7 @@ export function modelQuestion(intent: BookingIntent, query: string) {
   const result = finishParts({ action, day, start, end, purpose });
   return result.ask ? result : undefined;
 }
-function finishParts(parts: Parts) {
+function finishParts(parts: VehicleParts) {
   if (!parts.day || !parts.start || !parts.end) {
     const ask = !parts.day
       ? "哪一天用車？例如「小哈，週六」。"
@@ -372,7 +387,7 @@ export async function askVehicle(
 export function sealHint(
   store: Store,
   id: string,
-  vehicleWindow: VehicleWindow,
+  vehicleWindow: VehicleWindow | undefined,
   sources: string[],
 ) {
   return (
@@ -387,7 +402,7 @@ export function readHint(
   store: Store,
   id: string,
   data?: string,
-): { vehicleWindow: VehicleWindow; sources: string[] } | undefined {
+): { vehicleWindow?: VehicleWindow; sources: string[] } | undefined {
   if (!data?.startsWith("window:")) return;
   return JSON.parse(
     store.cipher.openPayload(data.slice(7), "vehicle-window:" + id),

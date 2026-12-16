@@ -369,6 +369,11 @@ test(
     await click(withdrawn);
     assert.equal(writes, 0);
     await ask(question);
+    await ask("小哈 3點到5點");
+    assert.match(answers.at(-1)!.text, /上午.*下午/);
+    await ask("小哈 下午3點到下午5點");
+    assert.match(answers.at(-1)!.text, /12\/5.*15:00.*17:00/);
+    await ask(question);
     gen++;
     await ask(follow);
     assert.equal(answers.at(-1)!.actions, undefined);
@@ -383,6 +388,21 @@ test(
     await ask("小哈 我之前有預約嗎");
     assert.ok(answers.at(-1)!.actions?.[0]?.uri?.endsWith("&view=history"));
     assert.ok(!answers.at(-1)!.text.includes(committed.id));
+    const firstChange = randomUUID();
+    await event({
+      message: {
+        id: firstChange,
+        type: "text",
+        text: "小哈 我想改期",
+        mentionsBot: false,
+      },
+    });
+    await ask("小哈 週六");
+    const partialChange = new URL(
+      answers.at(-1)!.actions![0]!.uri!,
+    ).searchParams.get("context")!;
+    await event({ type: "unsend", unsentMessageId: firstChange });
+    await assert.rejects(call("status", actor, partialChange), { status: 403 });
     await ask("小哈 我想改期到週六");
     assert.match(answers.at(-1)!.text, /幾點.*幾點/);
     await ask(follow);
