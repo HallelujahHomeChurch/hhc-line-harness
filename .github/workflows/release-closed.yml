@@ -14,6 +14,11 @@ on:
         description: Require the authenticated file routes on the file-capable serving baseline. Application-only updates only.
         type: boolean
         default: false
+      vehicle_pilot_sha256:
+        description: Optional SHA-256 of the reviewed single-group vehicle config. Leave empty for standby.
+        type: string
+        required: false
+        default: ''
       booking_expand_034:
         description: Migrate the reviewed booking 032–034 expansion while the verified helper continues serving.
         type: boolean
@@ -89,6 +94,7 @@ jobs:
       SERVING: ${{ inputs.serving }}
       FILE_WRITES_LIVE: ${{ inputs.file_writes_live }}
       APPLICATION_ONLY: ${{ inputs.application_only }}
+      VEHICLE_PILOT_SHA256: ${{ inputs.vehicle_pilot_sha256 }}
       BOOKING_EXPAND_034: ${{ inputs.booking_expand_034 }}
       RUNTIME_SECRET_URIS: ${{ vars.RUNTIME_SECRET_URIS }}
       LINE_RUNTIME_IDENTITIES: ${{ vars.LINE_RUNTIME_IDENTITIES }}
