@@ -428,6 +428,11 @@ test("LINE reply retains only validated sent IDs and sends the incoming quote to
 test("booking binding links remain on the public Account site of the configured tier", async () => {
   for (const tier of ["", "-test"]) {
     const origin = "https://account" + tier + ".alive.org.tw";
+    const details = {
+      linkToken: "synthetic-link-token",
+      name: "Test",
+      basicId: "@test",
+    };
     let target = origin + "/line/bind#token=abc123";
     const client = new AccountClient(
       "https://account-api" +
@@ -438,10 +443,16 @@ test("booking binding links remain on the public Account site of the configured 
       "123",
       async () => Response.json({ binding_url: target }),
     );
-    assert.equal(await client.binding("U" + "1".repeat(32), "fixture"), target);
+    assert.equal(await client.binding("U" + "1".repeat(32), details), target);
+    target = origin + "/line/bind#token=" + "a".repeat(43) + "%3D";
+    assert.equal(await client.binding("U" + "1".repeat(32), details), target);
+
     for (const bad of [
       origin + "/line/bind?redirect=x#token=a",
       origin + "/line/bind#token=a&redirect=evil",
+      origin + "/line/bind#token=a%26redirect=evil",
+      origin + "/line/bind#token=" + "a".repeat(43) + "%3D%3D",
+      origin + "/line/bind#token=abc%3D",
       origin + "/other#token=a",
       "https://account" +
         (tier ? "" : "-test") +
@@ -450,7 +461,7 @@ test("booking binding links remain on the public Account site of the configured 
     ]) {
       target = bad;
       await assert.rejects(
-        client.binding("U" + "1".repeat(32), "fixture"),
+        client.binding("U" + "1".repeat(32), details),
         /dependency_unavailable/,
       );
     }
@@ -549,5 +560,32 @@ test("setup membership retries at most once using only the remaining budget", as
     });
     await assert.rejects(client.member(group, user, retry));
     assert.deepEqual(timeouts, expected);
+  }
+});
+
+test("invalid official identity cannot issue a binding token", async () => {
+  const bot = "U" + "a".repeat(32);
+  for (const invalid of [
+    { basicId: undefined },
+    { basicId: "missing-prefix" },
+    { displayName: "" },
+    { displayName: "a\nb" },
+    { userId: "U" + "d".repeat(32) },
+  ]) {
+    const paths: string[] = [];
+    const client = new LineClient("fixture", async (url) => {
+      paths.push(new URL(String(url)).pathname);
+      return Response.json({
+        displayName: "Bot",
+        basicId: "@synthetic",
+        userId: bot,
+        ...invalid,
+      });
+    });
+    await assert.rejects(
+      client.bindingDetails("U" + "b".repeat(32), bot),
+      /invalid_line_identity/,
+    );
+    assert.deepEqual(paths, ["/v2/bot/info"]);
   }
 });

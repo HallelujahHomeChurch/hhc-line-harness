@@ -264,20 +264,11 @@ def verify(actual, expected):
 # Source e0efc00d00b2d7c515750ad4326b954c8eec5069, attested by release 46952102180.
 BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
 
-# Source da2b5f484786420e617c755fe80d15fafbcbd3a3, attested by release 49705941062 publish attempt 1.
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:718058f8adaf76f6fcf15676280e0bad8dddedda860511995ff2aea01b7bdbc9'
+# Source b40c7b70b24ba59eb5bf22106f9d8765a01d19d2, attested by release 49709499206 attempt 1.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:0c9cc92bc9f5ece84c9cd785d01e1e8b1ae81ce79b5e273dc79221a966db281f'
 
-def writer_settings(digest, serving):
-    if digest == APPLICATION_BASE_IMAGE and serving and 'BOOKING_VEHICLE_CONFIG' in serving:
-        profile = json.loads(serving['BOOKING_VEHICLE_CONFIG'])
-        if 'standby' not in profile:
-            # Retain the exact deployed vehicle identity and empty prior scope.
-            profile.pop('privateOnly', None)
-            profile.update(groups={}, standby=True)
-            return dict(serving, BOOKING_VEHICLE_CONFIG=json.dumps(profile,separators=(',',':')))
-    return serving
-
-
+# The deployed API already serves the scoped pilot. Both prior and candidate
+# writers must match the exact same reviewed identities and group policy.
 def require_vehicle_scope(serving, application_only):
     approval = os.environ.get('VEHICLE_PILOT_SHA256', '')
     keys = {k for k in serving or {} if k.startswith('BOOKING_')}
@@ -328,7 +319,7 @@ def verify_failed_candidate(actual, revisions, image, secrets, serving):
             expected_image = image
         revision_actual = dict(actual, properties=dict(props, template=p['template']))
         # Secrets belong to the app, while the old healthy revision retains its old env.
-        expected = render('api', expected_image, secrets, writer_settings(expected_image, serving))['resources'][0]
+        expected = render('api', expected_image, secrets, serving)['resources'][0]
         if name == ready and 'BOOKING_VEHICLE_CONFIG' in serving:
             expected['properties']['configuration'] = render('api', image, secrets, serving)['resources'][0]['properties']['configuration']
         verify(revision_actual, expected)
@@ -349,7 +340,7 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
         containers = template['containers']
         if len(containers) != 1 or containers[0]['image'] not in allowed:
             raise ValueError('unverified writer image')
-        expected = render(stage, containers[0]['image'], secrets, writer_settings(containers[0]['image'], serving))['resources'][0]
+        expected = render(stage, containers[0]['image'], secrets, serving)['resources'][0]
         verify_entrypoint(template, expected['properties']['template'])
         verify_writer_env(template, expected['properties']['template'], stage if execution else None)
         return containers[0]['image']
@@ -359,7 +350,7 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
         actual = az(*command, 'show', '-g', GROUP, '-n', name)
         props = actual['properties']
         current = check_template(stage, props['template'])
-        verify(actual, render(stage, current, secrets, writer_settings(current, serving))['resources'][0])
+        verify(actual, render(stage, current, secrets, serving)['resources'][0])
         if stage == 'api':
             revisions = az(*command, 'revision','list','-g',GROUP,'-n',name,'--all')
             for revision in revisions:

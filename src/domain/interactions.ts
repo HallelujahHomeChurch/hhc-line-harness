@@ -352,9 +352,11 @@ export class Interactions {
     // Confirmation can replay a committed write, even when its receipt or
     // retry button cannot be prepared or is withdrawn before delivery.
     const bookingFailure =
-      row.kind === "booking-confirm"
-        ? bookingResultUnknown(this.ports.bookingProfile)
-        : "目前無法完成預約操作，請確認群組、帳號及借用資格後再試。若預約資料有變動，請重新預覽。";
+      row.kind === "booking-bind"
+        ? "暫時無法取得教會帳號連結，請稍後在這裡重新輸入「綁定」。"
+        : row.kind === "booking-confirm"
+          ? bookingResultUnknown(this.ports.bookingProfile)
+          : "目前無法完成預約操作，請確認群組、帳號及借用資格後再試。若預約資料有變動，請重新預覽。";
     try {
       if (
         row.group_id &&
@@ -397,6 +399,19 @@ export class Interactions {
       let publicTurn: PublicTurnDraft | undefined;
       let beforeReply: (() => Promise<unknown>) | undefined;
       let text: string | undefined;
+      let send = this.ports.send;
+      // Only persist the prompt. Add the one-time URL after reserve has
+      // checked the interaction lease and consumed this private reply.
+      const prepareBinding = async (prompt: string) => {
+        if (row.group_id || row.scope_id !== row.actor_id || !row.delivery_id)
+          throw Error("private_binding_required");
+        const link = await this.ports.binding(row.actor_id);
+        send = (token, body) => {
+          if (body !== prompt) throw Error("binding_reply_changed");
+          return this.ports.send(token, body + "\n" + link);
+        };
+        return prompt;
+      };
       let actions: ReplyAction[] | undefined;
       if (
         row.kind === "booking-otp-ready" ||
@@ -416,12 +431,11 @@ export class Interactions {
           text =
             "未能完成本次驗證。請核對信中的六碼；若已過期或已經使用，請重新預覽。";
       } else if (row.kind === "booking-bind") {
-        text =
-          "請在這個私聊完成教會帳號綁定：" +
-          (await this.ports.binding(row.actor_id));
+        text = await prepareBinding("請在這個私聊完成教會帳號綁定。");
       } else if (row.kind === "booking-help") {
-        text =
-          "請在指定預約群組 @預約助手 查詢資源與空檔。需要連結教會帳號時，請在這裡輸入「綁定」。";
+        const command =
+          this.ports.bookingProfile === "vehicle" ? "福音車預約" : "場地預約";
+        text = `請在指定群組輸入「${command}」加上資源、日期與起訖時間，再依提示操作。需要連結教會帳號時，請在這裡輸入「綁定」。`;
       } else if (
         row.kind === "booking-query" ||
         row.kind === "booking-confirm"
@@ -880,7 +894,9 @@ export class Interactions {
       } else {
         const a = await this.registration.ports.authority(row.actor_id);
         if (!a.bound)
-          text = `帳號綁定：${await this.ports.binding(row.actor_id)}\n群組設定請回原群組 @Bot 啟用；私聊不提供群組內容。`;
+          text = await prepareBinding(
+            "群組設定請回原群組 @Bot 啟用，私聊不提供群組內容。請先完成教會帳號綁定。",
+          );
         else if (!a.allowed)
           text = "私聊僅供目前網站全域管理員管理；請回群組使用群組服務。";
         else {
@@ -955,7 +971,7 @@ export class Interactions {
           quoteToken: payload.quoteToken,
         });
         await beforeReply?.();
-        await this.deliveries.deliver(row.delivery_id, this.ports.send);
+        await this.deliveries.deliver(row.delivery_id, send);
       } else if (row.delivery_id)
         await this.store.pool.query(
           "UPDATE deliveries SET state='cancelled',token_ciphertext=NULL,body=NULL,actions=NULL,turn_ciphertext=NULL,quote_token_ciphertext=NULL WHERE id=$1 AND state='pending'",
