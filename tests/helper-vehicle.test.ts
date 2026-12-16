@@ -344,9 +344,19 @@ test(
     assert.match(answers.at(-1)!.text, /12\/22.*10:00.*11:00/);
     assert.equal(await ask("小哈，我想改為下週六上午9點到中午12點"), true);
     assert.ok(answers.at(-1)!.actions?.[0]?.uri?.endsWith("&view=history"));
+    assert.equal(
+      await ask("小哈，幫我改為測試車下週六上午9點到中午12點"),
+      true,
+    );
+    assert.ok(answers.at(-1)!.actions?.[0]?.uri?.endsWith("&view=history"));
     const follow = "小哈，上午11點到下午2點";
     assert.equal(await ask(follow), false);
     const question = "小哈，幫我預約週六";
+    await ask(question);
+    await pool.query(
+      "UPDATE interactions SET reply_kind='error' WHERE id IN (SELECT id FROM booking_contexts WHERE resume_ciphertext LIKE 'question:%')",
+    );
+    assert.equal(await ask(follow), false);
     const firstMessage = randomUUID();
     await event({
       message: {

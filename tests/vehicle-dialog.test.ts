@@ -83,3 +83,26 @@ test("explicit pickup and return roles survive the order and number of replies",
     assert.equal(r.to, "2026-12-19T14:00:00+08:00");
   }
 });
+
+test("a return deadline is not a pickup and different days need an explicit range", () => {
+  for (const verb of ["借車到", "借用至", "借到", "預約到"]) {
+    const result = parseVehicle("小哈，我想" + verb + "下午三點", now);
+    assert.ok(result?.parts);
+    assert.equal(result.parts.start, undefined);
+    assert.equal(result.parts.end, "15:00");
+    assert.match(
+      parseVehicle("小哈，明天", now, result.parts)?.ask ?? "",
+      /幾點取車/,
+    );
+  }
+  for (const action of ["reserve", "reschedule"] as const) {
+    const result = parseVehicle("小哈，週日下午2點還車", now, {
+      action,
+      day: "2026-12-19",
+      start: "11:00",
+    });
+    assert.match(result?.ask ?? "", /跨日/);
+    assert.equal(result?.parts?.start, undefined);
+    assert.equal(result?.parts?.day, undefined);
+  }
+});

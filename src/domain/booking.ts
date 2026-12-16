@@ -1386,6 +1386,7 @@ export class Bookings {
             current.bindingGeneration !== list.bindingGeneration
           )
             throw Error("booking_forbidden");
+          await checkSources(this.store, priorSources);
         }
       };
       if (window.temporaryUnavailable)

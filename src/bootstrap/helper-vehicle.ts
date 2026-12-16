@@ -117,7 +117,7 @@ export function helperVehicle(
           if (
             (!fragment &&
               !parseVehicle(action.payload.query!, e.publishedAt) &&
-              !/(預約|借車|還車|借用|福音車|用車|可借|有空|空檔|改期|歸還|停借|借單|改時間|改到|改成|能借|可以借|查空檔|想借|要借|幫我借|借大白)/u.test(
+              !/(預約|借車|還車|借用|福音車|用車|可借|有空|空檔|改期|歸還|停借|借單|改時間|改到|改成|改為|能借|可以借|查空檔|想借|要借|幫我借|借大白)/u.test(
                 text,
               )) ||
             /^\s*場地預約/u.test(text) ||

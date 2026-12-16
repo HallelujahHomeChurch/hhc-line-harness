@@ -170,7 +170,8 @@ export function parseVehicle(
         : verb[1]!.startsWith("查")
           ? "availability"
           : "reserve";
-      text = text.slice(verb[0].length).replace(/^(?:到|為|至|在|，|,)/, "");
+      text = text.slice(verb[0].length).replace(/^(?:為|在|，|,)/, "");
+      if (action === "reschedule") text = text.replace(/^[到至]/, "");
     }
     const name = vehicle?.replace(/\s+/g, "");
     if (name && text.startsWith(name))
@@ -186,7 +187,19 @@ export function parseVehicle(
   if (!f && text) return;
   const parts: VehicleParts = { ...prior, action };
   if (f?.date) {
-    parts.day = day(f.date, now);
+    const nextDay = day(f.date, now);
+    if (
+      prior?.day &&
+      nextDay !== prior.day &&
+      (prior.start || prior.end) &&
+      !f.times[1]
+    ) {
+      return {
+        parts: { action, purpose: prior.purpose },
+        ask: "日期不同或無效。跨日請用「小哈 預約行事曆」，同日請在 5 分鐘內回覆小哈完整日期與起訖時間。",
+      };
+    }
+    parts.day = nextDay;
     if (!parts.day)
       return {
         parts,
@@ -291,13 +304,13 @@ export async function pendingEntry(
   return (
     await c.query(
       `WITH previous AS (
- SELECT i.id,i.published_at,d.state,d.finished_at FROM interactions i JOIN deliveries d ON d.id=i.delivery_id
+ SELECT i.id,i.published_at,i.state AS outcome,i.reply_kind,d.state,d.finished_at FROM interactions i JOIN deliveries d ON d.id=i.delivery_id
  WHERE d.group_id=$1 AND i.actor_id=$2 AND i.kind IN ('booking-query','booking-confirm')
  AND ($3::uuid IS NULL OR i.sequence<(SELECT sequence FROM interactions WHERE id=$3))
  ORDER BY i.sequence DESC LIMIT 1)
  SELECT b.* FROM previous p JOIN booking_contexts b ON p.id=b.id
  JOIN runtime_state r ON r.generation=b.runtime_generation AND r.mode='open'
- WHERE p.state='delivered' AND p.published_at<=$6 AND p.finished_at<=$6 AND b.group_id=$1 AND b.group_revision=$4 AND b.actor_id=$2
+ WHERE p.outcome='completed' AND p.reply_kind='answer' AND p.state='delivered' AND p.published_at<=$6 AND p.finished_at<=$6 AND b.group_id=$1 AND b.group_revision=$4 AND b.actor_id=$2
  AND b.expires_at>$5 AND b.resume_ciphertext LIKE 'question:%'
  AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=b.source_key)`,
       [
