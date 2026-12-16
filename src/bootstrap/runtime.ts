@@ -217,7 +217,8 @@ export function createRuntime(
       await requireRuntimeGeneration(pool, config.runtimeGeneration ?? "1");
       await asset.checkPolicy();
       await embeddings?.prepare();
-      for (const channel of bookingChannels) await channel.initialize();
+      for (const channel of bookingChannels)
+        if (!channel.standby) await channel.initialize();
       await pool.query("SELECT generation FROM runtime_state");
     },
     store,

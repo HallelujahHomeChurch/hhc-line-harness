@@ -32,7 +32,7 @@ assert.equal(
   execFileSync("git", ["-C", current, "rev-parse", "HEAD"], {
     encoding: "utf8",
   }).trim(),
-  "95f1daff40480919e616135d31703c4204c2abb7",
+  "e3523a01aa8f641142239875c4778fcd7a87a35f",
 );
 const url = new URL(process.env.TEST_DATABASE_URL);
 assert.ok(

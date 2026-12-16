@@ -75,20 +75,22 @@ export function createBookingChannel(
   const identity = new LineIdentity(profile.loginChannelId, fetcher);
   return {
     profile: profile.profile,
+    standby: profile.standby === true,
     secret: profile.secret,
     groups: Object.keys(profile.groups),
     interactions,
-    liff: profile.liffId
-      ? new BookingLiff(
-          store,
-          groups,
-          client,
-          (t) => identity.verify(t),
-          member,
-          binding,
-          origins.booking,
-        )
-      : undefined,
+    liff:
+      !profile.standby && profile.liffId
+        ? new BookingLiff(
+            store,
+            groups,
+            client,
+            (t) => identity.verify(t),
+            member,
+            binding,
+            origins.booking,
+          )
+        : undefined,
     initialize: () =>
       store.transaction(async (c) => {
         for (const [lineGroup, keys] of Object.entries(profile.groups)) {
@@ -118,6 +120,7 @@ export function createBookingChannel(
     intake: {
       botId: profile.botId,
       ingest: async (event: LineEvent) => {
+        if (profile.standby) throw Error("booking_not_enabled");
         const code =
           event.scope === "user" && event.message?.type === "text"
             ? event.message.text

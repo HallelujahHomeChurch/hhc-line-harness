@@ -381,22 +381,71 @@ for (const liffEnabled of [true, false])
           [prefix + "CHANNEL_SECRET"]: env.BOOKING_VEHICLE_CHANNEL_SECRET,
           [prefix + "ACCESS_TOKEN"]: bookingKind + "-token",
         })[0]!;
-        const channel = createBookingChannel(
-          pool,
-          {
-            replyEncryptionKey: "4".repeat(64),
-            accountOrigin: "https://account-api" + tier + environment,
-            accountToken: "6".repeat(64),
-            adminOrigin: "https://admin.invalid",
-          },
-          profile,
-          {
-            origin: "https://operations-api" + tier + environment,
-            token: "8".repeat(64),
-          },
-          { openai: provider, azure: provider },
-          fetcher,
-        );
+        const makeChannel = (settings: typeof profile) =>
+          createBookingChannel(
+            pool,
+            {
+              replyEncryptionKey: "4".repeat(64),
+              accountOrigin: "https://account-api" + tier + environment,
+              accountToken: "6".repeat(64),
+              adminOrigin: "https://admin.invalid",
+            },
+            settings,
+            {
+              origin: "https://operations-api" + tier + environment,
+              token: "8".repeat(64),
+            },
+            { openai: provider, azure: provider },
+            fetcher,
+          );
+        const channel = makeChannel(profile);
+        if (bookingKind === "vehicle" && liffEnabled) {
+          const staged = makeChannel(
+            loadBookingProfiles({
+              ...env,
+              BOOKING_VEHICLE_CONFIG: JSON.stringify({
+                ...spec,
+                groups: {},
+                standby: true,
+              }),
+            })[0]!,
+          );
+          assert.equal(staged.standby, true);
+          assert.equal(staged.liff, undefined);
+          assert.deepEqual(staged.groups, []);
+          await assert.rejects(
+            staged.intake.ingest({
+              id: "staged",
+              scope: "user",
+              scopeId: actor,
+              actorId: actor,
+              type: "message",
+              publishedAt: new Date(),
+            }),
+            /booking_not_enabled/,
+          );
+          assert.ok(channel.liff);
+          for (const closed of [false, true]) {
+            const probe = createServer({
+              channelSecret: "helper",
+              bookingChannels: [{ ...channel, standby: closed }],
+              checkDatabase: async () => {},
+            });
+            try {
+              assert.equal(
+                (
+                  await probe.inject({
+                    method: "POST",
+                    url: "/api/line/booking/vehicle/liff/status",
+                  })
+                ).statusCode,
+                closed ? 404 : 401,
+              );
+            } finally {
+              await probe.close();
+            }
+          }
+        }
         await channel.initialize();
         const app = createServer({
           channelSecret: "helper",

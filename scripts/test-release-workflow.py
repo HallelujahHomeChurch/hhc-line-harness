@@ -23,5 +23,5 @@ assert 'FILE_WRITES_LIVE: ${{ inputs.file_writes_live }}' in workflow
 gate = 'if: inputs.application_only || inputs.file_writes_live\n        run: python3 scripts/serving-cutover.py gateway-policy'
 assert workflow.index(gate) < workflow.index('closed-release.py migrate')
 assert workflow.index('closed-release.py embedding') < workflow.index('serving-cutover.py dispatchers-retired')
-assert 'git worktree add --detach "$current" 95f1daff40480919e616135d31703c4204c2abb7' in ci
+assert 'git worktree add --detach "$current" e3523a01aa8f641142239875c4778fcd7a87a35f' in ci
 assert 'test-booking-online.mjs "$previous" "$serving" "$deployed" "$current"' in ci

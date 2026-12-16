@@ -112,9 +112,10 @@ async function main() {
       );
     });
     for (const channel of runtime.bookingChannels)
-      repeat("booking_" + channel.profile, 100, () =>
-        channel.interactions.processOne(),
-      );
+      if (!channel.standby)
+        repeat("booking_" + channel.profile, 100, () =>
+          channel.interactions.processOne(),
+        );
     repeat("interactions", 100, () => runtime.interactions.processOne());
     repeat("conversations", 250, () => runtime.conversations.processOne());
     if (runtime.adminQueries)
