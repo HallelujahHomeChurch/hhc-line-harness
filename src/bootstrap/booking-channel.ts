@@ -57,7 +57,7 @@ export function createBookingChannel(
     client,
     member,
     interpret: bookingInterpreter(store, models),
-    liffId: profile.liffId,
+    liffId: profile.privateOnly ? undefined : profile.liffId,
     vehicleHistoryUrl:
       profile.profile === "vehicle"
         ? origins.booking + "/reservations"
@@ -80,7 +80,7 @@ export function createBookingChannel(
     groups: Object.keys(profile.groups),
     interactions,
     liff:
-      !profile.standby && profile.liffId
+      !profile.standby && !profile.privateOnly && profile.liffId
         ? new BookingLiff(
             store,
             groups,

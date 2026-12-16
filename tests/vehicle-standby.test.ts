@@ -93,3 +93,18 @@ test("vehicle standby only verifies an empty signed batch for this destination",
   );
   assert.equal(writes, 0);
 });
+
+test("private pilot preserves the LIFF identity but cannot mix with venue or standby", () => {
+  const pilot = {
+    ...standby,
+    standby: undefined,
+    groups: { ["C" + "c".repeat(32)]: ["van"] },
+    privateOnly: true,
+  };
+  assert.equal(load(pilot)[0]?.privateOnly, true);
+  assert.equal(load(pilot)[0]?.liffId, standby.liffId);
+  assert.throws(() => load(pilot, "VENUE"));
+  assert.throws(() => load({ ...standby, privateOnly: true }));
+  assert.throws(() => load({ ...pilot, liffId: undefined }));
+  assert.throws(() => load({ ...pilot, privateOnly: false }));
+});

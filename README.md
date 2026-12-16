@@ -80,3 +80,9 @@ considering a separately reviewed single-group scope. Use `clear` even if the
 check fails. A restart or expiry discards the result. The private socket accepts
 no network traffic. The check never grants access, processes other messages,
 writes bookings, or sends replies.
+
+For a closed vehicle pilot while LINE Login is in development, set
+`privateOnly: true` on the reviewed single-group profile. Keep the existing
+`liffId` for identity checks. The channel suppresses LIFF actions and routes,
+and keeps private chat continuation. Omit this flag on standby and venue
+profiles. Changes to this flag require a new exact scope digest.
