@@ -9,6 +9,7 @@ import {
   bookingPurpose,
   currentBookingReceipt,
   type BookingClient,
+  type BookingProfile,
   type BookingRequest,
   type BookingResource,
   type BookingResult,
@@ -19,7 +20,7 @@ import { DependencyError } from "../providers/http.ts";
 import type { ReplyAction } from "../providers/line.ts";
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 export type BookingGroups = Record<string, string[]>;
-export function bookingInteraction(e: LineEvent) {
+export function bookingInteraction(e: LineEvent, profile?: BookingProfile) {
   if (e.scope !== "group" || !e.actorId) return;
   if (e.type === "postback" && e.postback?.startsWith("booking:confirm:")) {
     const id = e.postback.slice("booking:confirm:".length);
@@ -29,6 +30,10 @@ export function bookingInteraction(e: LineEvent) {
     e.type === "message" &&
     e.message?.type === "text" &&
     (e.message.mentionsBot ||
+      (profile === "vehicle" &&
+        /^\s*腓利[，,、\s]+(?:我的預約|我要還車)[。.!！?？]*\s*$/u.test(
+          e.message.text ?? "",
+        )) ||
       /^\s*(?:小哈|福音車預約|場地預約)[，,、\s]/u.test(
         e.message.text ?? "",
       )) &&
@@ -64,8 +69,11 @@ type Reply = {
   actions?: ReplyAction[];
   beforeReply?: () => Promise<unknown>;
 };
-export const bookingResultUnknown =
-  "暫時無法確認最新結果，請勿重複送件。請回原群組傳送「小哈 我的預約」，再依指示私訊查看。";
+export function bookingResultUnknown(profile?: BookingProfile) {
+  const prefix =
+    profile === "vehicle" ? "腓利" : profile === "venue" ? "場地預約" : "小哈";
+  return `暫時無法確認最新結果，請勿重複送件。請回原群組傳送「${prefix} 我的預約」，再依指示私訊查看。`;
+}
 function retryableConfirmation(error: unknown, submitting: boolean) {
   return (
     error instanceof DependencyError &&
@@ -234,7 +242,7 @@ type Ports = {
     BookingClient,
     "resources" | "request" | "availability" | "status"
   > &
-    Partial<Pick<BookingClient, "change" | "emailChallenge">>;
+    Partial<Pick<BookingClient, "profile" | "change" | "emailChallenge">>;
   liffId?: string;
   vehicleHistoryUrl?: string;
   member: (group: string, actor: string) => Promise<boolean>;
@@ -419,7 +427,8 @@ export class Bookings {
             )
           ).rows[0];
         const draft = await activeDraft();
-        if (!draft) return { text: bookingResultUnknown };
+        if (!draft)
+          return { text: bookingResultUnknown(this.ports.client.profile) };
         origin = draft.source_key;
         const requireCurrentDraft = async () => {
           const live = await activeDraft();
@@ -584,7 +593,7 @@ export class Bookings {
       // The destination authorizes the owner independently via their session or guest proof.
       if (
         this.ports.vehicleHistoryUrl &&
-        /^(?:(?:小哈|福音車預約)[，,、\s]+)?(?:我要|我想要?|請問怎麼|怎麼|如何)?\s*(?:(?:歸還|還)(?:車|車輛|福音車)|return (?:my |the )?(?:vehicle|van|car))[。.!！?？]*$/iu.test(
+        /^(?:(?:小哈|腓利|福音車預約)[，,、\s]+)?(?:我要|我想要?|請問怎麼|怎麼|如何)?\s*(?:(?:歸還|還)(?:車|車輛|福音車)|return (?:my |the )?(?:vehicle|van|car))[。.!！?？]*$/iu.test(
           payload.query.trim().replace(/^[，,、]\s*|[，,、]$/gu, ""),
         )
       ) {
@@ -666,41 +675,49 @@ export class Bookings {
           (payload.pageResource && !allowed.includes(payload.pageResource)))
       )
         throw Error("booking_forbidden");
-      const intent: BookingIntent = payload.pageCursor
-        ? {
-            action: "status",
-            resource: payload.pageResource || null,
-            from: null,
-            to: null,
-            purpose: null,
-          }
-        : await this.ports
-            .interpret({
-              id: row.id,
-              group: group.id,
-              actor,
-              question: payload.query.replace(
-                /#[a-f0-9-]{8,36}/gi,
-                "#預約編號",
-              ),
-              resources:
-                (privateReply ? history?.resources : undefined) ??
-                resources.map(({ name, key }) => ({ name, key })),
-              now: payload.queryPublishedAt
-                ? new Date(payload.queryPublishedAt)
-                : row.published_at,
-              authorize,
-            })
-            .catch((e) => {
-              if (privateReply) throw e;
-              return {
-                action: "unsupported" as const,
-                resource: null,
-                from: null,
-                to: null,
-                purpose: null,
-              };
-            });
+      // Recovery commands must still work when intent inference is unavailable.
+      const exactHistory =
+        /^(?:(?:小哈|福音車預約|場地預約|腓利)[，,、\s]+)?我的預約[。.!！?？]*$/u.test(
+          payload.query.trim(),
+        ) &&
+        (!payload.query.trim().startsWith("腓利") ||
+          client.profile === "vehicle");
+      const intent: BookingIntent =
+        payload.pageCursor || exactHistory
+          ? {
+              action: "status",
+              resource: payload.pageResource || null,
+              from: null,
+              to: null,
+              purpose: null,
+            }
+          : await this.ports
+              .interpret({
+                id: row.id,
+                group: group.id,
+                actor,
+                question: payload.query.replace(
+                  /#[a-f0-9-]{8,36}/gi,
+                  "#預約編號",
+                ),
+                resources:
+                  (privateReply ? history?.resources : undefined) ??
+                  resources.map(({ name, key }) => ({ name, key })),
+                now: payload.queryPublishedAt
+                  ? new Date(payload.queryPublishedAt)
+                  : row.published_at,
+                authorize,
+              })
+              .catch((e) => {
+                if (privateReply) throw e;
+                return {
+                  action: "unsupported" as const,
+                  resource: null,
+                  from: null,
+                  to: null,
+                  purpose: null,
+                };
+              });
       if (intent.action === "unsupported")
         return privateReply ? { text: help } : continuePrivately();
       if (
@@ -1215,7 +1232,7 @@ export class Bookings {
       // A denied receipt lookup (including a changed binding) says nothing
       // about the write that already succeeded. Never offer a new submission.
       if (phase === "submitted" && e instanceof DependencyError)
-        return { text: bookingResultUnknown };
+        return { text: bookingResultUnknown(this.ports.client.profile) };
       if (
         privateReply &&
         e instanceof DependencyError &&
@@ -1266,7 +1283,7 @@ export class Bookings {
         return { text: "時段、借用資格或審核規則已變更，請重新查詢並確認。" };
       }
       if (e instanceof DependencyError && kind === "booking-confirm")
-        return { text: bookingResultUnknown };
+        return { text: bookingResultUnknown(this.ports.client.profile) };
       throw e;
     }
   }

@@ -65,7 +65,7 @@ export function createBookingChannel(
   });
   const interactions = new Interactions(store, undefined, {
     bookings,
-    bookingProfile: true,
+    bookingProfile: profile.profile,
     binding,
     finalize: (id, nonce, result, event) =>
       account.finalize(id, nonce, result, event),
@@ -160,7 +160,7 @@ export function createBookingChannel(
         if (event.scope === "group") {
           if (
             !profile.groups[event.scopeId] ||
-            (!bookingInteraction(event) &&
+            (!bookingInteraction(event, profile.profile) &&
               !["unsend", "leave", "memberLeft", "join"].includes(event.type))
           )
             return;

@@ -21,7 +21,7 @@ import type { ReplyReceipt, ReplyAction } from "../providers/line.ts";
 import { Deliveries } from "../reply/deliveries.ts";
 interface Ports {
   bookings?: Bookings;
-  bookingProfile?: boolean;
+  bookingProfile?: "vehicle" | "venue";
   groupTurns?: GroupTurns;
   adminQueries?: AdminQueries;
   conversations?: Conversations;
@@ -141,7 +141,7 @@ export class Interactions {
       )
         return;
       if (!this.ports.bookings?.groups[group.id]) return;
-      const action = bookingInteraction(event);
+      const action = bookingInteraction(event, this.ports.bookingProfile);
       if (!action) return;
       kind = action.kind;
       payload = action.payload;
@@ -353,7 +353,7 @@ export class Interactions {
     // retry button cannot be prepared or is withdrawn before delivery.
     const bookingFailure =
       row.kind === "booking-confirm"
-        ? bookingResultUnknown
+        ? bookingResultUnknown(this.ports.bookingProfile)
         : "目前無法完成預約操作，請確認群組、帳號及借用資格後再試。若預約資料有變動，請重新預覽。";
     try {
       if (
