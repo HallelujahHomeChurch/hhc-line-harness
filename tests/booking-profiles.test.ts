@@ -375,7 +375,12 @@ for (const liffEnabled of [true, false])
         const profile = loadBookingProfiles({
           [prefix + "CONFIG"]: JSON.stringify({
             ...spec,
-            liffId: liffEnabled ? spec.liffId : undefined,
+            liffId:
+              liffEnabled || bookingKind === "vehicle"
+                ? spec.liffId
+                : undefined,
+            privateOnly:
+              !liffEnabled && bookingKind === "vehicle" ? true : undefined,
             groups: { [gid("c")]: [resourceKey, "restricted"] },
           }),
           [prefix + "CHANNEL_SECRET"]: env.BOOKING_VEHICLE_CHANNEL_SECRET,

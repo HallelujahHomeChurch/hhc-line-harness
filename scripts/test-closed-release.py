@@ -16,6 +16,22 @@ SECRETS = {k: 'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-' + 
 ROOT = '/subscriptions/3765a72c-2c30-492c-8b88-7a26522903f8/resourceGroups/hhc-line-harness/providers/Microsoft.App/'
 
 class ReleaseTest(unittest.TestCase):
+    def test_waits_for_single_active_api_and_previous_drain(self):
+        ready = {"name":"new","properties":{"active":True,"replicas":1}}
+        old = {"name":"old","properties":{"active":True,"replicas":1}}
+        draining = {"name":"old","properties":{"active":False,"replicas":1}}
+        empty = {"name":"old","properties":{"active":False,"replicas":0}}
+        with patch.object(release.time,"sleep") as sleep, patch.object(release,"az") as az:
+            az.side_effect = [[ready,old],[ready,draining],[ready,empty]]
+            release.await_api_drain("new")
+            self.assertEqual(sleep.call_count,2)
+            az.side_effect = None
+            for rows in ([ready,old],[ready,draining],[old],[{"name":"new","properties":{"active":True}}],[]):
+                az.return_value = rows
+                with self.assertRaisesRegex(ValueError,"drain"):
+                    release.await_api_drain("new")
+
+
     def test_bounded_full_writer_recheck_only_for_replica_disagreement(self):
         mismatch = release.ReplicaMismatch("replica count changed")
         with patch.object(release.time, "sleep"), patch.object(release, "verify_serving_writers") as verify:
@@ -120,7 +136,11 @@ class ReleaseTest(unittest.TestCase):
             for after in (serving,previous,dict(admitted,BOOKING_VEHICLE_CONFIG=raw.replace('van','other'))):
                 with self.assertRaises(ValueError): check(application=True,target=after,previous=previous)
             with self.assertRaises(ValueError): check(target=admitted,previous=previous)
-        for invalid in [dict(active,groups={group:['van','truck']}),dict(active,groups={group:['van'],'C'+'2'*32:['van']}),dict(active,liffId=None),dict(active,standby=False),closed]:
+        private = json.dumps(dict(active,privateOnly=True),separators=(',',':'))
+        with patch.dict(release.os.environ,VEHICLE_PILOT_SHA256=hashlib.sha256(private.encode()).hexdigest()):
+            check(application=True,target=dict(admitted,BOOKING_VEHICLE_CONFIG=private),previous=previous)
+            with self.assertRaises(ValueError): check(application=True,target=admitted,previous=previous)
+        for invalid in [dict(active,privateOnly=False),dict(active,privateOnly=1),dict(active,groups={group:['van','truck']}),dict(active,groups={group:['van'],'C'+'2'*32:['van']}),dict(active,liffId=None),dict(active,standby=False),closed]:
             bad = json.dumps(invalid,separators=(',',':'))
             with patch.dict(release.os.environ,VEHICLE_PILOT_SHA256=hashlib.sha256(bad.encode()).hexdigest()):
                 with self.assertRaises(ValueError): check(application=True,target=dict(serving,BOOKING_VEHICLE_CONFIG=bad),previous=previous)
@@ -302,7 +322,7 @@ class ReleaseTest(unittest.TestCase):
             writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True)
 
     def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
-        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:3b97f2c9103a4b435ba826bcfbce822d092c9d4a588c4907aba6c685d741c160')
+        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:718058f8adaf76f6fcf15676280e0bad8dddedda860511995ff2aea01b7bdbc9')
         expected = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
         expected['id'] = release.resource_id('migrate')
         expected['properties']['template']['containers'][0]['command'].append('verify-applied')

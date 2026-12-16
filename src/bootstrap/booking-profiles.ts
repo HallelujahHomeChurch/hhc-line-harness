@@ -18,6 +18,7 @@ const definition = z
       .optional(),
     groups: groupScope,
     standby: z.literal(true).optional(),
+    privateOnly: z.literal(true).optional(),
     secret: z.string().regex(/^[0-9a-f]{32}$/i),
     accessToken: z.string().min(1).max(4096),
   })
@@ -53,6 +54,8 @@ export function loadBookingProfiles(
           !/^[0-9]+-[A-Za-z0-9]{4,32}$/.test(spec.liffId) ||
           ids.length !== 0
         : !ids.length) ||
+      (spec.privateOnly &&
+        (profile !== "vehicle" || spec.standby || !spec.liffId)) ||
       ids.length > 20 ||
       ids.some(
         (id) =>
