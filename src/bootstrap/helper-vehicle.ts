@@ -4,6 +4,7 @@ import { resourceKey } from "../providers/booking.ts";
 import {
   followUp,
   vehicleFragment,
+  vehicleAnswer,
   pendingEntry,
   parseVehicle,
 } from "../domain/vehicle-dialog.ts";
@@ -108,10 +109,11 @@ export function helperVehicle(
             /^setup:(preview|confirm):[0-9a-f-]{36}(?::[A-Za-z0-9_-]{43})?$/.test(
               e.postback ?? "",
             )));
+      const action = bookingInteraction(e);
+      const candidate = vehicleFragment(e, action?.payload.query);
       if (!lifecycle && !recovery) {
-        const action = bookingInteraction(e);
-        if (!action && !vehicleFragment(e)) return;
-        if (action && e.type === "message") {
+        if (!action && !candidate) return;
+        if (!candidate?.close && action && e.type === "message") {
           const text = e.message?.text ?? "";
           const fragment =
             action.kind === "booking-query" && followUp(action.payload.query!);
@@ -151,10 +153,18 @@ export function helperVehicle(
           return;
         }
         if (event.type === "message") {
-          const parsed = bookingInteraction(event);
+          if (candidate?.close) {
+            if (
+              g.state === "active" &&
+              g.active_from &&
+              event.publishedAt >= g.active_from
+            )
+              await vehicleAnswer(store, c, event, g, candidate);
+            return;
+          }
           if (
-            parsed?.payload.query &&
-            followUp(parsed.payload.query) &&
+            action?.payload.query &&
+            followUp(action.payload.query) &&
             !(await pendingEntry(c, g, event.actorId!, store.now()))
           )
             return;

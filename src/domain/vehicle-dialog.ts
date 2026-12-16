@@ -14,6 +14,7 @@ export type VehicleParts = {
   end?: string;
 };
 type Pending = {
+  needsTime?: boolean;
   messageIds?: string[];
   parts: VehicleParts;
   sources: string[];
@@ -227,12 +228,14 @@ export function parseVehicle(
     if (!a || (range && (!b || f.ending)))
       return {
         parts,
+        needsTime: true,
         ask: "請在 5 分鐘內用上午、下午或 24 小時制說明起訖時間，例如「上午11點到下午2點」。",
       };
   }
   if (parts.end && parts.start && parts.end <= parts.start)
     return {
       parts: { ...parts, start: undefined, end: undefined },
+      needsTime: true,
       ask: "還車時間要晚於取車時間。請在 5 分鐘內直接回覆新的起訖時間，或輸入「小哈 預約行事曆」選擇跨日時段。",
     };
   return finishParts(parts);
@@ -329,7 +332,7 @@ export async function pendingEntry(
 }
 // Screen before storing an interaction. No arbitrary group prose, names,
 // control commands, attachments or general conversation context are admitted.
-export function vehicleFragment(event: LineEvent) {
+export function vehicleFragment(event: LineEvent, addressed?: string) {
   const m = event.message;
   if (
     event.type !== "message" ||
@@ -337,11 +340,23 @@ export function vehicleFragment(event: LineEvent) {
     !event.replyToken ||
     m?.type !== "text" ||
     !m.text ||
-    m.text.length > 100 ||
-    m.mentionsBot
+    m.text.length > 100
   )
     return;
-  if (closesConversation(m)) return { close: true as const };
+  // An explicitly addressed sign-off ends this question too. Never turn
+  // an addressed booking command into an implicit time fragment.
+  const closing = (addressed ?? m.text)
+    .trim()
+    .replace(/^(?:@?小哈|福音車預約)[，,、：:\s]+/u, "")
+    .replace(/^[，,、\s]+/u, "")
+    .replace(
+      /^(?:(?:謝謝你?|感謝)[，,、\s]*)?(先?不用了|先這樣|結束)(?:[，,、\s]*(?:謝謝你?|感謝))?[！!。]*$/u,
+      "$1",
+    )
+    .replace(/^先不用了$/u, "不用了");
+  if (closesConversation({ ...m, text: closing }))
+    return { close: true as const };
+  if (addressed !== undefined || m.mentionsBot) return;
   if (m.mentionsOthers || /[@\r\n]|[0-9]{6}/u.test(m.text)) return;
   const query = m.text
     .trim()
@@ -403,8 +418,8 @@ export async function vehicleAnswer(
   c: PoolClient,
   event: LineEvent,
   group: Group,
+  candidate = vehicleFragment(event),
 ) {
-  const candidate = vehicleFragment(event);
   if (!candidate || !event.actorId || !event.message) return;
   const prev = await pendingEntry(
     c,
@@ -437,8 +452,8 @@ export async function vehicleAnswer(
   // a known date or endpoint with an unrelated time in the conversation.
   const { parts } = question,
     f = candidate.fragment;
-  if (!parts.day && !f.date) return;
-  if (parts.day && !f.times[0]) return;
+  const expectsTime = question.needsTime || !!parts.day;
+  if (expectsTime ? !f.times[0] : !f.date) return;
   if (f.date && parts.day && day(f.date, event.publishedAt) !== parts.day)
     return;
   if (

@@ -869,13 +869,18 @@ export class Bookings {
         );
         return { ...response, text: message + "\n" + response.text };
       };
-      const prompt = async (parsed: { parts: VehicleParts; ask: string }) => {
+      const prompt = async (parsed: {
+        parts: VehicleParts;
+        ask: string;
+        needsTime?: boolean;
+      }) => {
         if (!single || !origin) throw Error("booking_forbidden");
         if (priorSources.length >= 3)
           return { text: guidance, beforeReply: authorize };
         await authorize();
         await askVehicle(this.store, row, group, list, origin, {
           parts: parsed.parts,
+          needsTime: parsed.needsTime,
           resource: single.key,
           sources: [...priorSources, origin],
         });
@@ -923,7 +928,7 @@ export class Bookings {
         );
 
         if (parsed?.parts && parsed.ask) return prompt(parsed);
-        if (parsed && "action" in parsed)
+        if (parsed && "action" in parsed && parsed.action)
           spoken = {
             action: parsed.action,
             resource: single.key,

@@ -432,9 +432,36 @@ test(
     assert.equal(await reply(bare, { quotedMessageId: staleReceipt }), false);
     assert.equal(await reply(bare, { quotedMessageId: receipt }), true);
     assert.ok(confirm());
-    await ask(question);
-    await ask("不用了");
-    assert.equal(await ask(bare), false);
+    for (const ending of [
+      "不用了",
+      "先不用了",
+      "謝謝你，先不用了！",
+      "不用了 謝謝",
+      "不用了，謝謝",
+      "謝謝，不用了",
+      "小哈，不用了",
+      "小哈，先這樣，謝謝",
+      "@小哈 不用了",
+    ]) {
+      await ask(question);
+      const was = answers.length;
+      await reply(
+        ending,
+        ending.startsWith("@")
+          ? { mentionsBot: true, botMentionRanges: [{ start: 0, end: 3 }] }
+          : {},
+      );
+      assert.equal(await ask(bare), false, ending);
+      assert.equal(answers.length, was);
+    }
+    for (const invalid of ["3點到5點", "下午3點到上午11點"]) {
+      await ask("小哈，借車" + invalid);
+      assert.match(answers.at(-1)!.text, /起訖時間/);
+      assert.equal(await ask(bare), true);
+      assert.match(answers.at(-1)!.text, /哪一天/);
+      assert.equal(await ask("週六"), true);
+      assert.ok(confirm());
+    }
     await ask(question);
     assert.equal(await reply(bare, { mentionsOthers: true }), false);
     assert.equal(await ask(bare), false);
