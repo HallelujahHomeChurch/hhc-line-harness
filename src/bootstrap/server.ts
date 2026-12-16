@@ -1,3 +1,4 @@
+import type { VehicleProof } from "./vehicle-proof.ts";
 import { bookingLiffRoutes, type BookingLiff } from "./booking-liff.ts";
 import { searchRoutes } from "./search-routes.ts";
 import type { SearchAccess } from "./search-routes.ts";
@@ -12,6 +13,7 @@ import type { ProtectedContent } from "../domain/protected-content.ts";
 import { Readable } from "node:stream";
 
 export function createServer(options: {
+  vehicleProof?: VehicleProof;
   searchAccess?: SearchAccess;
   management?: { service: Management; token: string };
   bookingChannels?: {
@@ -246,10 +248,19 @@ export function createServer(options: {
       ) {
         return reply.code(400).send({ ok: false, error: "invalid_payload" });
       }
-      if (route.standby && payload.events.length !== 0)
+      if (route.standby && payload.events.length !== 0) {
+        if (
+          route.path === "/api/line/webhook/booking-vehicle" &&
+          route.intake &&
+          "destination" in payload &&
+          payload.destination === route.intake.botId &&
+          options.vehicleProof?.accept(payload.events)
+        )
+          return { ok: true };
         return reply
           .code(403)
           .send({ ok: false, error: "booking_not_enabled" });
+      }
       if (payload.events.length === 0 && !route.booking) return { ok: true };
       if (route.intake) {
         let events: LineEvent[];

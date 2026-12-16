@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from serving_replicas import replica_count
+from serving_replicas import ReplicaMismatch, replica_count
 
 SUBSCRIPTION = '3765a72c-2c30-492c-8b88-7a26522903f8'
 GROUP = 'hhc-line-harness'
@@ -262,8 +262,8 @@ def verify(actual, expected):
 # Source e0efc00d00b2d7c515750ad4326b954c8eec5069, attested by release 46952102180.
 BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
 
-# Source 2577571b05f08da5a201a8c797a3ecd26ecbc379, attested by release 49690310273 attempt 2.
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:b5042d69a78c16338e5b5aa6e756510548c5425f52c780218926bb5bfee5baf6'
+# Source 7677986ab73cd6c0cd0c3a922259bc52b4322b6f, attested by release 49702341832 attempt 2.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:3b97f2c9103a4b435ba826bcfbce822d092c9d4a588c4907aba6c685d741c160'
 
 def writer_settings(digest, serving):
     if digest == APPLICATION_BASE_IMAGE and serving and 'BOOKING_VEHICLE_CONFIG' in serving:
@@ -420,6 +420,18 @@ def check_schema_preview(preview, image):
 
 
 
+def check_writers_after_cutover(*args):
+    # Azure revision and replica inventory can settle at different times.
+    # Retry the full read-only gate, never an individual write or a stale snapshot.
+    for attempt in range(4):
+        try:
+            return verify_serving_writers(*args)
+        except ReplicaMismatch:
+            if attempt == 3:
+                raise
+            time.sleep(15)
+
+
 def deploy(stage, image, secrets, serving=None, booking_online=False, application_only=False):
     if booking_online and application_only:
         raise ValueError('release modes are mutually exclusive')
@@ -433,7 +445,8 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
     if online:
         retry = os.environ.get('GITHUB_RUN_ATTEMPT', '')
         recover = application_only and stage in ('api','migrate') and retry.isdecimal() and int(retry) > 1
-        stranded = verify_serving_writers(image, secrets, serving, APPLICATION_BASE_IMAGE if application_only else BOOKING_BASE_IMAGE, recover)
+        check_writers = check_writers_after_cutover if application_only and stage == 'worker' else verify_serving_writers
+        stranded = check_writers(image, secrets, serving, APPLICATION_BASE_IMAGE if application_only else BOOKING_BASE_IMAGE, recover)
         if stranded and stage == 'api':
             run = os.environ.get('GITHUB_RUN_ID','')
             if not re.fullmatch('[0-9]{1,16}', run) or not re.fullmatch('[0-9]{1,4}', retry):

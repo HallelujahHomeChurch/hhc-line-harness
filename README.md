@@ -66,3 +66,17 @@ Audit delivery, status, retry/dead-letter handling and existing Monitor alert ad
 LLM 只取得本次請求與獲准的資源名稱和 key。預約群組不典藏附件、建立一般搜尋工作或推播審核結果。移除群組或單一 profile 前停用相應 relay，保留舊群組的僅預約標記。回復時先核對目前綁定及群組成員，在相應測試群組重驗簽章、收件、時段、送件、結果與取消，再由管理員決定啟用。
 
 預約管道以各環境的固定 Account、Operations 私有端點及對應的公開 Account 綁定頁與 LIFF 網域運作。正式與測試服務的來源必須成對配置。群員可在本人私訊按「下一頁預約」查看更早的紀錄，並使用完整預約編號取消或改期。LIFF 的 `status` 接受上一頁回覆的 `nextCursor` 作為 `cursor`，或以單一 `reservationId` 查本人的指定紀錄。
+
+### Vehicle standby group check
+
+On the single private API replica only, a container operator may use
+`node dist/src/tools/vehicle-proof.js start` to arm one five-minute check.
+Use a private console. Enable delivery briefly only after authorization and send
+the approved group text `腓利連線驗證 <code>（無需回覆）` once. Verify delivery
+is disabled again. Pipe the operator command with `read` in place of `start`
+directly to the protected verifier. Never include its output in logs or tickets.
+Check the official group summary, membership and existing registrations before
+considering a separately reviewed single-group scope. Use `clear` even if the
+check fails. A restart or expiry discards the result. The private socket accepts
+no network traffic. The check never grants access, processes other messages,
+writes bookings, or sends replies.

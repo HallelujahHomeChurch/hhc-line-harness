@@ -16,6 +16,23 @@ SECRETS = {k: 'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-' + 
 ROOT = '/subscriptions/3765a72c-2c30-492c-8b88-7a26522903f8/resourceGroups/hhc-line-harness/providers/Microsoft.App/'
 
 class ReleaseTest(unittest.TestCase):
+    def test_bounded_full_writer_recheck_only_for_replica_disagreement(self):
+        mismatch = release.ReplicaMismatch("replica count changed")
+        with patch.object(release.time, "sleep"), patch.object(release, "verify_serving_writers") as verify:
+            verify.side_effect = [mismatch, False]
+            self.assertFalse(release.check_writers_after_cutover(IMAGE, {}, {}, IMAGE, False))
+            self.assertEqual(verify.call_count, 2)
+            verify.reset_mock()
+            verify.side_effect = mismatch
+            with self.assertRaises(release.ReplicaMismatch):
+                release.check_writers_after_cutover(IMAGE, {}, {}, IMAGE, False)
+            self.assertEqual(verify.call_count, 4)
+            verify.reset_mock()
+            verify.side_effect = ValueError("unknown writer")
+            with self.assertRaisesRegex(ValueError, "unknown writer"):
+                release.check_writers_after_cutover(IMAGE, {}, {}, IMAGE, False)
+            verify.assert_called_once()
+
     def test_identity_input_never_falls_back_to_public_variables(self):
         with patch.dict(release.os.environ,{'LINE_RUNTIME_IDENTITIES':'{}'},clear=True):
             for invalid in ['', '***', 'e30=!', base64.b64encode(b'[]').decode()]:
@@ -285,7 +302,7 @@ class ReleaseTest(unittest.TestCase):
             writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True)
 
     def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
-        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:b5042d69a78c16338e5b5aa6e756510548c5425f52c780218926bb5bfee5baf6')
+        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:3b97f2c9103a4b435ba826bcfbce822d092c9d4a588c4907aba6c685d741c160')
         expected = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
         expected['id'] = release.resource_id('migrate')
         expected['properties']['template']['containers'][0]['command'].append('verify-applied')
