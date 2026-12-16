@@ -1,3 +1,16 @@
+import {
+  askVehicle,
+  checkSources,
+  followUp,
+  historyRequest,
+  parseVehicle,
+  modelQuestion,
+  resumeVehicle,
+  sealHint,
+  windowFor,
+  type VehicleWindow,
+  type VehicleParts,
+} from "./vehicle-dialog.ts";
 import { availableVehicles, compareInstants } from "./vehicle-availability.ts";
 import { randomUUID } from "node:crypto";
 import { sourceKey } from "./lifecycle.ts";
@@ -313,8 +326,10 @@ export class Bookings {
       : undefined;
     const group = await this.authorize(row, origin);
     const actor = row.actor_id;
+    let priorSources: string[] = [];
     const authorize = async () => {
       await this.authorize(row, origin, group.id, group.revision);
+      await checkSources(this.store, priorSources);
       if (
         payload.contextId &&
         !(
@@ -349,7 +364,7 @@ export class Bookings {
       vehicleGroupVisible?: boolean;
     }) => (inGroup ? r.vehicleGroupVisible === true : r.groupVisible === true);
     const guidance =
-      "本群僅提供用車預約。請輸入「小哈 預約車名 日期 開始時間 到 結束時間」。";
+      "請告訴小哈借車的日期和起訖時間，例如「小哈，幫我預約週六上午11點到下午2點」。也可以說「小哈 我的預約」。";
     const manage =
       "請至「我的申請」查詢或管理本人借單。\n" + this.ports.vehicleHistoryUrl;
     const continuation = async (
@@ -358,6 +373,8 @@ export class Bookings {
       resume = false,
       retrying = false,
       calendar = false,
+      history = false,
+      hint?: VehicleWindow,
     ) => {
       await authorize();
       if (inGroup && !calendar)
@@ -381,12 +398,14 @@ export class Bookings {
             identity?.actorUserId,
             identity?.bindingGeneration,
             contextId,
-            resume && payload.query
-              ? this.store.cipher.sealPayload(
-                  payload.query,
-                  "booking-context:" + contextId,
-                )
-              : null,
+            hint || priorSources.length
+              ? sealHint(this.store, contextId, hint, priorSources)
+              : resume && payload.query
+                ? this.store.cipher.sealPayload(
+                    payload.query,
+                    "booking-context:" + contextId,
+                  )
+                : null,
             resume && payload.query ? row.published_at : null,
           ],
         )
@@ -394,7 +413,7 @@ export class Bookings {
       if (!context) throw Error("booking_context_unavailable");
       if (inGroup && calendar) {
         if (!this.ports.liffId) throw Error("booking_disabled");
-        const history = payload.query?.includes("我的預約");
+        history ||= !!payload.query?.includes("我的預約");
         return {
           text: "請由發起人開啟個人預約頁。入口 30 分鐘內有效，開啟不會送單。",
           actions: [
@@ -478,7 +497,7 @@ export class Bookings {
                  AND i.state='running' AND i.lease_until>$5
                WHERE b.id=$1 AND b.actor_id=$2 AND b.group_id=$3 AND b.group_revision=$4
                  AND b.expires_at>$5 AND b.private_reply=$6 AND b.challenge_id IS NULL
-                 AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=b.source_key)
+                 AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=b.source_key OR source_key=ANY($12::text[]))
                  AND (b.context_id IS NULL OR EXISTS (
                    SELECT 1 FROM booking_contexts x WHERE x.id=b.context_id AND x.actor_id=b.actor_id
                      AND x.group_id=b.group_id AND x.group_revision=b.group_revision
@@ -496,6 +515,7 @@ export class Bookings {
                 row.delivery_id,
                 row.id,
                 row.fence,
+                priorSources,
               ],
             )
           ).rows[0];
@@ -518,14 +538,16 @@ export class Bookings {
           )
             throw Error("invalid_preview");
         };
-        const input = JSON.parse(
+        const { priorSources: dependencies = [], ...input } = JSON.parse(
           this.store.cipher.openPayload(
             draft.ciphertext,
             "booking:" + payload.id,
           ),
-        ) as
-          | BookingRequest
-          | (BookingChange & { action: "cancel" | "reschedule" });
+        ) as (
+          BookingRequest | (BookingChange & { action: "cancel" | "reschedule" })
+        ) & { priorSources?: string[] };
+        priorSources = dependencies;
+        await checkSources(this.store, priorSources);
         if (!this.groups[group.id]?.includes(input.resourceKey))
           throw Error("booking_forbidden");
         const identity = {
@@ -817,8 +839,74 @@ export class Bookings {
         ) &&
         (!payload.query.trim().startsWith("腓利") ||
           client.profile === "vehicle");
+      const single =
+        inGroup &&
+        allowed.length === 1 &&
+        resources.length === 1 &&
+        resources[0]?.kind === "vehicle"
+          ? resources[0]
+          : undefined;
+      const ownerLink = async (message: string, hint?: VehicleWindow) => {
+        if (!this.ports.liffId) return { text: manage, beforeReply: authorize };
+        const response = await continuation(
+          "",
+          list,
+          false,
+          false,
+          true,
+          true,
+          hint,
+        );
+        return { ...response, text: message + "\n" + response.text };
+      };
+      const prompt = async (parsed: { parts: VehicleParts; ask: string }) => {
+        if (!single || !origin) throw Error("booking_forbidden");
+        if (priorSources.length >= 3)
+          return { text: guidance, beforeReply: authorize };
+        await authorize();
+        await askVehicle(this.store, row, group, list, origin, {
+          parts: parsed.parts,
+          resource: single.key,
+          sources: [...priorSources, origin],
+        });
+        if (parsed.parts.action === "reschedule")
+          return ownerLink(parsed.ask + "也可直接在本人頁面選擇借單改期。");
+        return { text: parsed.ask, beforeReply: authorize };
+      };
+      let spoken: BookingIntent | undefined;
+      if (single && origin) {
+        if (historyRequest(payload.query))
+          return ownerLink("請在本人頁面查看借單，或選取要改期的借單。");
+        const replyOnly = followUp(payload.query);
+        const previous = replyOnly
+          ? await resumeVehicle(this.store, row, group, list, single.key)
+          : undefined;
+        if (replyOnly && !previous)
+          return {
+            text: "這次追問已失效，請重新告訴小哈借車日期和時間。",
+            beforeReply: authorize,
+          };
+        priorSources = previous?.sources ?? [];
+        const parsed = parseVehicle(
+          payload.query,
+          row.published_at,
+          previous?.parts,
+          single.name,
+        );
+
+        if (parsed?.parts && parsed.ask) return prompt(parsed);
+        if (parsed && "action" in parsed)
+          spoken = {
+            action: parsed.action,
+            resource: single.key,
+            from: parsed.from,
+            to: parsed.to,
+            purpose: parsed.purpose ?? null,
+          };
+      }
       const intent: BookingIntent =
-        payload.pageCursor || exactHistory
+        spoken ??
+        (payload.pageCursor || exactHistory
           ? {
               action: "status",
               resource: payload.pageResource || null,
@@ -831,6 +919,7 @@ export class Bookings {
                 id: row.id,
                 group: group.id,
                 actor,
+                singleVehicle: !!single,
                 question: payload.query.replace(
                   /#[a-f0-9-]{8,36}/gi,
                   "#預約編號",
@@ -852,7 +941,35 @@ export class Bookings {
                   to: null,
                   purpose: null,
                 };
-              });
+              }));
+      if (
+        single &&
+        intent.resource === single.key &&
+        (!intent.from || !intent.to)
+      ) {
+        const question = modelQuestion(intent, payload.query);
+        if (question) return prompt(question);
+      }
+      if (
+        single &&
+        ["status", "reschedule", "cancel"].includes(intent.action)
+      ) {
+        if (intent.action === "reschedule" && intent.resource !== single.key)
+          return {
+            text: "請確認是本群可借的車輛，再告訴小哈車名和要改的時段。",
+            beforeReply: authorize,
+          };
+        const suggested =
+          intent.action === "reschedule"
+            ? windowFor("reschedule", intent)
+            : undefined;
+        return ownerLink(
+          suggested
+            ? "請選擇原借單，再核對新時段並確認改期。"
+            : "請在本人頁面查看借單，或選取要更動的借單。",
+          suggested,
+        );
+      }
       if (inGroup && !["availability", "reserve"].includes(intent.action))
         return {
           text: ["status", "cancel", "reschedule"].includes(intent.action)
@@ -1274,17 +1391,29 @@ export class Bookings {
             current.bindingGeneration !== list.bindingGeneration
           )
             throw Error("booking_forbidden");
+          await checkSources(this.store, priorSources);
         }
       };
       if (window.temporaryUnavailable)
         return { text: vehicleUnavailable, beforeReply: checkWindow };
       const when = period(from, to) + "（台灣時間）";
       if (window.busyIntervals.length) {
-        if (inGroup)
+        if (inGroup) {
+          const occupied = resource.name + " " + when + " 已占用。";
+          if (!single || !this.ports.liffId)
+            return { text: occupied, beforeReply: checkWindow };
+          const response = await ownerLink(
+            occupied + "可查看本人預約或改期。",
+            windowFor("overlap", intent),
+          );
           return {
-            text: resource.name + " " + when + " 已占用。",
-            beforeReply: checkWindow,
+            ...response,
+            beforeReply: async () => {
+              await checkWindow();
+              await authorize();
+            },
           };
+        }
         const free = availableWindows(from, to, window.busyIntervals);
         return {
           text:
@@ -1315,7 +1444,7 @@ export class Bookings {
           beforeReply: checkWindow,
         };
       const stated = intent.purpose?.trim();
-      if (inGroup && stated && !payload.query.includes(stated))
+      if (inGroup && stated && !spoken && !payload.query.includes(stated))
         return {
           text: "請在預約訊息中明確標示用途，或省略以使用預設用途「教會用車」。",
           beforeReply: authorize,
@@ -1371,7 +1500,13 @@ export class Bookings {
       }
       if (resource.approvalMode === "manual" && !list.maskedEmail)
         return { text: "請先在教會帳戶補驗通知信箱再提出申請。" };
-      await this.saveDraft(row, group, origin, input, payload.contextId);
+      await this.saveDraft(
+        row,
+        group,
+        origin,
+        priorSources.length ? { ...input, priorSources } : input,
+        payload.contextId,
+      );
       if (inGroup)
         return {
           text:

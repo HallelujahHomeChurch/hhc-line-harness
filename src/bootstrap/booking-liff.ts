@@ -1,3 +1,4 @@
+import { readHint } from "../domain/vehicle-dialog.ts";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { Store } from "../persistence/store.ts";
@@ -104,8 +105,8 @@ export class BookingLiff {
     const currentContext = async () =>
       (
         await this.store.pool.query(
-          `SELECT b.actor_user_id,b.binding_generation,g.id,g.line_group_id FROM booking_contexts b JOIN groups g ON g.id=b.group_id AND g.revision=b.group_revision JOIN runtime_state r ON r.mode='open' AND b.runtime_generation=r.generation
-     WHERE b.id=$1 AND b.actor_id=$2 AND b.expires_at>$3 AND g.channel_id=$4 AND g.state='active' AND g.booking_only AND NOT EXISTS (SELECT 1 FROM source_tombstones WHERE source_key=b.source_key)`,
+          `SELECT b.actor_user_id,b.binding_generation,b.resume_ciphertext,g.id,g.line_group_id FROM booking_contexts b JOIN groups g ON g.id=b.group_id AND g.revision=b.group_revision JOIN runtime_state r ON r.mode='open' AND b.runtime_generation=r.generation
+     WHERE b.id=$1 AND coalesce(b.resume_ciphertext,'') NOT LIKE 'question:%' AND b.actor_id=$2 AND b.expires_at>$3 AND g.channel_id=$4 AND g.state='active' AND g.booking_only AND NOT EXISTS (SELECT 1 FROM source_tombstones WHERE source_key=b.source_key)`,
           [context, actor, this.store.now(), this.store.channelId],
         )
       ).rows[0];
@@ -137,17 +138,21 @@ export class BookingLiff {
       await requireUnbound();
       return { bindingUrl };
     }
+    const hint = helper
+      ? readHint(this.store, context, ctx.resume_ciphertext)
+      : undefined;
     const fence = async (current: Identity) => {
       // A group lookup can outlive the entry. Check the local revision last.
       if (!(await this.member(ctx.line_group_id, actor)))
         throw new DependencyError(403);
       const row = await this.store.pool.query(
-        `UPDATE booking_contexts b SET actor_user_id=$2,binding_generation=$3 FROM groups g,runtime_state r WHERE b.id=$1 AND g.id=b.group_id AND g.state='active' AND g.revision=b.group_revision AND r.mode='open' AND r.generation=b.runtime_generation AND (b.actor_user_id IS NULL OR (b.actor_user_id=$2 AND b.binding_generation=$3)) AND b.expires_at>$4 AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=b.source_key)`,
+        `UPDATE booking_contexts b SET actor_user_id=$2,binding_generation=$3 FROM groups g,runtime_state r WHERE b.id=$1 AND g.id=b.group_id AND g.state='active' AND g.revision=b.group_revision AND r.mode='open' AND r.generation=b.runtime_generation AND (b.actor_user_id IS NULL OR (b.actor_user_id=$2 AND b.binding_generation=$3)) AND b.expires_at>$4 AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=b.source_key OR source_key=ANY($5::text[]))`,
         [
           context,
           current.actorUserId,
           current.bindingGeneration,
           this.store.now(),
+          hint?.sources ?? [],
         ],
       );
       if (!row.rowCount) throw new DependencyError(403);
@@ -204,10 +209,12 @@ export class BookingLiff {
       const r = inputs.status.parse(input);
       const { resourceKey: key, ...lookup } = r;
       const result = await this.client.status(actor, key ?? keys, lookup);
+      const vehicleWindow = hint?.vehicleWindow;
       await fence(result);
       return {
         resources: result.resources,
         reservations: result.reservations,
+        ...(vehicleWindow ? { vehicleWindow } : {}),
         nextCursor: result.nextCursor,
       };
     }
