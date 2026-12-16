@@ -170,6 +170,15 @@ for (const liffEnabled of [true, false])
             items: { action: { label: string; data?: string; uri?: string } }[];
           };
         }[] = [];
+        let botIdentity = spec.botId;
+        let linkTokens = 0,
+          bindingRequests = 0;
+        const bindingURL =
+          "https://account" +
+          tier +
+          ".alive.org.tw/line/bind#token=" +
+          "a".repeat(43) +
+          "%3D";
         const fetcher: typeof fetch = async (url, init) => {
           const u = new URL(String(url));
           if (u.pathname === "/oauth2/v2.1/verify") {
@@ -187,6 +196,19 @@ for (const liffEnabled of [true, false])
               new Headers(init?.headers).get("Authorization"),
               "Bearer " + bookingKind + "-token",
             );
+            if (u.pathname === "/v2/bot/info") {
+              assert.equal(init?.method, "GET");
+              return Response.json({
+                userId: botIdentity,
+                basicId: "@" + bookingKind,
+                displayName: "HHC " + bookingKind,
+              });
+            }
+            if (u.pathname === "/v2/bot/user/" + actor + "/linkToken") {
+              assert.equal(init?.method, "POST");
+              linkTokens++;
+              return Response.json({ linkToken: "synthetic-link-token" });
+            }
             if (u.pathname === `/v2/bot/group/${gid("c")}/member/${actor}`) {
               membershipChecks++;
               await duringMembership?.();
@@ -196,6 +218,20 @@ for (const liffEnabled of [true, false])
               outputs.push(JSON.parse(String(init!.body)).messages[0]);
               return Response.json({ sentMessages: [] });
             }
+          }
+          if (u.pathname === "/priv/account/v1/line-harness/bindings") {
+            bindingRequests++;
+            assert.equal(u.origin, "https://account-api" + tier + environment);
+            assert.equal(init?.method, "POST");
+            assert.deepEqual(JSON.parse(String(init?.body)), {
+              expected_line_user_id: actor,
+              profile_name: "booking-" + bookingKind,
+              channel_id: spec.channelId,
+              line_account_name: "HHC " + bookingKind,
+              line_account_id: "@" + bookingKind,
+              line_link_token: "synthetic-link-token",
+            });
+            return Response.json({ binding_url: bindingURL }, { status: 201 });
           }
           operationsCalls++;
           const data = JSON.parse(String(init?.body));
@@ -536,6 +572,28 @@ for (const liffEnabled of [true, false])
           false,
         );
         assert.equal(await event("user", text("查全部預約")), false);
+        await t.test(
+          "private binding verifies the bot and provides the paired account name and ID",
+          async () => {
+            assert.equal(await event("group", text("綁定")), false);
+            assert.equal(await event("user", text("綁定")), true);
+            assert.ok(outputs.at(-1)!.text.endsWith(bindingURL));
+            assert.equal(linkTokens, 1);
+            assert.equal(bindingRequests, 1);
+            botIdentity = other;
+            try {
+              assert.equal(await event("user", text("登入")), true);
+              assert.doesNotMatch(
+                outputs.at(-1)!.text,
+                /https:|synthetic-link-token/,
+              );
+              assert.equal(linkTokens, 1);
+              assert.equal(bindingRequests, 1);
+            } finally {
+              botIdentity = spec.botId;
+            }
+          },
+        );
         if (bookingKind === "vehicle") {
           for (const query of [
             "我要還車 @福音車預約",

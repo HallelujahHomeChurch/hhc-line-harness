@@ -129,7 +129,10 @@ export class AccountClient {
     if (!found) throw Error("subject_unavailable");
     return found;
   }
-  async binding(userId: string, linkToken: string): Promise<string> {
+  async binding(
+    userId: string,
+    details: { linkToken: string; name: string; basicId: string },
+  ): Promise<string> {
     const r = await this.http.json(
       "/priv/account/v1/line-harness/bindings",
       "POST",
@@ -137,13 +140,9 @@ export class AccountClient {
         expected_line_user_id: userId,
         profile_name: this.profile,
         channel_id: this.channel,
-        line_account_name:
-          this.profile === "booking-vehicle"
-            ? "HHC 福音車預約"
-            : this.profile === "booking-venue"
-              ? "HHC 場地預約"
-              : "HHC 群組助理",
-        line_link_token: linkToken,
+        line_account_name: details.name,
+        line_account_id: details.basicId,
+        line_link_token: details.linkToken,
       },
     );
     if (typeof r.binding_url !== "string" || r.binding_url.length > 2048)
@@ -155,7 +154,10 @@ export class AccountClient {
       url.protocol !== "https:" ||
       (booking &&
         (url.origin !== bookingOrigins(this.http.origin.origin).account ||
-          !/^#token=[A-Za-z0-9_-]+$/.test(url.hash))) ||
+          // Account URL-escapes the final padding of its 32-byte base64url token.
+          !/^#token=(?:[A-Za-z0-9_-]+|[A-Za-z0-9_-]{43}%3D)$/.test(
+            url.hash,
+          ))) ||
       url.username ||
       url.password ||
       url.pathname !== "/line/bind" ||

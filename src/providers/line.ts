@@ -198,8 +198,21 @@ export class LineClient {
     }
     return result.userId === user;
   }
-  async linkToken(user: string): Promise<string> {
+  async bindingDetails(user: string, expectedBotId: string) {
     if (!/^U[0-9a-f]{32}$/.test(user)) throw new Error("invalid_line_identity");
+    const info = await this.http.json("/v2/bot/info", "GET");
+    if (
+      !/^U[0-9a-f]{32}$/.test(expectedBotId) ||
+      info.userId !== expectedBotId ||
+      typeof info.basicId !== "string" ||
+      !/^@[A-Za-z0-9._-]{1,32}$/.test(info.basicId) ||
+      typeof info.displayName !== "string" ||
+      !info.displayName.trim() ||
+      info.displayName.trim() !== info.displayName ||
+      [...info.displayName].length > 80 ||
+      /[\p{Cc}]/u.test(info.displayName)
+    )
+      throw Error("invalid_line_identity");
     const result = await this.http.json(
       `/v2/bot/user/${user}/linkToken`,
       "POST",
@@ -209,6 +222,10 @@ export class LineClient {
       !/^[A-Za-z0-9_-]{16,512}$/.test(result.linkToken)
     )
       throw new Error("dependency_unavailable");
-    return result.linkToken;
+    return {
+      linkToken: result.linkToken,
+      name: info.displayName,
+      basicId: info.basicId,
+    };
   }
 }

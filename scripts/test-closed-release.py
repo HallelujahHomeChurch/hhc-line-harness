@@ -119,7 +119,8 @@ class ReleaseTest(unittest.TestCase):
         active['groups'] = {group:['van']}
         raw = json.dumps(active,separators=(',',':'))
         admitted = dict(serving,BOOKING_VEHICLE_CONFIG=raw)
-        previous = dict(serving,BOOKING_VEHICLE_CONFIG=json.dumps(closed,separators=(',',':')))
+        standby = dict(serving,BOOKING_VEHICLE_CONFIG=json.dumps(closed,separators=(',',':')))
+        previous = admitted
         def pilot(apps,revisions,executions):
             new = release.render('api', IMAGE, secrets, admitted)['resources'][0]
             revisions.append(dict(name='draining',properties=dict(active=False,replicas=1,template=revisions[0]['properties']['template'])))
@@ -131,14 +132,17 @@ class ReleaseTest(unittest.TestCase):
         with patch.dict(release.os.environ,VEHICLE_PILOT_SHA256=hashlib.sha256(raw.encode()).hexdigest()):
             check(application=True,target=admitted,previous=previous)
             check(pilot,application=True,target=admitted,previous=previous)
-            for before in (serving,admitted,dict(previous,BOOKING_VEHICLE_CONFIG=previous['BOOKING_VEHICLE_CONFIG'].replace('333','444'))):
+            for before in (serving,standby,dict(previous,BOOKING_VEHICLE_CONFIG=raw.replace('333','444')),dict(previous,BOOKING_VEHICLE_CONFIG=raw.replace('van','other'))):
                 with self.assertRaises(ValueError): check(application=True,target=admitted,previous=before)
-            for after in (serving,previous,dict(admitted,BOOKING_VEHICLE_CONFIG=raw.replace('van','other'))):
+            for after in (serving,standby,dict(admitted,BOOKING_VEHICLE_CONFIG=raw.replace('van','other'))):
                 with self.assertRaises(ValueError): check(application=True,target=after,previous=previous)
             with self.assertRaises(ValueError): check(target=admitted,previous=previous)
         private = json.dumps(dict(active,privateOnly=True),separators=(',',':'))
         with patch.dict(release.os.environ,VEHICLE_PILOT_SHA256=hashlib.sha256(private.encode()).hexdigest()):
-            check(application=True,target=dict(admitted,BOOKING_VEHICLE_CONFIG=private),previous=previous)
+            private_scope = dict(admitted,BOOKING_VEHICLE_CONFIG=private)
+            check(application=True,target=private_scope,previous=private_scope)
+            with self.assertRaises(ValueError): check(application=True,target=private_scope,previous=admitted)
+            with self.assertRaises(ValueError): check(application=True,target=private_scope,previous=standby)
             with self.assertRaises(ValueError): check(application=True,target=admitted,previous=previous)
         for invalid in [dict(active,privateOnly=False),dict(active,privateOnly=1),dict(active,groups={group:['van','truck']}),dict(active,groups={group:['van'],'C'+'2'*32:['van']}),dict(active,liffId=None),dict(active,standby=False),closed]:
             bad = json.dumps(invalid,separators=(',',':'))
@@ -322,7 +326,7 @@ class ReleaseTest(unittest.TestCase):
             writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True)
 
     def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
-        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:718058f8adaf76f6fcf15676280e0bad8dddedda860511995ff2aea01b7bdbc9')
+        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:0c9cc92bc9f5ece84c9cd785d01e1e8b1ae81ce79b5e273dc79221a966db281f')
         expected = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
         expected['id'] = release.resource_id('migrate')
         expected['properties']['template']['containers'][0]['command'].append('verify-applied')

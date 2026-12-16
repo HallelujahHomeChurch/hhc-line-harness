@@ -52,7 +52,7 @@ export function createBookingChannel(
   );
   const member = (group: string, actor: string) => line.member(group, actor);
   const binding = async (actor: string) =>
-    account.binding(actor, await line.linkToken(actor));
+    account.binding(actor, await line.bindingDetails(actor, profile.botId));
   const bookings = new Bookings(store, groups, {
     client,
     member,

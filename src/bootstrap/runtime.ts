@@ -149,7 +149,8 @@ export function createRuntime(
     groupTurns: conversations.groupTurns,
     sourceEdits,
     liffId: config.liffId,
-    binding: async (id) => account.binding(id, await line.linkToken(id)),
+    binding: async (id) =>
+      account.binding(id, await line.bindingDetails(id, config.botId)),
     finalize: (id, nonce, result, eventId) =>
       account.finalize(id, nonce, result, eventId),
     send: (token, text, actions, options) =>
