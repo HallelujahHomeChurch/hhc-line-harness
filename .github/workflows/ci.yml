@@ -95,7 +95,7 @@ jobs:
           pnpm --dir "$deployed" install --frozen-lockfile --ignore-scripts
           pnpm --dir "$deployed" build
           current="$RUNNER_TEMP/file-capable-harness"
-          git worktree add --detach "$current" da6d6594b2cb6019f7b9e2336711efc7d81fbc40
+          git worktree add --detach "$current" 411c06db7240a1a1f5716296b09d1769d990dd39
           pnpm --dir "$current" install --frozen-lockfile --ignore-scripts
           pnpm --dir "$current" build
           node scripts/test-booking-online.mjs "$previous" "$serving" "$deployed" "$current"

@@ -1,3 +1,5 @@
+import { closesConversation, pendingTurn } from "./group-turns.ts";
+import type { LineEvent } from "./events.ts";
 import type { BookingIntent } from "../agent/booking.ts";
 import type { Store } from "../persistence/store.ts";
 import type { PoolClient } from "pg";
@@ -11,7 +13,12 @@ export type VehicleParts = {
   start?: string;
   end?: string;
 };
-type Pending = { parts: VehicleParts; sources: string[]; resource: string };
+type Pending = {
+  messageIds?: string[];
+  parts: VehicleParts;
+  sources: string[];
+  resource: string;
+};
 export type VehicleWindow = {
   kind: "overlap" | "reschedule";
   startsAt: string;
@@ -196,14 +203,14 @@ export function parseVehicle(
     ) {
       return {
         parts: { action, purpose: prior.purpose },
-        ask: "日期不同或無效。跨日請用「小哈 預約行事曆」，同日請在 5 分鐘內回覆小哈完整日期與起訖時間。",
+        ask: "日期不同或無效。跨日請用「小哈 預約行事曆」，同日請在 5 分鐘內直接回覆完整日期與起訖時間。",
       };
     }
     parts.day = nextDay;
     if (!parts.day)
       return {
         parts: { action, purpose: prior?.purpose },
-        ask: "請在 5 分鐘內補上正確日期，例如「小哈，週六上午11點到下午2點」。",
+        ask: "請在 5 分鐘內補上正確日期，例如「週六上午11點到下午2點」。",
       };
   }
   if (f?.times[0]) {
@@ -220,13 +227,13 @@ export function parseVehicle(
     if (!a || (range && (!b || f.ending)))
       return {
         parts,
-        ask: "請在 5 分鐘內用上午、下午或 24 小時制說明起訖時間，例如「小哈，上午11點到下午2點」。",
+        ask: "請在 5 分鐘內用上午、下午或 24 小時制說明起訖時間，例如「上午11點到下午2點」。",
       };
   }
   if (parts.end && parts.start && parts.end <= parts.start)
     return {
       parts: { ...parts, start: undefined, end: undefined },
-      ask: "還車時間要晚於取車時間。請在 5 分鐘內回覆小哈新的起訖時間，或輸入「小哈 預約行事曆」選擇跨日時段。",
+      ask: "還車時間要晚於取車時間。請在 5 分鐘內直接回覆新的起訖時間，或輸入「小哈 預約行事曆」選擇跨日時段。",
     };
   return finishParts(parts);
 }
@@ -261,13 +268,13 @@ export function modelQuestion(intent: BookingIntent, query: string) {
 function finishParts(parts: VehicleParts) {
   if (!parts.day || !parts.start || !parts.end) {
     const ask = !parts.day
-      ? "哪一天用車？例如「小哈，週六」。"
+      ? "哪一天用車？例如「週六」。"
       : !parts.start && !parts.end
-        ? "幾點取車、幾點還車？例如「小哈，上午11點到下午2點」。"
+        ? "幾點取車、幾點還車？例如「上午11點到下午2點」。"
         : !parts.end
-          ? "幾點還車？例如「小哈，下午2點」。"
-          : "幾點取車？例如「小哈，上午11點」。";
-    return { parts, ask: ask + "請在 5 分鐘內回覆。" };
+          ? "幾點還車？例如「下午2點」。"
+          : "幾點取車？例如「上午11點」。";
+    return { parts, ask: ask + "請在 5 分鐘內直接回覆。" };
   }
   return {
     action: parts.action,
@@ -302,6 +309,7 @@ export async function pendingEntry(
   actor: string,
   now: Date,
   turn?: Turn,
+  publishedAt = turn?.published_at ?? now,
 ) {
   return (
     await c.query(
@@ -315,16 +323,143 @@ export async function pendingEntry(
  WHERE p.outcome='completed' AND p.reply_kind='answer' AND p.state='delivered' AND p.published_at<=$6 AND p.finished_at<=$6 AND b.group_id=$1 AND b.group_revision=$4 AND b.actor_id=$2
  AND b.expires_at>$5 AND b.resume_ciphertext LIKE 'question:%'
  AND NOT EXISTS(SELECT 1 FROM source_tombstones WHERE source_key=b.source_key)`,
-      [
-        group.id,
-        actor,
-        turn?.id ?? null,
-        group.revision,
-        now,
-        turn?.published_at ?? now,
-      ],
+      [group.id, actor, turn?.id ?? null, group.revision, now, publishedAt],
     )
   ).rows[0];
+}
+// Screen before storing an interaction. No arbitrary group prose, names,
+// control commands, attachments or general conversation context are admitted.
+export function vehicleFragment(event: LineEvent) {
+  const m = event.message;
+  if (
+    event.type !== "message" ||
+    !event.actorId ||
+    !event.replyToken ||
+    m?.type !== "text" ||
+    !m.text ||
+    m.text.length > 100 ||
+    m.mentionsBot
+  )
+    return;
+  if (closesConversation(m)) return { close: true as const };
+  if (m.mentionsOthers || /[@\r\n]|[0-9]{6}/u.test(m.text)) return;
+  const query = m.text
+    .trim()
+    .replace(
+      /^(?:那就|那)?(?:改成|改為|改到|改|從|就|大概是|時間是)?[，,]?\s*/u,
+      "",
+    )
+    .replace(/[，,]?\s*(?:呢|可以嗎|好嗎|就好|謝謝)[。！!？?]*$/u, "");
+  const f = fragment(vehicleText(query));
+  if (!f || (!f.date && !f.times[0]) || (!f.times[0] && f.times.length > 1))
+    return;
+  return { query, fragment: f };
+}
+function readQuestion(
+  store: Store,
+  prev: { id: string; resume_ciphertext: string },
+): Pending {
+  return JSON.parse(
+    store.cipher.openPayload(
+      prev.resume_ciphertext.slice(9),
+      "vehicle-question:" + prev.id,
+    ),
+  );
+}
+export async function rememberPrompt(
+  store: Store,
+  id: string,
+  messageIds: string[],
+) {
+  if (
+    !messageIds.length ||
+    messageIds.length > 5 ||
+    !messageIds.every((x) => /^[A-Za-z0-9_-]{1,128}$/.test(x))
+  )
+    return;
+  const prev = (
+    await store.pool.query(
+      "SELECT id,resume_ciphertext FROM booking_contexts WHERE id=$1 AND resume_ciphertext LIKE 'question:%'",
+      [id],
+    )
+  ).rows[0];
+  if (!prev) return;
+  const question = { ...readQuestion(store, prev), messageIds };
+  await store.pool.query(
+    "UPDATE booking_contexts SET resume_ciphertext=$2 WHERE id=$1 AND resume_ciphertext=$3",
+    [
+      id,
+      "question:" +
+        store.cipher.sealPayload(
+          JSON.stringify(question),
+          "vehicle-question:" + id,
+        ),
+      prev.resume_ciphertext,
+    ],
+  );
+}
+export async function vehicleAnswer(
+  store: Store,
+  c: PoolClient,
+  event: LineEvent,
+  group: Group,
+) {
+  const candidate = vehicleFragment(event);
+  if (!candidate || !event.actorId || !event.message) return;
+  const prev = await pendingEntry(
+    c,
+    group,
+    event.actorId,
+    store.now(),
+    undefined,
+    event.publishedAt,
+  );
+  if (!prev) return;
+  const question = readQuestion(store, prev);
+  const turn = pendingTurn(
+    event.actorId,
+    {
+      id: prev.id,
+      actor_id: prev.actor_id,
+      line_message_ids: question.messageIds ?? [],
+    },
+    event.message.quotedMessageId,
+  );
+  if (!turn) return;
+  if (candidate.close) {
+    await c.query(
+      "DELETE FROM booking_contexts WHERE id=$1 AND resume_ciphertext LIKE 'question:%'",
+      [prev.id],
+    );
+    return;
+  }
+  // Short answers must supply the detail actually requested. Never replace
+  // a known date or endpoint with an unrelated time in the conversation.
+  const { parts } = question,
+    f = candidate.fragment;
+  if (!parts.day && !f.date) return;
+  if (parts.day && !f.times[0]) return;
+  if (f.date && parts.day && day(f.date, event.publishedAt) !== parts.day)
+    return;
+  if (
+    f.times.length === 1 &&
+    ((parts.end && f.ending) || (parts.start && f.pickup))
+  )
+    return;
+  if (
+    (
+      await c.query(
+        "SELECT 1 FROM source_tombstones WHERE source_key=ANY($1::text[])",
+        [question.sources],
+      )
+    ).rowCount
+  )
+    return;
+  return {
+    query: candidate.query,
+    messageId: event.message.id,
+    vehicleTurn: turn,
+  };
 }
 export async function checkSources(store: Store, sources: string[]) {
   if (
@@ -344,6 +479,7 @@ export async function resumeVehicle(
   group: Group,
   list: Identity,
   resource: string,
+  parentId?: string,
 ) {
   const prev = await pendingEntry(
     store.pool,
@@ -354,16 +490,12 @@ export async function resumeVehicle(
   );
   if (
     !prev ||
+    (parentId && prev.id !== parentId) ||
     prev.actor_user_id !== list.actorUserId ||
     Number(prev.binding_generation) !== list.bindingGeneration
   )
     return;
-  const saved: Pending = JSON.parse(
-    store.cipher.openPayload(
-      prev.resume_ciphertext.slice(9),
-      "vehicle-question:" + prev.id,
-    ),
-  );
+  const saved = readQuestion(store, prev);
   if (saved.resource !== resource || saved.sources.length > 3) return;
   await checkSources(store, saved.sources);
   return saved;

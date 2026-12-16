@@ -156,6 +156,35 @@ const endTurn = (text: string) =>
   /^(?:謝謝(?:你)?|感謝|不用了|先這樣|結束|thanks?|thank you)[。！!\s]*$/iu.test(
     text.trim(),
   );
+export function closesConversation(m: NonNullable<LineEvent["message"]>) {
+  const text = m.text ?? "";
+  return (
+    (m.mentionsOthers && !/(?:給|替|幫|for)\s*@/iu.test(text)) ||
+    /^(?:大家|各位|阿[\p{L}]{1,4}|小(?!哈)[\p{L}]{1,4})[，,:：\s]/u.test(
+      text,
+    ) ||
+    endTurn(text)
+  );
+}
+
+// Shared by public conversation and capability-scoped groups. A quote must
+// identify the actual delivered turn. A pending answer belongs to its asker.
+export function pendingTurn(
+  actor: string,
+  parent: Pick<StoredTurn, "id" | "actor_id" | "line_message_ids">,
+  quotedMessageId?: string,
+) {
+  if (
+    actor !== parent.actor_id ||
+    (quotedMessageId && !parent.line_message_ids.includes(quotedMessageId))
+  )
+    return;
+  return {
+    mode: quotedMessageId ? ("implicit" as const) : ("candidate" as const),
+    parentId: parent.id,
+    canAnswerPending: true as const,
+  };
+}
 export async function closeGroupTurns(
   c: PoolClient,
   groupId: string,
@@ -207,14 +236,7 @@ export class GroupTurns {
     const m = event.message,
       text = m.text ?? "",
       explicit = m.mentionsBot || directCall(text);
-    if (
-      !explicit &&
-      ((m.mentionsOthers && !/(?:給|替|幫|for)\s*@/iu.test(text)) ||
-        /^(?:大家|各位|阿[\p{L}]{1,4}|小(?!哈)[\p{L}]{1,4})[，,:：\s]/u.test(
-          text,
-        ) ||
-        endTurn(text))
-    ) {
+    if (!explicit && closesConversation(m)) {
       await this.close(c, group.id, event.actorId, event.publishedAt, event.id);
       return;
     }
@@ -260,6 +282,11 @@ export class GroupTurns {
           : {}),
       };
     }
+    const target = m.quotedMessageId ? quoted : pending;
+    if (target && ownedPending(target, event.actorId)) {
+      const reply = pendingTurn(event.actorId, target, m.quotedMessageId);
+      if (reply) return { ...base, ...reply, parentVersion: target.version };
+    }
     if (m.quotedMessageId)
       return quoted
         ? {
@@ -270,14 +297,6 @@ export class GroupTurns {
             canAnswerPending: ownedPending(quoted, event.actorId),
           }
         : undefined;
-    if (pending)
-      return {
-        ...base,
-        mode: "candidate",
-        parentId: pending.id,
-        parentVersion: pending.version,
-        canAnswerPending: true,
-      };
     const last = live[0];
     if (!last) return;
     const reference =

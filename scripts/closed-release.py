@@ -280,11 +280,11 @@ def verify(actual, expected):
 # Source e0efc00d00b2d7c515750ad4326b954c8eec5069, attested by release 46952102180.
 BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
 
-# Source da6d6594b2cb6019f7b9e2336711efc7d81fbc40, attested by release 49751238870 attempt 1.
+# Source 411c06db7240a1a1f5716296b09d1769d990dd39, attested by release 49769672885 attempt 1.
 # Only the immutable pre-transfer API uses the former credentials.
 PRE_TRANSFER_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:f7d6418d257d327a047c50fe8149c7b59177da67c0254085ba74600c8966b17b'
 PRE_VEHICLE_LIFF_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:0b9f081fa48a08a8c64ff40718a386b7add2da2da61d853f858655ede2b51c09'
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:89340c065b217f4831ad04ee52dbf2558493f6a6065c7bc478eac9df6b6be184'
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:9a2075378e5c742b3585610658742d666b42fa65917246c05a90381d84b87a80'
 
 # The deployed API already serves the scoped pilot. Both prior and candidate
 # writers must match the exact same reviewed identities and group policy.

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { resourceKey } from "../providers/booking.ts";
 import {
   followUp,
+  vehicleFragment,
   pendingEntry,
   parseVehicle,
 } from "../domain/vehicle-dialog.ts";
@@ -109,8 +110,8 @@ export function helperVehicle(
             )));
       if (!lifecycle && !recovery) {
         const action = bookingInteraction(e);
-        if (!action) return;
-        if (e.type === "message") {
+        if (!action && !vehicleFragment(e)) return;
+        if (action && e.type === "message") {
           const text = e.message?.text ?? "";
           const fragment =
             action.kind === "booking-query" && followUp(action.payload.query!);
