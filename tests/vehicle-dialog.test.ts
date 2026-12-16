@@ -106,3 +106,16 @@ test("a return deadline is not a pickup and different days need an explicit rang
     assert.equal(result?.parts?.day, undefined);
   }
 });
+
+test("replacement ranges with one ambiguous time cannot inherit a stale endpoint", () => {
+  const first = parseVehicle("小哈 預約週六上午10點", now);
+  assert.ok(first?.parts);
+  const next = parseVehicle("小哈 週日上午11點到3點", now, first.parts);
+  assert.ok(next?.parts);
+  assert.equal(next.parts.start, "11:00");
+  assert.equal(next.parts.end, undefined);
+  const final = parseVehicle("小哈 下午3點還車", now, next.parts);
+  assert.ok(final && "from" in final);
+  assert.equal(final.from, "2026-12-20T11:00:00+08:00");
+  assert.equal(final.to, "2026-12-20T15:00:00+08:00");
+});

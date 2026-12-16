@@ -202,24 +202,26 @@ export function parseVehicle(
     parts.day = nextDay;
     if (!parts.day)
       return {
-        parts,
+        parts: { action, purpose: prior?.purpose },
         ask: "請在 5 分鐘內補上正確日期，例如「小哈，週六上午11點到下午2點」。",
       };
   }
   if (f?.times[0]) {
     const a = clock(f.times[0]);
-    const b = f.times[1] && clock(f.times[1]);
-    if (!a || (f.times[1] && !b) || (f.ending && f.times.length > 1))
+    const range = f.times.length > 1;
+    const b = f.times[1] ? clock(f.times[1]) : undefined;
+    // A replacement range owns both endpoints even if one still needs clarification.
+    if (range) {
+      parts.start = f.ending ? undefined : a;
+      parts.end = f.ending ? undefined : b;
+    } else if (f.ending || (!f.pickup && parts.start && !parts.end))
+      parts.end = a;
+    else parts.start = a;
+    if (!a || (range && (!b || f.ending)))
       return {
         parts,
         ask: "請在 5 分鐘內用上午、下午或 24 小時制說明起訖時間，例如「小哈，上午11點到下午2點」。",
       };
-    if (b) {
-      parts.start = a;
-      parts.end = b;
-    } else if (f.ending || (!f.pickup && parts.start && !parts.end))
-      parts.end = a;
-    else parts.start = a;
   }
   if (parts.end && parts.start && parts.end <= parts.start)
     return {

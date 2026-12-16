@@ -954,6 +954,11 @@ export class Bookings {
         single &&
         ["status", "reschedule", "cancel"].includes(intent.action)
       ) {
+        if (intent.action === "reschedule" && intent.resource !== single.key)
+          return {
+            text: "請確認是本群可借的車輛，再告訴小哈車名和要改的時段。",
+            beforeReply: authorize,
+          };
         const suggested =
           intent.action === "reschedule"
             ? windowFor("reschedule", intent)

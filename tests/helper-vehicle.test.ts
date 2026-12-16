@@ -468,6 +468,18 @@ test(
     assert.match(answers.at(-1)!.text, /幾點還車/);
     await ask("小哈，下午三點");
     assert.match(answers.at(-1)!.text, /12\/5.*09:00.*15:00/);
+    for (const resource of [null, "other"]) {
+      bookings.ports.interpret = async () => ({
+        action: "reschedule",
+        resource,
+        from: start,
+        to: end,
+        purpose: null,
+      });
+      await ask("小哈，請幫我把另一台車改期到週六上午11點到下午2點");
+      assert.equal(answers.at(-1)!.actions, undefined);
+      assert.match(answers.at(-1)!.text, /車名/);
+    }
     bookings.ports.interpret = interpreter;
     await pool.query("DELETE FROM booking_contexts");
     for (const missing of ["name", "time", "future"]) {
