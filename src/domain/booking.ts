@@ -1171,6 +1171,7 @@ export class Bookings {
       }
       const resource = resources.find((r) => r.key === intent.resource);
       if (intent.action === "resources" || !resource) {
+        if (inGroup) return { text: guidance, beforeReply: authorize };
         if (!privateReply && intent.action !== "resources")
           return continuePrivately();
         // Leave room for 40 names, hold notices and the group continuation.
@@ -1206,7 +1207,11 @@ export class Bookings {
         compareInstants(to, from) <= 0 ||
         compareInstants(to, from, 366 * 86400000) > 0
       )
-        return { text: "請再 @預約助手，並提供資源、明確日期與起訖時間。" };
+        return {
+          text: inGroup
+            ? guidance
+            : "請再 @預約助手，並提供資源、明確日期與起訖時間。",
+        };
       const window = await client.availability(actor, resource.key, from, to);
       if (
         window.actorUserId !== list.actorUserId ||
@@ -1286,7 +1291,11 @@ export class Bookings {
         !purpose ||
         compareInstants(from, this.store.now().toISOString()) <= 0
       )
-        return { text: "請再 @預約助手，提供資源、用途與未來的完整借用時段。" };
+        return {
+          text: inGroup
+            ? "請提供未來的借用日期與起訖時間。"
+            : "請再 @預約助手，提供資源、用途與未來的完整借用時段。",
+        };
       const input: BookingRequest = {
         resourceKey: resource.key,
         purpose,

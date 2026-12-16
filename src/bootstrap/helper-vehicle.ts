@@ -118,9 +118,9 @@ export function helperVehicle(
           return;
         }
         if (event.type === "join") {
-          if (g.state !== "left" && g.state !== "active") return;
+          if (!["left", "active", "paused"].includes(g.state)) return;
           const joined = await c.query(
-            "UPDATE groups SET state='active',active_from=CASE WHEN state='left' THEN $2 ELSE active_from END,revision=revision+CASE WHEN state='left' THEN 1 ELSE 0 END,booking_joined_at=$2 WHERE id=$1 AND (booking_left_at IS NULL OR booking_left_at<$2) AND (booking_joined_at IS NULL OR booking_joined_at<$2)",
+            "UPDATE groups SET state=CASE WHEN state='paused' THEN state ELSE 'active' END,active_from=CASE WHEN state='paused' THEN active_from ELSE greatest(active_from,$2) END,revision=revision+1,booking_joined_at=$2 WHERE id=$1 AND (booking_left_at IS NULL OR booking_left_at<$2) AND (booking_joined_at IS NULL OR booking_joined_at<$2)",
             [g.id, event.publishedAt],
           );
           if (joined.rowCount)

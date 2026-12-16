@@ -41,7 +41,7 @@ test(
       actor = "U" + "1".repeat(32),
       other = "U" + "2".repeat(32),
       owner = randomUUID();
-    const now = new Date("2026-12-01T01:00:00Z");
+    let now = new Date("2026-12-01T01:00:00Z");
     const store = new Store(
       pool,
       new ReplyTokenCipher("a".repeat(64)),
@@ -76,6 +76,8 @@ test(
       custom = "",
       busy = false;
     let conflict = false;
+    let selected: string | null = "van",
+      from: string | null = start;
     const records = new Set<string>();
     const bookings = new Bookings(store, assigned, {
       helperVehicle: true,
@@ -83,8 +85,8 @@ test(
       member: async () => member,
       interpret: async () => ({
         action: "reserve",
-        resource: "van",
-        from: start,
+        resource: selected,
+        from,
         to: end,
         purpose,
       }),
@@ -190,6 +192,20 @@ test(
     );
     assert.equal(await click("search:list:" + randomUUID()), false);
     assert.equal(reads, 0);
+    for (const missing of ["name", "time", "future"]) {
+      selected = missing === "name" ? null : "van";
+      from =
+        missing === "time"
+          ? null
+          : missing === "future"
+            ? "2026-11-30T00:00:00Z"
+            : start;
+      await ask();
+      assert.match(answers.at(-1)!.text, /小哈|未來/);
+      assert.doesNotMatch(answers.at(-1)!.text, /綁定|預約助手|請提供用途/);
+      assert.equal(answers.at(-1)!.actions, undefined);
+    }
+    from = start;
     assert.equal(await ask(), true);
     const first = confirm();
     assert.match(answers.at(-1)!.text, /預設.*教會用車/);
@@ -244,6 +260,15 @@ test(
     member = false;
     await click(last);
     member = true;
+    // The newer join can arrive before the older leave.
+    const delayedLeave = new Date(now.getTime() + 1000);
+    now = new Date(now.getTime() + 2000);
+    await event({ type: "join", actorId: undefined });
+    await event({ type: "leave", publishedAt: delayedLeave });
+    await click(last);
+    assert.equal(records.size, 2);
+    await ask();
+    assert.ok(confirm());
     await event({ type: "leave" });
     await click(last);
     assert.equal(records.size, 2);
@@ -270,6 +295,16 @@ test(
       });
     await setup();
     await change("paused");
+    now = new Date(now.getTime() + 1000);
+    await event({ type: "join", actorId: undefined });
+    assert.equal(
+      (
+        await pool.query("SELECT state FROM groups WHERE channel_id=$1", [
+          channel,
+        ])
+      ).rows[0].state,
+      "paused",
+    );
     await setup();
     assert.equal(
       (await pool.query("SELECT 1 FROM interactions WHERE kind='bootstrap'"))
@@ -278,6 +313,7 @@ test(
     );
     for (const state of ["deleting", "deleted"]) {
       await change(state);
+      now = new Date(now.getTime() + 1000);
       await scoped.initialize();
       await setup();
       await scoped.ingest({
@@ -285,7 +321,7 @@ test(
         scope: "group",
         scopeId: group,
         id: randomUUID(),
-        publishedAt: new Date(now.getTime() + 1),
+        publishedAt: now,
       });
       assert.equal(
         (

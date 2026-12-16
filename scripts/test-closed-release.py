@@ -149,7 +149,7 @@ class ReleaseTest(unittest.TestCase):
                 def environment(image):
                     template=release.render('api',image,secrets,private_scope)['resources'][0]['properties']['template']
                     return {e['name']:e.get('value') for e in template['containers'][0]['env']}
-                self.assertIn('BOOKING_VEHICLE_CONFIG',environment(release.APPLICATION_BASE_IMAGE))
+                self.assertIn('BOOKING_VEHICLE_CONFIG',environment(release.PRE_TRANSFER_IMAGE))
                 target=environment(IMAGE)
                 self.assertFalse(any(k.startswith('BOOKING_VEHICLE_') for k in target))
                 self.assertEqual(json.loads(target['HELPER_VEHICLE_CONFIG']),dict(group=group,resource='van',previousChannel=active['channelId']))
