@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import importlib.util
 import json
@@ -15,6 +16,16 @@ SECRETS = {k: 'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-' + 
 ROOT = '/subscriptions/3765a72c-2c30-492c-8b88-7a26522903f8/resourceGroups/hhc-line-harness/providers/Microsoft.App/'
 
 class ReleaseTest(unittest.TestCase):
+    def test_identity_input_never_falls_back_to_public_variables(self):
+        with patch.dict(release.os.environ,{'LINE_RUNTIME_IDENTITIES':'{}'},clear=True):
+            for invalid in ['', '***', 'e30=!', base64.b64encode(b'[]').decode()]:
+                release.os.environ['LINE_RUNTIME_IDENTITIES_B64'] = invalid
+                with self.assertRaises(ValueError):
+                    release.read_identities()
+            supplied = {'LINE_LOGIN_CHANNEL_ID':'123'}
+            release.os.environ['LINE_RUNTIME_IDENTITIES_B64'] = base64.b64encode(json.dumps(supplied).encode()).decode()
+            self.assertEqual(release.read_identities(),supplied)
+
     def test_online_booking_validates_every_current_and_draining_writer_before_writes(self):
         slots = ['api-line-token','reply-key','source-gate-token','account-token','gateway-token','audit-token','openai-key','openai-proxy','worker-database-url','download-token']
         secrets = SECRETS | {k:'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-'+k+'/'+'b'*32 for k in slots}
@@ -467,7 +478,8 @@ class ReleaseTest(unittest.TestCase):
 
     def test_cli_preview_uses_json_and_rejects_writes_outside_target(self):
         for stage in ['api', 'migrate']:
-            def fake_output(args):
+            def fake_output(args, *, stderr):
+                self.assertEqual(stderr, release.subprocess.PIPE)
                 if args[1:3] == ['account', 'show']:
                     return json.dumps({'id': release.SUBSCRIPTION}).encode()
                 if args[1] == 'containerapp' and 'list' in args:

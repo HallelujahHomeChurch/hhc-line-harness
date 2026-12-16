@@ -55,7 +55,7 @@ content intake stays disabled in this stage.
 
 ## Configured runtime release
 
-The same manual workflow accepts `serving=true` after peer credentials and Asset policy are ready. `LINE_RUNTIME_IDENTITIES` pins the helper destination as both LINE channel scope and bot ID, the existing LINE Login channel, and the independently verified runtime generation. `RUNTIME_SECRET_URIS` supplies exact versioned Harness secret slots; secret values never enter workflow variables. The API remains private and the event worker consumes only `hhc-line-harness-wakes`, at most one execution with its own three-connection role. API credentials are not provided to the worker. Agent/embeddings remain disabled.
+The same manual workflow accepts `serving=true` after peer credentials and Asset policy are ready. The decoded `LINE_RUNTIME_IDENTITIES_B64` map pins the helper destination as both LINE channel scope and bot ID, the existing LINE Login channel, and the independently verified runtime generation. `RUNTIME_SECRET_URIS` supplies exact versioned Harness secret slots; secret values never enter workflow variables. The API remains private and the event worker consumes only `hhc-line-harness-wakes`, at most one execution with its own three-connection role. API credentials are not provided to the worker. Agent/embeddings remain disabled.
 
 This option does not open database admission, change the LINE webhook, import old sources or retire their cleanup owner. Migration refuses a configured API or enabled/undrained queue worker; stop/drain writers through the existing recovery procedure before later schema releases. Human LINE/mobile/Presenter acceptance follows the usable deployment; the old version and cleanup responsibilities remain available during rollback.
 
@@ -71,7 +71,7 @@ Pricing snapshot checked 2026-11-15: [OpenAI standard pricing](https://developer
 
 ## Mobile search and download entry
 
-`LINE_RUNTIME_IDENTITIES.LINE_LIFF_ID` optionally enables the existing mobile app and result links. The renderer accepts only a LIFF ID belonging to the configured existing LINE Login channel, and passes it only to the API. The provider-side app uses `https://www.alive.org.tw/api/line/harness/app`, full view, and only `openid`; no existing channel token is rotated. The existing member checks still authorize every result/download. LINE mobile login and actual group membership remain device acceptance checks after deployment.
+The optional `LINE_LIFF_ID` in this map enables the existing mobile app and result links. The renderer accepts only a LIFF ID belonging to the configured existing LINE Login channel, and passes it only to the API. The provider-side app uses `https://www.alive.org.tw/api/line/harness/app`, full view, and only `openid`; no existing channel token is rotated. The existing member checks still authorize every result/download. LINE mobile login and actual group membership remain device acceptance checks after deployment.
 
 ### Online booking schema expansion through 034
 
@@ -101,6 +101,8 @@ A different deployed baseline requires review of the writer pin and mixed-versio
 On a same-run failed-deploy retry, a terminally failed latest candidate may be replaced with a fresh revision of the same digest. Recovery requires the pinned previous revision to be healthy, have a replica and have 100% effective traffic. The failed candidate must have zero traffic and the expected image and configuration; other active or draining revisions block recovery. The new suffix identifies the retained run and retry attempt. The rollback and outbox checks above still apply before activating any incompatible dispatcher.
 
 ### Vehicle standby and single-group pilot
+
+Before dispatch, store the exact UTF-8 runtime identity map as single-line base64 in the production environment secret `LINE_RUNTIME_IDENTITIES_B64`. Use a private stdin pipe. The encoding preserves one maskable value in GitHub Actions, while the environment secret provides confidentiality. Never put a live scope in a repository variable. The release deliberately fails closed without the secret.
 
 The pinned API already has a dedicated vehicle profile in standby. Keep the original four identity fields, their order, versioned secret references and the helper settings unchanged. With empty groups and boolean standby set to true, leave the workflow input `vehicle_pilot_sha256` empty. This route verifies signed empty events only. LINE chat membership does not grant booking authority.
 

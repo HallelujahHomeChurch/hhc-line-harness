@@ -11,6 +11,7 @@ for content, prefix in [(ci, 'verified-image-'), (workflow, 'closed-release-rece
     assert '${{ github.run_attempt }}' in artifact_name, 'rerun must retain a distinct immutable artifact'
 for title in ['Deploy and verify bounded migration', 'Deploy and verify private API', 'Deploy and verify isolated queue worker', 'Deploy and verify bounded embedding worker']:
     block = re.search(r'      - name: '+re.escape(title)+r'\n(.*?)(?=\n      - |\Z)', workflow, re.S).group(1)
+    assert 'LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}' in block
     args = ['bash', '-e']
     if re.search(r'^        shell: bash$', block, re.M): args += ['-o', 'pipefail']
     with tempfile.TemporaryDirectory() as directory:
@@ -27,3 +28,5 @@ assert 'git worktree add --detach "$current" 2577571b05f08da5a201a8c797a3ecd26ec
 assert 'test-booking-online.mjs "$previous" "$serving" "$deployed" "$current"' in ci
 assert "VEHICLE_PILOT_SHA256: ${{ inputs.vehicle_pilot_sha256 }}" in workflow
 assert "default: ''" in workflow.split('      vehicle_pilot_sha256:',1)[1].split('      booking_expand_034:',1)[0]
+assert 'vars.LINE_RUNTIME_IDENTITIES' not in workflow
+assert 'LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}' in workflow

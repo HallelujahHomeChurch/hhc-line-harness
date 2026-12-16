@@ -12,7 +12,7 @@ OneDrive/YouTube tools, new workflow, or shared infrastructure is introduced.
 
 `GROUP_TURNS_GROUP_IDS` is an optional comma-separated allowlist of internal
 Harness group UUIDs (max 20, unique; default empty). Pass it in the existing
-`LINE_RUNTIME_IDENTITIES` release configuration. The existing renderer forwards
+identity map stored in the `LINE_RUNTIME_IDENTITIES_B64` environment secret. The existing renderer forwards
 it only to the API. Start with the already admitted test group. Clearing the
 allowlist restores explicit-mention intake. The previous verified image can
 ignore additive migration 031. Do not undo that schema or reset group/ACL data.

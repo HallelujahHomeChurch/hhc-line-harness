@@ -1,4 +1,5 @@
 """Bounded Harness deployment; admission and webhook ownership stay operator-controlled."""
+import base64
 import hashlib
 import json
 import os
@@ -189,7 +190,7 @@ def check_preview(preview, stage):
         raise ValueError('target absent from preview')
 
 def az(*args):
-    return json.loads(subprocess.check_output(['az', *args, '--only-show-errors', '-o', 'json']))
+    return json.loads(subprocess.check_output(['az', *args, '--only-show-errors', '-o', 'json'], stderr=subprocess.PIPE))
 
 def verify_entrypoint(template, expected):
     def array(obj, key):
@@ -507,6 +508,15 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
         time.sleep(5)
     raise ValueError('closed API readiness not verified')
 
+def read_identities():
+    # Only the protected workflow steps receive this secret. Keep it out of child CLI environments.
+    encoded = os.environ.pop('LINE_RUNTIME_IDENTITIES_B64', '')
+    identities = json.loads(base64.b64decode(encoded, validate=True).decode('utf-8'))
+    if not isinstance(identities, dict):
+        raise ValueError('expected an identity map')
+    return identities
+
+
 if __name__ == '__main__':
     try:
         if len(sys.argv) != 3:
@@ -519,7 +529,7 @@ if __name__ == '__main__':
         serving = None
         if os.environ.get('SERVING') == 'true':
             secrets.update(json.loads(os.environ['RUNTIME_SECRET_URIS']))
-            serving = json.loads(os.environ['LINE_RUNTIME_IDENTITIES'])
+            serving = read_identities()
         deploy(sys.argv[1], sys.argv[2], secrets, serving, os.environ.get('BOOKING_EXPAND_034') == 'true', os.environ.get('APPLICATION_ONLY') == 'true')
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         sys.exit('Closed release failed: ' + type(error).__name__)
