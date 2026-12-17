@@ -109,6 +109,24 @@ const journalSchema = z
           .strict(),
       )
       .max(10000),
+    embeddingHolds: z
+      .array(
+        z
+          .object({
+            source_id: id,
+            version: z.string().regex(/^[a-zA-Z0-9_.-]{1,100}$/),
+            text_hash: z.string().regex(/^[a-f0-9]{64}$/),
+            channel_id: z.string().min(1),
+            provider: z.enum(["openai", "azure"]),
+            model: z.string().min(1).max(128),
+            response_model: z.string().min(1).max(128),
+            dimensions: z.number().int().min(1).max(2000),
+            chunker: z.string().min(1),
+          })
+          .strict(),
+      )
+      .max(100000)
+      .optional(),
     months: z
       .array(
         z
@@ -170,6 +188,13 @@ export class Recovery {
           "SELECT source_key,revoked_at,expires_at FROM source_tombstones ORDER BY source_key",
         )
       ).rows;
+      const embeddingHolds = (
+        await c.query(
+          `SELECT d.source_id,d.version,d.text_hash,v.channel_id,v.provider,v.model,v.response_model,v.dimensions,v.chunker
+        FROM embedding_documents d JOIN embedding_versions v ON d.version=v.id
+        WHERE NOT isfinite(d.available_at) ORDER BY d.source_id,d.version`,
+        )
+      ).rows;
       const months = (
         await c.query(
           "SELECT provider,month,charged_micros,reserved_micros FROM model_months ORDER BY provider,month",
@@ -199,6 +224,7 @@ export class Recovery {
         publications,
         tombstones,
         months,
+        ...(embeddingHolds.length ? { embeddingHolds } : {}),
         audit,
         alerts,
       });
@@ -456,6 +482,29 @@ export class Recovery {
       await c.query(
         "DELETE FROM embedding_documents WHERE isfinite(available_at)",
       );
+      for (const hold of journal.embeddingHolds ?? []) {
+        // A backup may predate the call or even the index version. Restore
+        // only the charge hold. Restored versions cannot activate themselves.
+        await c.query(
+          "INSERT INTO embedding_versions(id,channel_id,provider,model,response_model,dimensions,chunker,state,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,'building',$8) ON CONFLICT DO NOTHING",
+          [
+            hold.version,
+            hold.channel_id,
+            hold.provider,
+            hold.model,
+            hold.response_model,
+            hold.dimensions,
+            hold.chunker,
+            this.store.now(),
+          ],
+        );
+        await c.query(
+          `INSERT INTO embedding_documents(source_id,version,source_revision,description_revision,runtime_generation,text_hash,state,available_at)
+        SELECT id,$2,revision,description_revision,$3,$4,'queued','infinity' FROM sources WHERE id=$1 AND state='ready'
+        ON CONFLICT(source_id,version) DO UPDATE SET state='queued',text_hash=EXCLUDED.text_hash,lease_until=NULL,available_at='infinity',fence=embedding_documents.fence+1`,
+          [hold.source_id, hold.version, newGeneration, hold.text_hash],
+        );
+      }
       await c.query(
         "UPDATE jobs SET state='cancelled',fence=fence+1,lease_until=NULL WHERE kind NOT IN ('cleanup','unpublish') AND state NOT IN ('completed','failed')",
       );

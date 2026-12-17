@@ -384,3 +384,33 @@ test(
     }
   },
 );
+
+test(
+  "a signed journal restores unresolved embedding holds missing from an older backup",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t);
+    await f.pool.query(
+      "INSERT INTO embedding_versions(id,channel_id,provider,model,response_model,dimensions,chunker,state,created_at) VALUES('fixture','channel','openai','fixture','fixture',3,'fixture','active',now())",
+    );
+    await f.pool.query(
+      "INSERT INTO embedding_documents(source_id,version,source_revision,description_revision,runtime_generation,text_hash,state,available_at) VALUES($1,'fixture',1,1,1,$2,'processing','infinity')",
+      [f.s, "a".repeat(64)],
+    );
+    await f.recovery.quiesce();
+    const journal = await f.recovery.exportJournal();
+    await f.pool.query(
+      "DELETE FROM embedding_documents;DELETE FROM embedding_versions",
+    );
+    await f.recovery.restore(journal, f.now, "2");
+    assert.equal(
+      (
+        await f.pool.query(
+          "SELECT count(*) n FROM embedding_documents d JOIN embedding_versions v ON v.id=d.version WHERE source_id=$1 AND d.available_at='infinity' AND d.state='queued' AND v.state='building'",
+          [f.s],
+        )
+      ).rows[0].n,
+      "1",
+    );
+  },
+);
