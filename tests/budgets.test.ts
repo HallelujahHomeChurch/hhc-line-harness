@@ -338,3 +338,33 @@ test(
     );
   },
 );
+test(
+  "a private provider settlement moves only this reservation to Azure exactly once",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t),
+      id = randomUUID();
+    await f.budgets.reserve({
+      id,
+      runId: await f.run(),
+      provider: "openai",
+      model: "fixture",
+      purpose: "answer",
+      inputTokens: 100,
+      maxOutputTokens: 100,
+      price,
+    });
+    const usage = { inputTokens: 10, outputTokens: 10 };
+    for (let i = 0; i < 2; i++)
+      await f.budgets.settle(id, usage, { model: "secondary", price });
+    const rows = (
+      await f.pool.query(
+        "select provider,charged_micros,reserved_micros from model_months order by provider",
+      )
+    ).rows;
+    assert.deepEqual(rows, [
+      { provider: "azure", charged_micros: "60", reserved_micros: "0" },
+      { provider: "openai", charged_micros: "0", reserved_micros: "0" },
+    ]);
+  },
+);

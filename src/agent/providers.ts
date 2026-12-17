@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import OpenAI from "openai";
 import { OpenAIResponsesModel, setTracingDisabled } from "@openai/agents";
 import {
@@ -21,7 +22,16 @@ const tariff = z
     cacheWriteLongMicrosPerMillion: z.number().int().positive().safe(),
   })
   .strict();
-export interface AgentConfig {
+interface SharedConfig {
+  shared: { origin: string; token: string };
+  openaiModel: string;
+  azureDeployment: string;
+  openaiPrice: Price;
+  azurePrice: Price;
+  openaiProxyUrl?: never;
+}
+export type AgentConfig = SharedConfig | DirectConfig;
+interface DirectConfig {
   openaiKey: string;
   openaiModel: string;
   openaiProxyUrl?: string;
@@ -43,6 +53,20 @@ export function loadAgentConfig(
     return v;
   };
   try {
+    if (env.HHC_AI_URL !== undefined || env.HHC_AI_LINE_TOKEN !== undefined) {
+      const config: SharedConfig = {
+        shared: {
+          origin: value("HHC_AI_URL"),
+          token: value("HHC_AI_LINE_TOKEN"),
+        },
+        openaiModel: value("OPENAI_MODEL"),
+        azureDeployment: value("AZURE_OPENAI_DEPLOYMENT"),
+        openaiPrice: tariff.parse(JSON.parse(value("OPENAI_TARIFF_JSON"))),
+        azurePrice: tariff.parse(JSON.parse(value("AZURE_OPENAI_TARIFF_JSON"))),
+      };
+      validatePrivate(config);
+      return config;
+    }
     const config = {
       openaiKey: value("OPENAI_API_KEY"),
       openaiModel: value("OPENAI_MODEL"),
@@ -59,7 +83,7 @@ export function loadAgentConfig(
     throw new Error("invalid_agent_config");
   }
 }
-function validate(config: AgentConfig) {
+function validate(config: DirectConfig) {
   readOpenAiProxyUrl(config.openaiProxyUrl);
   const url = new URL(config.azureEndpoint);
   if (
@@ -86,6 +110,7 @@ export function createModelProviders(
   fetcher: typeof fetch = fetch,
   azureToken?: () => Promise<string>,
 ): ModelProviders & { close(): Promise<void> } {
+  if ("shared" in config) return sharedProviders(config, fetcher);
   validate(config);
   const token =
     azureToken ??
@@ -121,6 +146,82 @@ export function createModelProviders(
       model: new OpenAIResponsesModel(secondary, config.azureDeployment),
       name: config.azureDeployment,
       price: config.azurePrice,
+    },
+  };
+}
+
+function validatePrivate(c: SharedConfig) {
+  const u = new URL(c.shared.origin);
+  if (
+    u.protocol !== "https:" ||
+    u.origin !== c.shared.origin ||
+    !/^[a-zA-Z0-9_.~-]{32,256}$/.test(c.shared.token) ||
+    ![c.openaiModel, c.azureDeployment].every((m) =>
+      /^[a-zA-Z0-9_.-]{1,128}$/.test(m),
+    )
+  )
+    throw Error("invalid_agent_config");
+}
+
+function sharedProviders(
+  c: SharedConfig,
+  fetcher: typeof fetch,
+): ModelProviders & { close(): Promise<void> } {
+  validatePrivate(c);
+  const endpoint = c.shared.origin + "/priv/v1/line";
+  // Per-call metadata stays local to the request, including concurrent group turns.
+  function model(onResult: (provider: "openai" | "azure") => void) {
+    const client = new OpenAI({
+      baseURL: endpoint,
+      apiKey: "private-service",
+      timeout: 40000,
+      maxRetries: 0,
+      logLevel: "off",
+      fetch: async (input, init) => {
+        if (
+          String(input) !== endpoint + "/responses" ||
+          init?.method !== "POST" ||
+          typeof init.body !== "string"
+        )
+          throw Error("invalid_private_request");
+        const response = await fetcher(endpoint + "/responses", {
+          method: "POST",
+          redirect: "error",
+          signal: init.signal,
+          body: init.body,
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer " + c.shared.token,
+            "x-request-id": randomUUID(),
+          },
+        });
+        if (response.ok) {
+          const selected = response.headers.get("x-ai-provider");
+          if (
+            (selected !== "openai" && selected !== "azure") ||
+            response.headers.get("x-ai-model") !==
+              (selected === "azure" ? c.azureDeployment : c.openaiModel)
+          )
+            throw Error("unexpected_private_route");
+          onResult(selected);
+        }
+        return response;
+      },
+    });
+    return new OpenAIResponsesModel(client, c.openaiModel);
+  }
+  const adapter = model(() => {});
+  return {
+    close: async () => {},
+    openai: { model: adapter, name: c.openaiModel, price: c.openaiPrice },
+    azure: { model: adapter, name: c.azureDeployment, price: c.azurePrice },
+    shared: async (request) => {
+      let provider: "openai" | "azure" | undefined;
+      const response = await model((selected) => {
+        provider = selected;
+      }).getResponse(request);
+      if (!provider) throw Error("unknown_private_route");
+      return { response, provider };
     },
   };
 }

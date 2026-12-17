@@ -20,7 +20,11 @@ export interface ProviderModel {
   name: string;
   price: Price;
 }
-export type ModelProviders = Record<Provider, ProviderModel>;
+export type ModelProviders = Record<Provider, ProviderModel> & {
+  shared?: (
+    request: ModelRequest,
+  ) => Promise<{ response: ModelResponse; provider: Provider }>;
+};
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 // Only application-owned text and complete function calls cross provider boundaries.
 export function portable(input: AgentInputItem[]): AgentInputItem[] {
@@ -209,7 +213,7 @@ export class BudgetModel implements Model {
       ) as { output: AgentOutputItem[]; usage: TokenUsage };
       return { output: saved.output, usage: new Usage(saved.usage) };
     }
-    let provider = state.provider;
+    let provider: Provider = this.providers.shared ? "openai" : state.provider;
     for (;;) {
       let callId: string | undefined;
       try {
@@ -235,9 +239,21 @@ export class BudgetModel implements Model {
           AbortSignal.timeout(remaining),
           ...(request.signal ? [request.signal] : []),
         ]);
-        const response = await selected.model.getResponse({ ...safe, signal });
+        const routed = await this.providers.shared?.({ ...safe, signal });
+        const response =
+          routed?.response ??
+          (await selected.model.getResponse({ ...safe, signal }));
         const tokens = usage(response.rawUsage);
-        await this.budgets.settle(id, tokens);
+        await this.budgets.settle(
+          id,
+          tokens,
+          routed?.provider === "azure"
+            ? {
+                model: this.providers.azure.name,
+                price: this.providers.azure.price,
+              }
+            : undefined,
+        );
         const output = portable(response.output).map((o) =>
           o.type === "function_call"
             ? protocol.FunctionCallItem.parse(o)
@@ -263,7 +279,8 @@ export class BudgetModel implements Model {
         return { output, usage: new Usage(tokens) };
       } catch (e) {
         if (callId) await this.budgets.unknown(callId);
-        if (provider !== "openai" || !retryable(e)) throw e;
+        if (this.providers.shared || provider !== "openai" || !retryable(e))
+          throw e;
         await this.budgets.store.transaction(async (c) => {
           await this.budgets.guard(c, this.runId);
           await c.query("UPDATE model_runs SET provider='azure' WHERE id=$1", [

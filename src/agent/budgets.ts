@@ -279,7 +279,11 @@ export class Budgets {
       [id],
     );
   }
-  async settle(id: string, usage: TokenUsage) {
+  async settle(
+    id: string,
+    usage: TokenUsage,
+    secondary?: { model: string; price: Price },
+  ) {
     integer(usage.inputTokens);
     integer(usage.outputTokens);
     return this.store.transaction(async (c) => {
@@ -298,6 +302,24 @@ export class Budgets {
         await c.query("SELECT * FROM model_calls WHERE id=$1 FOR UPDATE", [id])
       ).rows[0];
       if (call.settlement_fenced) throw new Error("restored_model_call");
+      // The shared service can switch once, after an explicit quota rejection.
+      // Move the reservation and charge inside the existing settlement transaction.
+      if (secondary && call.state !== "settled" && call.provider === "openai") {
+        await c.query(
+          "UPDATE model_months SET reserved_micros=reserved_micros-$1 WHERE provider='openai' AND month=$2",
+          [call.reserved_micros, call.month],
+        );
+        await c.query(
+          "INSERT INTO model_months(provider,month,reserved_micros) VALUES('azure',$1,$2) ON CONFLICT(provider,month) DO UPDATE SET reserved_micros=model_months.reserved_micros+excluded.reserved_micros",
+          [call.month, call.reserved_micros],
+        );
+        await c.query(
+          "UPDATE model_calls SET provider='azure', model=$2, price=$3 WHERE id=$1",
+          [id, secondary.model, secondary.price],
+        );
+        call.provider = "azure";
+        call.price = secondary.price;
+      }
       const actual = cost(
         usage.inputTokens,
         usage.outputTokens,

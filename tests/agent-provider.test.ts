@@ -70,3 +70,66 @@ test("official Responses adapters never retry, store responses or export sensiti
   assert.equal(seen[0]!.body.store, false);
   assert.equal(seen[1]!.body.model, "fixture-deployment");
 });
+const privateEnv = {
+  AGENT_ENABLED: "true",
+  HHC_AI_URL: "https://hhc-ai-api.internal",
+  HHC_AI_LINE_TOKEN: "x".repeat(40),
+  OPENAI_MODEL: "gpt-6.1-terra",
+  AZURE_OPENAI_DEPLOYMENT: "fixture",
+  OPENAI_TARIFF_JSON: JSON.stringify(rates),
+  AZURE_OPENAI_TARIFF_JSON: JSON.stringify(rates),
+};
+test("private agent uses a single authenticated, non-retrying request and no provider credentials", async () => {
+  const config = loadAgentConfig(privateEnv)!;
+  for (const url of [
+    "",
+    "http://fixture",
+    "https://host/path",
+    "https://host?query",
+    "https://x@host",
+  ])
+    assert.throws(() => loadAgentConfig({ ...privateEnv, HHC_AI_URL: url }));
+  assert.throws(() =>
+    loadAgentConfig({ ...privateEnv, HHC_AI_LINE_TOKEN: "" }),
+  );
+  let attempts = 0;
+  const p = createModelProviders(
+    config,
+    async (url, init) => {
+      attempts++;
+      assert.equal(
+        String(url),
+        "https://hhc-ai-api.internal/priv/v1/line/responses",
+      );
+      const headers = new Headers(init?.headers);
+      assert.equal(
+        headers.get("authorization"),
+        "Bearer " + privateEnv.HHC_AI_LINE_TOKEN,
+      );
+      assert.equal(headers.get("api-key"), null);
+      assert.ok(headers.get("x-request-id"));
+      assert.equal(init?.redirect, "error");
+      assert.equal(JSON.parse(String(init?.body)).store, false);
+      return Response.json(
+        { error: { message: "unavailable" } },
+        { status: 429 },
+      );
+    },
+    async () => {
+      throw Error("unexpected Azure");
+    },
+  );
+  const runner = new Runner({
+    tracingDisabled: true,
+    modelSettings: { store: false, retry: { maxRetries: 0 } },
+  });
+  await assert.rejects(
+    runner.run(
+      new Agent({ name: "fixture", model: p.openai.model }),
+      "synthetic",
+    ),
+    { status: 429 },
+  );
+  assert.equal(attempts, 1);
+  await p.close();
+});
