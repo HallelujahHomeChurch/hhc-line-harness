@@ -117,8 +117,9 @@ def render(stage, image, secrets, serving=None):
         # old revision must still start, even if the candidate fails to boot.
         previous = json.loads(os.environ["AI_BASE_BINDINGS"])
         cleanup = previous.get("cleanup") is True
-        if (image == APPLICATION_BASE_IMAGE) == cleanup:
-            old = prior_pair(previous, secrets)
+        retained = image == APPLICATION_BASE_IMAGE and "retained" in previous
+        if retained or (image == APPLICATION_BASE_IMAGE) == cleanup:
+            old = prior_pair({"image":previous["image"],"slots":previous["retained"]} if retained else previous, secrets)
             secrets = secrets | old
             keys += sorted(old)
 
@@ -368,7 +369,8 @@ def writer_bindings(current, image, secrets, base_image):
 def prior_pair(previous, secrets):
     direct, shared = {"openai-key","openai-proxy"}, {"ai-line-token","ai-embedding-token"}
     slots = direct | shared
-    if (not isinstance(previous,dict) or set(previous) not in ({"image","slots"},{"image","slots","cleanup"}) or
+    if (not isinstance(previous,dict) or set(previous) not in ({"image","slots"},{"image","slots","cleanup"},{"image","slots","retained"}) or
+            ("retained" in previous and previous["retained"] != {k:v for k,v in secrets.items() if k in slots}) or
             type(previous.get("cleanup",False)) is not bool or previous["image"] != APPLICATION_BASE_IMAGE or not isinstance(previous["slots"],dict) or
             set(previous["slots"]) not in (direct,shared) or
             set(secrets) & slots != slots - set(previous["slots"])):

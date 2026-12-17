@@ -138,7 +138,7 @@ configuration for baseline verification on later releases.
 
 只在通過獨立驗收後才提供 `HHC_AI_URL`（無尾斜線的私有 HTTPS origin）及 `HHC_AI_LINE_TOKEN`（LINE 專屬服務憑證）。啟用時，群組 Agent 及預約解讀均透過 POST /priv/v1/line/responses，保留現有 AGENT_ENABLED、模型、Azure 部署名稱與費率快照。向量查詢和索引工作使用獨立的 HHC_AI_EMBEDDING_TOKEN，呼叫 POST /priv/v1/embedding/embeddings。不得保留供應商金鑰、代理或 Azure 推論端點。私有設定不完整時拒絕啟動。
 
-切換前先停止接流量、等候舊工作排空。僅在核准的切換作業將 RUNTIME_SECRET_URIS 的 openai-key、openai-proxy 換為 ai-line-token、ai-embedding-token 固定版本參照。先驗證新舊模型的向量空間與費率相符。新版本 shared-text-embedding-3-small-v1 須完成回填、評估及明確啟用，禁止覆寫舊索引。新版本尚未啟用時保持文字搜尋。首次切換或反向回復前，AI_BASE_BINDINGS 必須固定原映像 image 及原本兩筆版本參照 slots。僅限 application-only 流程已核准的基準摘要，候選版與部分完成的重試仍按新設定驗證。切換期間 API 保留舊版兩筆參照與讀取身分，舊向量工作必須排空。先確認舊版完全排空且不再依賴舊祕密，再以已完成切換的映像作為核准基準，保留原 slots 並設 cleanup 為 true，另次審查移除過渡參照。驗收後清空 AI_BASE_BINDINGS。若舊索引已退役，先退回文字搜尋，以新版本重建、評估和啟用，禁止重新使用退役版本。原生身分仍供資產等操作使用，切換驗收後另案撤銷舊模型和金鑰權限。
+切換前先停止接流量、等候舊工作排空。僅在核准的切換作業將 RUNTIME_SECRET_URIS 的 openai-key、openai-proxy 換為 ai-line-token、ai-embedding-token 固定版本參照。先驗證新舊模型的向量空間與費率相符。新版本 shared-text-embedding-3-small-v1 須完成回填、評估及明確啟用，禁止覆寫舊索引。新版本尚未啟用時保持文字搜尋。首次切換或反向回復前，AI_BASE_BINDINGS 必須固定原映像 image 及原本兩筆版本參照 slots。僅限 application-only 流程已核准的基準摘要，候選版與部分完成的重試仍按新設定驗證。切換期間 API 保留舊版兩筆參照與讀取身分，舊向量工作必須排空。先確認舊版完全排空且不再依賴舊祕密，再以已完成切換的映像作為核准基準，保留原 slots 並設 cleanup 為 true，另次審查移除過渡參照。驗收後清空 AI_BASE_BINDINGS。清理前反向回復時，核准基準的 slots 填現行組，retained 填仍保留且與回復目標完全相符的另一組。若舊索引已退役，先退回文字搜尋，以新版本重建、評估和啟用，禁止重新使用退役版本。原生身分仍供資產等操作使用，切換驗收後另案撤銷舊模型和金鑰權限。
 
 私有模式由 hhc-ai-api 共用額度並判斷是否轉 Azure。LINE 不因一般限流、網路或 5xx 另行重試。LINE 仍核對每次工具權限與本地預算，按私有服務的實際供應商結算。未知結果保留預留額，與共用帳本對帳時不可合計兩邊費用。
 

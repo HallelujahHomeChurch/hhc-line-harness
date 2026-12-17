@@ -302,6 +302,8 @@ export class EmbeddingIndex {
             model: p.model,
             price,
           });
+          // Budget locks may outlive a document lease or membership.
+          await recheck();
         },
       });
       if (!Number.isSafeInteger(result.inputTokens) || result.inputTokens < 0)

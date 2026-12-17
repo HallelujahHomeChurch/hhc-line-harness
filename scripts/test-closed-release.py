@@ -461,6 +461,13 @@ class ReleaseTest(unittest.TestCase):
                 candidate["properties"].update(latestRevisionName="failed",latestReadyRevisionName="ready")
                 revisions = [dict(name=name,properties=dict(trafficWeight=weight,active=True,replicas=1,healthState="Healthy",provisioningState="Failed" if not weight else "Provisioned",template=app(img,pair)["properties"]["template"])) for name,weight,img,pair in [("ready",100,base,old),("failed",0,IMAGE,new)]]
                 release.verify_failed_candidate(candidate,revisions,IMAGE,common|new,settings)
+                with patch.dict(release.os.environ, AI_BASE_BINDINGS=json.dumps({"image":base,"slots":new,"retained":old})):
+                    previous = release.writer_bindings(base,IMAGE,common|old,base)
+                    incumbent = release.render("api",base,previous,settings)["resources"][0]
+                    self.assertEqual(incumbent["properties"]["configuration"],candidate["properties"]["configuration"])
+                    self.assertEqual(incumbent["identity"],candidate["identity"])
+                    reverse = app(IMAGE,old)
+                    self.assertEqual({e.get("secretRef") for e in reverse["properties"]["template"]["containers"][0]["env"]} & set(old|new),set(old))
                 catalog.pop()
                 with self.assertRaises(ValueError):
                     release.verify_failed_candidate(candidate,revisions,IMAGE,common|new,settings)

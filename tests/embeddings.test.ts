@@ -307,8 +307,36 @@ test(
       resumed = true;
       throw Error("unexpected_azure");
     });
-    id = await f.add("fixture");
+    await f.add("fixture");
     await f.index.prepare();
+    await f.index.processOne();
+    assert.ok(checked);
+    assert.equal(resumed, false);
+  },
+);
+test(
+  "a retirement while the budget transfer waits prevents the second request",
+  { skip: !databaseEnabled },
+  async (t) => {
+    let f: Awaited<ReturnType<typeof fixture>>,
+      checked = false,
+      resumed = false;
+    f = await fixture(t, async (_inputs, _signal, admission) => {
+      checked = !!admission;
+      await admission!.beforeAzure();
+      resumed = true;
+      throw Error("unexpected_azure");
+    });
+    await f.add("fixture");
+    await f.index.prepare();
+    const transfer = f.index.budgets.continueAzure.bind(f.index.budgets);
+    f.index.budgets.continueAzure = async (...args) => {
+      await transfer(...args);
+      await f.pool.query(
+        "UPDATE embedding_versions SET state='retired' WHERE id=$1",
+        [config.version],
+      );
+    };
     await f.index.processOne();
     assert.ok(checked);
     assert.equal(resumed, false);
