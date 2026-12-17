@@ -37,6 +37,10 @@ test(
     await assert.rejects(f.recovery.exportJournal());
     await f.recovery.quiesce();
     const journal = await f.recovery.exportJournal();
+    assert.equal(
+      "booking_only" in JSON.parse(journal.payload).groups[0],
+      false,
+    );
     await assert.rejects(
       f.recovery.restore({ ...journal, signature: "0".repeat(64) }, f.now, "2"),
     );
@@ -439,5 +443,44 @@ test(
         .booking_only,
       true,
     );
+  },
+);
+
+test(
+  "signed journal carries configured booking restrictions to an unconfigured store",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t);
+    const restricted = new Store(f.pool, undefined, "channel", () => f.now, [
+      f.g,
+    ]);
+    const source = new Recovery(restricted, key);
+    await source.quiesce();
+    const journal = await source.exportJournal();
+    await f.recovery.restore(journal, f.now, "2");
+    assert.equal(
+      (await f.pool.query("SELECT booking_only FROM groups")).rows[0]
+        .booking_only,
+      true,
+    );
+  },
+);
+
+test(
+  "a missing paused booking group fences restore even without sources",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t);
+    const extra = await f.pool.query(
+      "INSERT INTO groups(channel_id,line_group_id,state,booking_only) VALUES('channel','Cpaused','paused',true) RETURNING id",
+    );
+    await f.recovery.quiesce();
+    const journal = await f.recovery.exportJournal();
+    await f.pool.query("DELETE FROM groups WHERE id=$1", [extra.rows[0].id]);
+    await assert.rejects(
+      f.recovery.restore(journal, f.now, "2"),
+      /journal_identities_missing_from_backup/,
+    );
+    await assert.rejects(f.recovery.admit("2", journal.signature));
   },
 );

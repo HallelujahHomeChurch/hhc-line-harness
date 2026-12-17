@@ -187,9 +187,14 @@ export class Recovery {
         throw new Error("journal_requires_quiescence");
       const groups = (
         await c.query(
-          "SELECT id,state,revision,collection_id,acl_revision,binding_generation,sharing_enabled,booking_only FROM groups ORDER BY id",
+          "SELECT id,state,revision,collection_id,acl_revision,binding_generation,sharing_enabled,(booking_only OR id=ANY($1::uuid[])) AS booking_only FROM groups ORDER BY id",
+          [[...this.store.bookingOnlyGroups]],
         )
-      ).rows;
+      ).rows.map(({ booking_only, ...group }) =>
+        // Older readers reject unknown keys. Keep their wire shape only
+        // when there is no additional restriction for them to lose.
+        booking_only ? { ...group, booking_only: true } : group,
+      );
       const sources = (
         await c.query(
           "SELECT id,group_id,revision,description_revision,asset_source_revision,expires_at,state FROM sources ORDER BY id",
@@ -341,6 +346,11 @@ export class Recovery {
       const existingGroups = (
         await c.query("SELECT * FROM groups ORDER BY id FOR UPDATE")
       ).rows;
+      // A configured group absent from the backup could otherwise be
+      // created as active at startup, losing a signed pause or deletion.
+      const groupIDs = new Set(existingGroups.map((g) => g.id));
+      if (journal.groups.some((g) => !groupIDs.has(g.id)))
+        throw new Error("journal_identities_missing_from_backup");
       for (const g of existingGroups) {
         const current = groups.get(g.id);
         const state =
