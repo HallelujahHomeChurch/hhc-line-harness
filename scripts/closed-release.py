@@ -89,6 +89,16 @@ def render(stage, image, secrets, serving=None):
         bindings = {'LINE_API_ACCESS_TOKEN': 'api-line-token', 'REPLY_ENCRYPTION_KEY': 'reply-key',
                     'ASSET_SOURCE_GATE_TOKEN': 'source-gate-token', 'ACCOUNT_HARNESS_PRIVATE_TOKEN': 'account-token',
                     'HARNESS_GATEWAY_PRIVATE_TOKEN': 'gateway-token', 'AUDIT_HARNESS_TOKEN': 'audit-token', 'OPENAI_API_KEY': 'openai-key', 'OPENAI_PROXY_URL': 'openai-proxy'}
+    ai_slots = {"ai-line-token": "line", "ai-embedding-token": "embedding"}
+    shared = serving is not None and bool(ai_slots.keys() & secrets.keys())
+    if shared:
+        if not ai_slots.keys() <= secrets.keys() or {"openai-key", "openai-proxy"} & secrets.keys():
+            raise ValueError("incomplete or mixed AI secret references")
+        if stage == "api":
+            del bindings["OPENAI_API_KEY"], bindings["OPENAI_PROXY_URL"]
+            bindings["HHC_AI_LINE_TOKEN"] = "ai-line-token"
+        if stage in ("api","embedding"):
+            bindings["HHC_AI_EMBEDDING_TOKEN"] = "ai-embedding-token"
     if booking and stage == 'api':
         bindings['OPERATIONS_BOOKING_TOKEN'] = 'operations-booking-token'
         for profile in booking:
@@ -103,7 +113,7 @@ def render(stage, image, secrets, serving=None):
         bindings = {'LINE_DOWNLOAD_ACCESS_TOKEN': 'download-token'}
     keys += list(bindings.values())
     for key in keys:
-        vault_name = 'operations-harness-private-token' if key == 'operations-booking-token' else 'hhc-line-harness-' + key
+        vault_name = "hhc-ai-api-" + ai_slots[key] + "-token" if key in ai_slots else 'operations-harness-private-token' if key == 'operations-booking-token' else 'hhc-line-harness-' + key
         if not re.fullmatch(r'https://alive-vault\.vault\.azure\.net/secrets/' + re.escape(vault_name) + r'/[0-9a-f]{32}', secrets.get(key, '')):
             raise ValueError('expected exact versioned secret slot')
     identity = ROOT + 'Microsoft.ManagedIdentity/userAssignedIdentities/hhc-line-harness-' + stage
@@ -145,14 +155,19 @@ def render(stage, image, secrets, serving=None):
         if stage == 'embedding':
             values = {k: v for k, v in values.items() if k.startswith('EMBEDDING_') or k in
                 ['HARNESS_RUNTIME_GENERATION', 'LINE_CHANNEL_ID', 'AZURE_CLIENT_ID', 'AZURE_OPENAI_ENDPOINT']}
+        if shared and stage in ("api","embedding"):
+            del values["AZURE_OPENAI_ENDPOINT"]
+            values.update(HHC_AI_URL="https://hhc-ai-api.internal.gentleriver-81abd7bc.eastasia.azurecontainerapps.io",
+                          EMBEDDING_PROVIDER="openai", EMBEDDING_VERSION="shared-text-embedding-3-small-v1")
         env = [entry for entry in env if entry['name'] not in values]
         env += [{'name': name, 'value': value} for name, value in values.items()]
         env += [{'name': name, 'secretRef': key} for name, key in bindings.items()]
     env.append({'name': 'DATABASE_URL', 'secretRef': keys[0]})
     container = {'name': 'harness', 'image': image, 'env': env,
                  'resources': {'cpu': 0.25, 'memory': '0.5Gi'}}
-    config = {'registries': [{'server': 'alive.azurecr.io', 'identity': identity}],
-              'secrets': [{'name': key, 'keyVaultUrl': secrets[key], 'identity': identity} for key in keys]}
+    owners = {k: (f"/subscriptions/{SUBSCRIPTION}/resourceGroups/hhc-ai-api/providers/Microsoft.ManagedIdentity/userAssignedIdentities/hhc-ai-api-caller-{ai_slots[k]}" if k in ai_slots else identity) for k in keys}
+    config = {'registries':  [{'server': 'alive.azurecr.io', 'identity': identity}],
+              'secrets': [{'name': key, 'keyVaultUrl': secrets[key], 'identity': owners[key]} for key in keys]}
     template = {'containers': [container]}
     properties = {'workloadProfileName': 'Consumption', 'configuration': config, 'template': template}
     if stage == 'api':
@@ -186,7 +201,7 @@ def render(stage, image, secrets, serving=None):
             container['command'] = ['node', 'dist/src/embedding-worker.js']
     resource = {'type': 'Microsoft.App/' + ('containerApps' if stage == 'api' else 'jobs'),
                 'apiVersion': '2025-07-01', 'name': 'hhc-line-harness-' + stage,
-                'location': 'eastasia', 'identity': {'type': 'UserAssigned', 'userAssignedIdentities': {identity: {}}},
+                'location': 'eastasia', 'identity': {'type': 'UserAssigned', 'userAssignedIdentities': {owner:{} for owner in owners.values()}},
                 'properties': properties}
     return {'$schema': 'https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#',
             'contentVersion': '1.0.0.0', 'resources': [resource]}

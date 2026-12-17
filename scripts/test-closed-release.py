@@ -430,6 +430,32 @@ class ReleaseTest(unittest.TestCase):
         for value in ['9876543210-AbCd1234', '1234567891-bad!', '', '1234567891-abc']:
             with self.assertRaises(ValueError): release.render('api', IMAGE, secrets, dict(settings, LINE_LIFF_ID=value))
 
+    def test_private_inference_bindings(self):
+        secrets = {k: 'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-' + k + '/' + 'b'*32 for k in ['api-database-url','channel-secret','api-line-token','reply-key','source-gate-token','account-token','gateway-token','audit-token','openai-key','openai-proxy','worker-database-url','download-token']}
+        settings = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123','HARNESS_RUNTIME_GENERATION':'2','EMBEDDING_CLIENT_ID':'11111111-1111-4111-8111-111111111111'}
+        secrets.pop("openai-key")
+        secrets.pop("openai-proxy")
+        for slot in ("line", "embedding"):
+            secrets["ai-"+slot+"-token"] = "https://alive-vault.vault.azure.net/secrets/hhc-ai-api-"+slot+"-token/"+"a"*32
+        for stage, slots in [("api",["line","embedding"]),("embedding",["embedding"]),("worker",[])]:
+            app = release.render(stage, IMAGE, secrets, settings)["resources"][0]
+            props = app["properties"]
+            env = {e["name"]: e for e in props["template"]["containers"][0]["env"]}
+            self.assertFalse(set(env) & {"OPENAI_API_KEY","OPENAI_PROXY_URL","AZURE_OPENAI_ENDPOINT"})
+            self.assertEqual(len(app["identity"]["userAssignedIdentities"]),1+len(slots))
+            self.assertEqual({k for k in env if k.startswith("HHC_AI_") and k.endswith("_TOKEN")},{"HHC_AI_"+k.upper()+"_TOKEN" for k in slots})
+            if slots:
+                self.assertEqual(env["EMBEDDING_VERSION"]["value"],"shared-text-embedding-3-small-v1")
+                self.assertTrue(env["HHC_AI_URL"]["value"].startswith("https://hhc-ai-api.internal."))
+            for slot in slots:
+                key = env["HHC_AI_"+slot.upper()+"_TOKEN"]["secretRef"]
+                ref = next(r for r in props["configuration"]["secrets"] if r["name"]==key)
+                self.assertIn(ref["identity"], app["identity"]["userAssignedIdentities"])
+                self.assertTrue(ref["identity"].endswith("/hhc-ai-api-caller-"+slot))
+        del secrets["ai-line-token"]
+        with self.assertRaises(ValueError):
+            release.render("embedding",IMAGE,secrets,settings)
+
     def test_models_and_embedding_job_remain_separate_from_original_downloads(self):
         secrets = {k: 'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-' + k + '/' + 'b'*32 for k in ['api-database-url','channel-secret','api-line-token','reply-key','source-gate-token','account-token','gateway-token','audit-token','openai-key','openai-proxy','worker-database-url','download-token']}
         settings = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123','HARNESS_RUNTIME_GENERATION':'2','EMBEDDING_CLIENT_ID':'11111111-1111-4111-8111-111111111111'}

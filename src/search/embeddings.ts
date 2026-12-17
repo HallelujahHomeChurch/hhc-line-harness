@@ -1,3 +1,4 @@
+import { UnbilledRejection } from "../agent/model.ts";
 import { Search, type SearchInput } from "./search.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
@@ -13,7 +14,12 @@ export interface EmbeddingProvider {
   embed: (
     text: string[],
     signal: AbortSignal,
-  ) => Promise<{ vectors: number[][]; inputTokens: number }>;
+    admission?: { id: string; beforeAzure: () => Promise<void> },
+  ) => Promise<{
+    vectors: number[][];
+    inputTokens: number;
+    provider?: Provider;
+  }>;
 }
 const CHUNKER = "utf8-2000-v1";
 export function chunks(text: string): string[] {
@@ -280,13 +286,27 @@ export class EmbeddingIndex {
     try {
       const remaining = run.deadline.getTime() - this.store.now().getTime();
       if (remaining <= 0) throw new Error("run_fenced");
-      const result = await p.embed(text, AbortSignal.timeout(remaining));
+      const price = {
+        inputMicrosPerMillion: p.inputMicrosPerMillion,
+        outputMicrosPerMillion: 0,
+      };
+      const result = await p.embed(text, AbortSignal.timeout(remaining), {
+        id,
+        beforeAzure: () =>
+          this.budgets.continueAzure(runId, id, { model: p.model, price }),
+      });
       if (!Number.isSafeInteger(result.inputTokens) || result.inputTokens < 0)
         throw new Error("embedding_usage_unknown");
-      await this.budgets.settle(id, {
-        inputTokens: result.inputTokens,
-        outputTokens: 0,
-      });
+      await this.budgets.settle(
+        id,
+        {
+          inputTokens: result.inputTokens,
+          outputTokens: 0,
+        },
+        result.provider
+          ? { provider: result.provider, model: p.model, price }
+          : undefined,
+      );
       if (
         result.vectors.length !== text.length ||
         result.vectors.some(
@@ -302,7 +322,9 @@ export class EmbeddingIndex {
       await this.store.transaction((c) => this.budgets.guard(c, runId));
       return result.vectors;
     } catch (error) {
-      await this.budgets.unknown(id);
+      if (error instanceof UnbilledRejection)
+        await this.budgets.settle(id, { inputTokens: 0, outputTokens: 0 });
+      else await this.budgets.unknown(id);
       throw error;
     }
   }

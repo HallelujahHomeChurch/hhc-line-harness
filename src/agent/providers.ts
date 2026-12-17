@@ -1,3 +1,8 @@
+import {
+  privateMode,
+  readBinding,
+  validateBinding,
+} from "../providers/private-ai.ts";
 import { randomUUID } from "node:crypto";
 import OpenAI from "openai";
 import { OpenAIResponsesModel, setTracingDisabled } from "@openai/agents";
@@ -53,39 +58,14 @@ export function loadAgentConfig(
     return v;
   };
   try {
-    if (env.HHC_AI_URL !== undefined || env.HHC_AI_LINE_TOKEN !== undefined) {
+    if (privateMode(env)) {
       const config: SharedConfig = {
-        shared: {
-          origin: value("HHC_AI_URL"),
-          token: value("HHC_AI_LINE_TOKEN"),
-        },
+        shared: readBinding(env, "LINE"),
         openaiModel: value("OPENAI_MODEL"),
         azureDeployment: value("AZURE_OPENAI_DEPLOYMENT"),
         openaiPrice: tariff.parse(JSON.parse(value("OPENAI_TARIFF_JSON"))),
         azurePrice: tariff.parse(JSON.parse(value("AZURE_OPENAI_TARIFF_JSON"))),
       };
-      // Reject a misbound secret before any request leaves this process.
-      const otherSecrets = [
-        "REPLY_ENCRYPTION_KEY",
-        "ASSET_SOURCE_GATE_TOKEN",
-        "HARNESS_GATEWAY_PRIVATE_TOKEN",
-        "ACCOUNT_HARNESS_PRIVATE_TOKEN",
-        "AUDIT_HARNESS_TOKEN",
-        "OPERATIONS_BOOKING_TOKEN",
-        "OPENAI_API_KEY",
-        "AZURE_OPENAI_API_KEY",
-        "LINE_CHANNEL_SECRET",
-        "LINE_API_ACCESS_TOKEN",
-        "LINE_DOWNLOAD_ACCESS_TOKEN",
-        "BOOKING_VEHICLE_CHANNEL_SECRET",
-        "BOOKING_VEHICLE_ACCESS_TOKEN",
-        "BOOKING_VENUE_CHANNEL_SECRET",
-        "BOOKING_VENUE_ACCESS_TOKEN",
-      ];
-      if (
-        otherSecrets.some((name) => env[name]?.trim() === config.shared.token)
-      )
-        throw Error("invalid_agent_config");
       validatePrivate(config);
       return config;
     }
@@ -173,14 +153,8 @@ export function createModelProviders(
 }
 
 function validatePrivate(c: SharedConfig) {
-  const u = new URL(c.shared.origin);
+  validateBinding(c.shared);
   if (
-    u.protocol !== "https:" ||
-    u.origin !== c.shared.origin ||
-    !/^hhc-ai-api\.internal(?:\.[a-z0-9-]+\.[a-z0-9-]+\.azurecontainerapps\.io)?$/.test(
-      u.host,
-    ) ||
-    !/^[a-zA-Z0-9_.~-]{32,256}$/.test(c.shared.token) ||
     ![c.openaiModel, c.azureDeployment].every((m) =>
       /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(m),
     )

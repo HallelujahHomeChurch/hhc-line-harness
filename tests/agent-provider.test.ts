@@ -142,7 +142,7 @@ test("private agent uses a single authenticated, non-retrying request and no pro
   assert.equal(attempts, 1);
   await p.close();
 });
-test("private chat preserves an independent embedding proxy when configured", async () => {
+test("private mode rejects direct provider credentials", async () => {
   const { loadEmbeddingConfig } =
     await import("../src/providers/embeddings.ts");
   const env = {
@@ -157,8 +157,8 @@ test("private chat preserves an independent embedding proxy when configured", as
     OPENAI_API_KEY: "synthetic",
     OPENAI_PROXY_URL: "https://fixture.invalid",
   };
-  assert.ok(!("openaiKey" in loadAgentConfig(env)!));
-  assert.equal(loadEmbeddingConfig(env)?.openaiProxyUrl, env.OPENAI_PROXY_URL);
+  assert.throws(() => loadAgentConfig(env));
+  assert.throws(() => loadEmbeddingConfig(env));
 });
 test("only an unbilled challenge can resume the identical request after authorization", async () => {
   assert.throws(() =>

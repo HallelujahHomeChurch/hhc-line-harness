@@ -1,3 +1,10 @@
+import {
+  privateMode,
+  readBinding,
+  validateBinding,
+  type PrivateBinding,
+} from "./private-ai.ts";
+import { UnbilledRejection } from "../agent/model.ts";
 import OpenAI from "openai";
 import {
   ManagedIdentityCredential,
@@ -7,6 +14,7 @@ import type { EmbeddingProvider } from "../search/embeddings.ts";
 import { createOpenAiTransport, readOpenAiProxyUrl } from "./openai-proxy.ts";
 export interface EmbeddingConfig extends Omit<EmbeddingProvider, "embed"> {
   responseModel: string;
+  shared?: PrivateBinding;
   openaiKey?: string;
   openaiProxyUrl?: string;
   azureEndpoint?: string;
@@ -35,15 +43,17 @@ export function loadEmbeddingConfig(
       inputMicrosPerMillion: Number(
         required("EMBEDDING_INPUT_MICROS_PER_MILLION"),
       ),
-      ...(provider === "openai"
-        ? {
-            openaiKey: required("OPENAI_API_KEY"),
-            openaiProxyUrl: readOpenAiProxyUrl(env.OPENAI_PROXY_URL),
-          }
-        : {
-            azureEndpoint: required("AZURE_OPENAI_ENDPOINT"),
-            identityClientId: required("AZURE_CLIENT_ID"),
-          }),
+      ...(privateMode(env)
+        ? { shared: readBinding(env, "EMBEDDING") }
+        : provider === "openai"
+          ? {
+              openaiKey: required("OPENAI_API_KEY"),
+              openaiProxyUrl: readOpenAiProxyUrl(env.OPENAI_PROXY_URL),
+            }
+          : {
+              azureEndpoint: required("AZURE_OPENAI_ENDPOINT"),
+              identityClientId: required("AZURE_CLIENT_ID"),
+            }),
     };
     validate(config);
     return config;
@@ -63,6 +73,23 @@ function validate(config: EmbeddingConfig) {
     config.inputMicrosPerMillion <= 0
   )
     throw new Error("invalid_embedding_config");
+  if (config.shared) {
+    validateBinding(config.shared);
+    if (
+      config.provider !== "openai" ||
+      config.model !== "text-embedding-3-small" ||
+      config.responseModel !== config.model ||
+      config.version !== "shared-text-embedding-3-small-v1" ||
+      config.dimensions !== 1536 ||
+      config.inputMicrosPerMillion !== 20000 ||
+      config.openaiKey ||
+      config.openaiProxyUrl ||
+      config.azureEndpoint ||
+      config.identityClientId
+    )
+      throw Error("invalid_embedding_config");
+    return;
+  }
   if (config.provider === "openai") {
     readOpenAiProxyUrl(config.openaiProxyUrl);
     if (!config.openaiKey) throw new Error("invalid_embedding_config");
@@ -90,6 +117,7 @@ export function createEmbeddingProvider(
   azureToken?: () => Promise<string>,
 ): EmbeddingProvider & { close(): Promise<void> } {
   validate(config);
+  if (config.shared) return sharedEmbedding(config, config.shared, fetcher);
   const transport = createOpenAiTransport(
     config.provider === "openai" ? config.openaiProxyUrl : undefined,
     fetcher,
@@ -151,6 +179,130 @@ export function createEmbeddingProvider(
           .map((r) => r.embedding),
         inputTokens: result.usage.prompt_tokens,
       };
+    },
+  };
+}
+
+function sharedEmbedding(
+  config: EmbeddingConfig,
+  binding: PrivateBinding,
+  fetcher: typeof fetch,
+): EmbeddingProvider & { close(): Promise<void> } {
+  const {
+    model,
+    responseModel,
+    provider,
+    version,
+    dimensions,
+    inputMicrosPerMillion,
+  } = config;
+  const { origin, token } = binding;
+  return {
+    model,
+    responseModel,
+    provider,
+    version,
+    dimensions,
+    inputMicrosPerMillion,
+    close: async () => {},
+    embed: async (text, signal, admission) => {
+      if (
+        !admission ||
+        !text.length ||
+        text.length > 4 ||
+        text.some((x) => !x || Buffer.byteLength(x) > 2000)
+      )
+        throw new UnbilledRejection("invalid_embedding_input");
+      const body = JSON.stringify({
+        input: text,
+        model,
+        dimensions,
+        encoding_format: "float",
+      });
+      const send = async (resume: boolean) => {
+        try {
+          return await fetcher(origin + "/priv/v1/embedding/embeddings", {
+            method: "POST",
+            signal,
+            redirect: "error",
+            body,
+            headers: {
+              "content-type": "application/json",
+              authorization: "Bearer " + token,
+              "x-request-id": admission.id,
+              "x-ai-embedding-version": version,
+              "x-ai-expected-openai": model,
+              "x-ai-expected-azure": model,
+              ...(resume ? { "x-ai-continue": "azure" } : {}),
+            },
+          });
+        } catch {
+          throw Error("embedding_outcome_unknown");
+        }
+      };
+      let response = await send(false);
+      let selected: "openai" | "azure" = "openai";
+      if (
+        response.status === 409 &&
+        response.headers.get("x-ai-continue") === "azure" &&
+        response.headers.get("x-ai-outcome") === "unbilled"
+      ) {
+        try {
+          await response.body?.cancel();
+          signal.throwIfAborted();
+          await admission.beforeAzure();
+          signal.throwIfAborted();
+        } catch {
+          throw new UnbilledRejection("embedding_continuation_denied");
+        }
+        selected = "azure";
+        response = await send(true);
+      }
+      if (
+        response.status !== 200 ||
+        response.headers.get("x-ai-provider") !== selected ||
+        response.headers.get("x-ai-model") !== model
+      ) {
+        await response.body?.cancel();
+        if (!response.ok && response.headers.get("x-ai-outcome") === "unbilled")
+          throw new UnbilledRejection("embedding_rejected");
+        throw Error("embedding_outcome_unknown");
+      }
+      try {
+        const result =
+          (await response.json()) as OpenAI.CreateEmbeddingResponse;
+        if (
+          result.model !== model ||
+          !Number.isSafeInteger(result.usage.prompt_tokens) ||
+          result.usage.prompt_tokens <= 0 ||
+          result.usage.total_tokens !== result.usage.prompt_tokens ||
+          !Array.isArray(result.data) ||
+          result.data.length !== text.length
+        )
+          throw Error();
+        const vectors = result.data
+          .sort((a, b) => a.index - b.index)
+          .map(({ index, embedding: v }, i) => {
+            if (
+              index !== i ||
+              !Array.isArray(v) ||
+              v.length !== dimensions ||
+              v.some(
+                (n) => !Number.isFinite(n) || !Number.isFinite(Math.fround(n)),
+              ) ||
+              !v.some((n) => Math.fround(n) !== 0)
+            )
+              throw Error();
+            return v;
+          });
+        return {
+          vectors,
+          inputTokens: result.usage.prompt_tokens,
+          provider: selected,
+        };
+      } catch {
+        throw Error("invalid_embedding_response");
+      }
     },
   };
 }

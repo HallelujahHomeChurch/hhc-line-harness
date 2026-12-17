@@ -136,7 +136,9 @@ configuration for baseline verification on later releases.
 
 ### 私有 AI 服務（選用）
 
-只在通過獨立驗收後才提供 `HHC_AI_URL`（無尾斜線的私有 HTTPS origin）及 `HHC_AI_LINE_TOKEN`（LINE 專屬服務憑證）。啟用時，群組 Agent 及預約解讀均透過 POST /priv/v1/line/responses，保留現有 AGENT_ENABLED、模型、Azure 部署名稱與費率快照。僅在沒有其他消費者時移除本地供應商金鑰與 Proxy。若同時啟用 OpenAI 向量，仍須保留其專用 OPENAI_API_KEY 和既有 OPENAI_PROXY_URL，不得將向量流量改成直連。私有對話不使用這組金鑰。任一私有設定不完整時拒絕啟動 Agent。兩者皆移除才回復舊模式，回復前須確認原設定可用。
+只在通過獨立驗收後才提供 `HHC_AI_URL`（無尾斜線的私有 HTTPS origin）及 `HHC_AI_LINE_TOKEN`（LINE 專屬服務憑證）。啟用時，群組 Agent 及預約解讀均透過 POST /priv/v1/line/responses，保留現有 AGENT_ENABLED、模型、Azure 部署名稱與費率快照。向量查詢和索引工作使用獨立的 HHC_AI_EMBEDDING_TOKEN，呼叫 POST /priv/v1/embedding/embeddings。不得保留供應商金鑰、代理或 Azure 推論端點。私有設定不完整時拒絕啟動。
+
+切換前先停止接流量、等候舊工作排空。僅在核准的切換作業將 RUNTIME_SECRET_URIS 的 openai-key、openai-proxy 換為 ai-line-token、ai-embedding-token 固定版本參照。先驗證新舊模型的向量空間與費率相符。新版本 shared-text-embedding-3-small-v1 須完成回填、評估及明確啟用，禁止覆寫舊索引。新版本尚未啟用時保持文字搜尋。回復需還原整組原設定和對應索引，禁止混用。原生身分仍供資產等操作使用，切換驗收後另案撤銷舊模型和金鑰權限。
 
 私有模式由 hhc-ai-api 共用額度並判斷是否轉 Azure。LINE 不因一般限流、網路或 5xx 另行重試。LINE 仍核對每次工具權限與本地預算，按私有服務的實際供應商結算。未知結果保留預留額，與共用帳本對帳時不可合計兩邊費用。
 
