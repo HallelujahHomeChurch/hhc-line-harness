@@ -452,6 +452,12 @@ class ReleaseTest(unittest.TestCase):
             def app(image,pair):
                 return release.render("api", image, common|pair, settings)["resources"][0]
             with patch.dict(release.os.environ,AI_BASE_BINDINGS=json.dumps({"image":base,"slots":old})):
+                scheduled = dict(settings,EMBEDDING_CLIENT_ID="11111111-1111-4111-8111-111111111111")
+                for digest,pair,trigger in [(base,old,"Manual"),(IMAGE,new,"Schedule")]:
+                    job = release.render("embedding",digest,common|pair,scheduled)["resources"][0]
+                    cfg = job["properties"]["configuration"]
+                    self.assertEqual(cfg["triggerType"],trigger)
+                    self.assertEqual("scheduleTriggerConfig" in cfg, digest==IMAGE)
                 candidate = app(IMAGE,new)
                 catalog = candidate["properties"]["configuration"]["secrets"]
                 self.assertEqual({s["name"]:s["keyVaultUrl"] for s in catalog if s["name"] in (old|new)},old|new)

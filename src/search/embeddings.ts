@@ -358,18 +358,19 @@ export class EmbeddingIndex {
     await c.query("SELECT id FROM sources WHERE id=$1 FOR SHARE", [
       job.source_id,
     ]);
+    const doc = (
+      await c.query<Document>(
+        "SELECT * FROM embedding_documents WHERE source_id=$1 AND version=$2 FOR UPDATE",
+        [job.source_id, this.provider.version],
+      )
+    ).rows[0];
+    // Read the clock for source expiry only after the document lock is held.
     const source = (
       await c.query<Document>(`${eligible} AND s.id=$3`, [
         this.store.channelId,
         this.store.now(),
         job.source_id,
       ])
-    ).rows[0];
-    const doc = (
-      await c.query<Document>(
-        "SELECT * FROM embedding_documents WHERE source_id=$1 AND version=$2 FOR UPDATE",
-        [job.source_id, this.provider.version],
-      )
     ).rows[0];
     if (
       !source ||

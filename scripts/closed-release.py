@@ -214,6 +214,11 @@ def render(stage, image, secrets, serving=None):
                 'apiVersion': '2025-07-01', 'name': 'hhc-line-harness-' + stage,
                 'location': 'eastasia', 'identity': {'type': 'UserAssigned', 'userAssignedIdentities': {owner:{} for owner in owners.values()}},
                 'properties': properties}
+    if stage=="embedding" and serving and image==APPLICATION_BASE_IMAGE and os.environ.get("AI_BASE_BINDINGS"):
+        # A separately approved maintenance step must suspend the incumbent
+        # schedule. Never race a cron tick while replacing caller identities.
+        config.pop("scheduleTriggerConfig")
+        config.update(triggerType="Manual",manualTriggerConfig={"parallelism":1,"replicaCompletionCount":1})
     return {'$schema': 'https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#',
             'contentVersion': '1.0.0.0', 'resources': [resource]}
 
@@ -439,6 +444,8 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
         props = actual['properties']
         current = check_template(stage, props['template'])
         verify(actual, render(stage, current, writer_bindings(current,image,secrets,base_image), serving)['resources'][0])
+        if stage=="embedding" and current==base_image and os.environ.get("AI_BASE_BINDINGS") and props["configuration"].get("scheduleTriggerConfig"):
+            raise ValueError("incumbent schedule must be suspended")
         if stage == 'api':
             revisions = az(*command, 'revision','list','-g',GROUP,'-n',name,'--all')
             for revision in revisions:
