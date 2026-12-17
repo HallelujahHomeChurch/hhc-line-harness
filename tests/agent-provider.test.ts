@@ -217,3 +217,25 @@ test("only an unbilled challenge can resume the identical request after authoriz
     await p.close();
   }
 });
+
+test("private chat refuses credentials reused from unrelated workloads", () => {
+  for (const field of [
+    "REPLY_ENCRYPTION_KEY",
+    "ACCOUNT_HARNESS_PRIVATE_TOKEN",
+    "OPERATIONS_BOOKING_TOKEN",
+    "OPENAI_API_KEY",
+    "BOOKING_VENUE_ACCESS_TOKEN",
+    "LINE_CHANNEL_SECRET",
+  ]) {
+    const repeated = "a".repeat(64);
+    assert.throws(
+      () =>
+        loadAgentConfig({
+          ...privateEnv,
+          HHC_AI_LINE_TOKEN: repeated,
+          [field]: " " + repeated + " ",
+        }),
+      /invalid_agent_config/,
+    );
+  }
+});

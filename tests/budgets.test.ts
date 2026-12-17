@@ -363,7 +363,16 @@ test(
           outputMicrosPerMillion: 500000000,
         },
       });
+    f.advance(2000);
     await transfer();
+    const switched = (
+      await f.pool.query(
+        "SELECT month, started_at FROM model_calls WHERE id=$1",
+        [id],
+      )
+    ).rows[0];
+    assert.equal(switched.month, "2026-12");
+    assert.equal(switched.started_at.toISOString(), "2026-11-30T16:00:01.000Z");
     await assert.rejects(transfer(), /usage_conflict/);
     const usage = { inputTokens: 10, outputTokens: 10 };
     for (let i = 0; i < 2; i++)

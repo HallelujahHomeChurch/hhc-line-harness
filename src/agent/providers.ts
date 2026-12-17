@@ -64,6 +64,28 @@ export function loadAgentConfig(
         openaiPrice: tariff.parse(JSON.parse(value("OPENAI_TARIFF_JSON"))),
         azurePrice: tariff.parse(JSON.parse(value("AZURE_OPENAI_TARIFF_JSON"))),
       };
+      // Reject a misbound secret before any request leaves this process.
+      const otherSecrets = [
+        "REPLY_ENCRYPTION_KEY",
+        "ASSET_SOURCE_GATE_TOKEN",
+        "HARNESS_GATEWAY_PRIVATE_TOKEN",
+        "ACCOUNT_HARNESS_PRIVATE_TOKEN",
+        "AUDIT_HARNESS_TOKEN",
+        "OPERATIONS_BOOKING_TOKEN",
+        "OPENAI_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "LINE_CHANNEL_SECRET",
+        "LINE_API_ACCESS_TOKEN",
+        "LINE_DOWNLOAD_ACCESS_TOKEN",
+        "BOOKING_VEHICLE_CHANNEL_SECRET",
+        "BOOKING_VEHICLE_ACCESS_TOKEN",
+        "BOOKING_VENUE_CHANNEL_SECRET",
+        "BOOKING_VENUE_ACCESS_TOKEN",
+      ];
+      if (
+        otherSecrets.some((name) => env[name]?.trim() === config.shared.token)
+      )
+        throw Error("invalid_agent_config");
       validatePrivate(config);
       return config;
     }

@@ -314,6 +314,8 @@ export class Budgets {
         "UPDATE model_months SET reserved_micros=reserved_micros-$1 WHERE provider='openai' AND month=$2",
         [call.reserved_micros, call.month],
       );
+      const startedAt = this.store.now();
+      call.month = taipeiMonth(startedAt);
       call.reserved_micros = reservation({
         price: secondary.price,
         inputTokens: call.input_limit,
@@ -324,8 +326,15 @@ export class Budgets {
         [call.month, call.reserved_micros],
       );
       await c.query(
-        "UPDATE model_calls SET provider='azure', model=$2, price=$3,reserved_micros=$4 WHERE id=$1",
-        [id, secondary.model, secondary.price, call.reserved_micros],
+        "UPDATE model_calls SET provider='azure', model=$2, price=$3,reserved_micros=$4,month=$5,started_at=$6 WHERE id=$1",
+        [
+          id,
+          secondary.model,
+          secondary.price,
+          call.reserved_micros,
+          call.month,
+          startedAt,
+        ],
       );
 
       const month = (
