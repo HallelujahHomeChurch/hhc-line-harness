@@ -33,6 +33,7 @@ const groupSchema = z
     acl_revision: positive.nullable(),
     binding_generation: positive.nullable(),
     sharing_enabled: z.boolean(),
+    booking_only: z.boolean().optional(),
   })
   .strict();
 const sourceSchema = z
@@ -109,6 +110,22 @@ const journalSchema = z
           .strict(),
       )
       .max(10000),
+    retiredIndexes: z
+      .array(
+        z
+          .object({
+            version: z.string().regex(/^[a-zA-Z0-9_.-]{1,100}$/),
+            channel_id: z.string().min(1),
+            provider: z.enum(["openai", "azure"]),
+            model: z.string().min(1).max(128),
+            response_model: z.string().min(1).max(128),
+            dimensions: z.number().int().min(1).max(2000),
+            chunker: z.string().min(1),
+          })
+          .strict(),
+      )
+      .max(10000)
+      .optional(),
     embeddingHolds: z
       .array(
         z
@@ -170,7 +187,7 @@ export class Recovery {
         throw new Error("journal_requires_quiescence");
       const groups = (
         await c.query(
-          "SELECT id,state,revision,collection_id,acl_revision,binding_generation,sharing_enabled FROM groups ORDER BY id",
+          "SELECT id,state,revision,collection_id,acl_revision,binding_generation,sharing_enabled,booking_only FROM groups ORDER BY id",
         )
       ).rows;
       const sources = (
@@ -186,6 +203,11 @@ export class Recovery {
       const tombstones = (
         await c.query(
           "SELECT source_key,revoked_at,expires_at FROM source_tombstones ORDER BY source_key",
+        )
+      ).rows;
+      const retiredIndexes = (
+        await c.query(
+          "SELECT id AS version,channel_id,provider,model,response_model,dimensions,chunker FROM embedding_versions WHERE state='retired' ORDER BY id",
         )
       ).rows;
       const embeddingHolds = (
@@ -224,6 +246,7 @@ export class Recovery {
         publications,
         tombstones,
         months,
+        ...(retiredIndexes.length ? { retiredIndexes } : {}),
         ...(embeddingHolds.length ? { embeddingHolds } : {}),
         audit,
         alerts,
@@ -341,6 +364,10 @@ export class Recovery {
           ],
         );
       }
+      await c.query(
+        "UPDATE groups SET booking_only=true WHERE id=ANY($1::uuid[])",
+        [journal.groups.filter((g) => g.booking_only).map((g) => g.id)],
+      );
       const oldSources = (
         await c.query("SELECT * FROM sources ORDER BY group_id,id FOR UPDATE")
       ).rows;
@@ -482,6 +509,21 @@ export class Recovery {
       await c.query(
         "DELETE FROM embedding_documents WHERE isfinite(available_at)",
       );
+      for (const v of journal.retiredIndexes ?? []) {
+        await c.query(
+          "INSERT INTO embedding_versions(id,channel_id,provider,model,response_model,dimensions,chunker,state,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,'retired',$8) ON CONFLICT(id) DO UPDATE SET state='retired'",
+          [
+            v.version,
+            v.channel_id,
+            v.provider,
+            v.model,
+            v.response_model,
+            v.dimensions,
+            v.chunker,
+            this.store.now(),
+          ],
+        );
+      }
       for (const hold of journal.embeddingHolds ?? []) {
         // A backup may predate the call or even the index version. Restore
         // only the charge hold. Restored versions cannot activate themselves.

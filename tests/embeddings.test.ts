@@ -418,3 +418,48 @@ test(
     assert.equal(f.calls(), 1);
   },
 );
+
+for (const mode of ["database", "configuration", "during-reservation"])
+  test(
+    "booking-only group blocks embeddings via " + mode,
+    { skip: !databaseEnabled },
+    async (t) => {
+      const f = await fixture(t);
+      await f.add("fixture");
+      await f.index.prepare();
+      const restrict = () =>
+        f.pool.query("UPDATE groups SET booking_only=true WHERE id=$1", [
+          f.group,
+        ]);
+      if (mode === "configuration")
+        (f.store.bookingOnlyGroups as Set<string>).add(f.group);
+      else if (mode === "database") await restrict();
+      else {
+        const reserve = f.index.budgets.reserve.bind(f.index.budgets);
+        f.index.budgets.reserve = async (...args) => {
+          const result = await reserve(...args);
+          await restrict();
+          return result;
+        };
+      }
+      await f.index.processOne();
+      assert.equal(f.calls(), 0);
+    },
+  );
+test(
+  "editing a tail cannot replay an ambiguous batch",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t, async () => {
+      throw Error("lost");
+    });
+    await f.add("sample ".repeat(2000));
+    await f.index.prepare();
+    await f.index.processOne();
+    await f.pool.query(
+      "UPDATE source_indexes SET extracted_text=extracted_text||'new tail'",
+    );
+    assert.equal(await f.index.processOne(), false);
+    assert.equal(f.calls(), 1);
+  },
+);

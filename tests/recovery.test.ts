@@ -414,3 +414,30 @@ test(
     );
   },
 );
+
+test(
+  "restoring a pre-retirement backup cannot reactivate an index or reopen booking groups",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t);
+    await f.pool.query(
+      "INSERT INTO embedding_versions(id,channel_id,provider,model,response_model,dimensions,chunker,state,created_at) VALUES('retired','channel','openai','fixture','fixture',3,'fixture','retired',now());UPDATE groups SET booking_only=true",
+    );
+    await f.recovery.quiesce();
+    const journal = await f.recovery.exportJournal();
+    await f.pool.query(
+      "UPDATE embedding_versions SET state='active';UPDATE groups SET booking_only=false",
+    );
+    await f.recovery.restore(journal, f.now, "2");
+    assert.equal(
+      (await f.pool.query("SELECT state FROM embedding_versions")).rows[0]
+        .state,
+      "retired",
+    );
+    assert.equal(
+      (await f.pool.query("SELECT booking_only FROM groups")).rows[0]
+        .booking_only,
+      true,
+    );
+  },
+);

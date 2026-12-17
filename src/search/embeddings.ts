@@ -43,7 +43,7 @@ const eligible = `SELECT s.id AS source_id,s.group_id,s.revision AS source_revis
  concat_ws(E'\\n',s.file_name,s.description,i.extracted_text) AS text,
  encode(sha256(convert_to(concat_ws(E'\\n',s.file_name,s.description,i.extracted_text),'UTF8')),'hex') AS text_hash
  FROM sources s JOIN groups g ON g.id=s.group_id JOIN source_indexes i ON i.source_id=s.id CROSS JOIN runtime_state r
- WHERE g.channel_id=$1 AND g.state='active' AND r.mode='open' AND s.state='ready' AND s.expires_at>$2
+ WHERE g.channel_id=$1 AND NOT g.booking_only AND g.state='active' AND r.mode='open' AND s.state='ready' AND s.expires_at>$2
  AND i.source_revision=s.revision AND i.runtime_generation=r.generation AND i.state<>'failed'
  AND length(trim(concat_ws(E'\\n',s.file_name,s.description,i.extracted_text)))>0`;
 interface Document {
@@ -135,6 +135,8 @@ export class EmbeddingIndex {
       top5: string[];
     }[] = [];
     for (const sample of cases) {
+      if (this.store.bookingOnlyGroups.has(sample.groupId))
+        throw Error("embedding_forbidden");
       const allowed = await this.store.pool.query(
         `${eligible} AND s.group_id=$3 AND s.id=ANY($4::uuid[])`,
         [
@@ -237,8 +239,13 @@ export class EmbeddingIndex {
       )
         throw new Error("embedding_version_conflict");
       const missing = await c.query(
-        `WITH current_sources AS (${eligible}) SELECT s.source_id FROM current_sources s LEFT JOIN embedding_documents d ON d.source_id=s.source_id AND d.version=$3 WHERE d.state IS DISTINCT FROM 'ready' OR d.text_hash<>s.text_hash OR d.source_revision<>s.source_revision OR d.description_revision<>s.description_revision OR d.runtime_generation<>s.runtime_generation LIMIT 1`,
-        [this.store.channelId, this.store.now(), this.provider.version],
+        `WITH current_sources AS (${eligible} AND NOT (s.group_id=ANY($4::uuid[]))) SELECT s.source_id FROM current_sources s LEFT JOIN embedding_documents d ON d.source_id=s.source_id AND d.version=$3 WHERE d.state IS DISTINCT FROM 'ready' OR d.text_hash<>s.text_hash OR d.source_revision<>s.source_revision OR d.description_revision<>s.description_revision OR d.runtime_generation<>s.runtime_generation LIMIT 1`,
+        [
+          this.store.channelId,
+          this.store.now(),
+          this.provider.version,
+          [...this.store.bookingOnlyGroups],
+        ],
       );
       if (missing.rowCount) throw new Error("embedding_backfill_incomplete");
       if (
@@ -345,6 +352,8 @@ export class EmbeddingIndex {
     }
   }
   async guard(c: PoolClient, job: Document) {
+    if (this.store.bookingOnlyGroups.has(job.group_id))
+      throw Error("embedding_fenced");
     const version = await c.query(
       "SELECT id FROM embedding_versions WHERE id=$1 AND channel_id=$2 AND state IN ('building','active') FOR SHARE",
       [this.provider.version, this.store.channelId],
@@ -424,8 +433,13 @@ export class EmbeddingIndex {
       if (!version || version.state === "retired") return;
       const source = (
         await c.query<Document>(
-          `WITH current_sources AS (${eligible}) SELECT s.* FROM current_sources s LEFT JOIN embedding_documents d ON d.source_id=s.source_id AND d.version=$3 WHERE d.source_id IS NULL OR ((isfinite(d.available_at) OR d.text_hash<>s.text_hash) AND (d.source_revision<>s.source_revision OR d.description_revision<>s.description_revision OR d.text_hash<>s.text_hash OR d.runtime_generation<>s.runtime_generation OR (d.state='queued' AND d.available_at<=$2) OR (d.state='processing' AND d.lease_until<=$2 AND isfinite(d.available_at)))) ORDER BY s.source_id LIMIT 1`,
-          [this.store.channelId, this.store.now(), this.provider.version],
+          `WITH current_sources AS (${eligible} AND NOT (s.group_id=ANY($4::uuid[]))) SELECT s.* FROM current_sources s LEFT JOIN embedding_documents d ON d.source_id=s.source_id AND d.version=$3 WHERE d.source_id IS NULL OR (isfinite(d.available_at) AND (d.source_revision<>s.source_revision OR d.description_revision<>s.description_revision OR d.text_hash<>s.text_hash OR d.runtime_generation<>s.runtime_generation OR (d.state='queued' AND d.available_at<=$2) OR (d.state='processing' AND d.lease_until<=$2))) ORDER BY s.source_id LIMIT 1`,
+          [
+            this.store.channelId,
+            this.store.now(),
+            this.provider.version,
+            [...this.store.bookingOnlyGroups],
+          ],
         )
       ).rows[0];
       if (!source) return;
@@ -598,9 +612,11 @@ export class EmbeddingIndex {
         if (!authorize) throw Error("embedding_forbidden");
         await authorize();
       }
+      if (this.store.bookingOnlyGroups.has(groupId))
+        throw Error("embedding_forbidden");
       const current = await this.store.pool.query(
-        "SELECT id FROM embedding_versions WHERE channel_id=$1 AND id=$2 AND (state='active' OR ($3 AND state='building'))",
-        [this.store.channelId, this.provider.version, evaluation],
+        "SELECT id FROM embedding_versions WHERE channel_id=$1 AND id=$2 AND (state='active' OR ($3 AND state='building')) AND EXISTS(SELECT 1 FROM groups WHERE channel_id=$1 AND id=$4 AND state='active' AND NOT booking_only)",
+        [this.store.channelId, this.provider.version, evaluation, groupId],
       );
       if (!current.rowCount) throw Error("embedding_unavailable");
     });
