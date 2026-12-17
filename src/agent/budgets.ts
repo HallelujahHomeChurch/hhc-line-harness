@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { PoolClient } from "pg";
 import type { Store } from "../persistence/store.ts";
 export type Provider = "openai" | "azure";
@@ -83,6 +84,24 @@ export interface ReserveInput {
   inputTokens: number;
   maxOutputTokens: number;
   price: Price;
+}
+function reservation(
+  input: Pick<ReserveInput, "inputTokens" | "maxOutputTokens" | "price">,
+) {
+  const reserve =
+    (cost(input.inputTokens, input.maxOutputTokens, {
+      ...input.price,
+      inputMicrosPerMillion: Math.max(
+        input.price.inputMicrosPerMillion,
+        input.price.cacheWriteMicrosPerMillion ?? 0,
+        input.price.cacheWriteLongMicrosPerMillion ?? 0,
+        input.price.cachedInputMicrosPerMillion ?? 0,
+      ),
+    }) *
+      120n +
+      99n) /
+    100n;
+  return reserve;
 }
 export class Budgets {
   readonly store: Store;
@@ -190,19 +209,7 @@ export class Budgets {
       input.model.length > 128
     )
       throw new Error("invalid_usage");
-    const reserve =
-      (cost(input.inputTokens, input.maxOutputTokens, {
-        ...input.price,
-        inputMicrosPerMillion: Math.max(
-          input.price.inputMicrosPerMillion,
-          input.price.cacheWriteMicrosPerMillion ?? 0,
-          input.price.cacheWriteLongMicrosPerMillion ?? 0,
-          input.price.cachedInputMicrosPerMillion ?? 0,
-        ),
-      }) *
-        120n +
-        99n) /
-      100n;
+    const reserve = reservation(input);
     return this.store.transaction(async (c) => {
       const run = await this.guard(c, input.runId);
       if (
@@ -279,7 +286,75 @@ export class Budgets {
       [id],
     );
   }
-  async settle(id: string, usage: TokenUsage) {
+  // An explicit quota rejection uses no tokens. Move the hold before
+  // dispatch so an ambiguous Azure outcome remains reserved on Azure.
+  async continueAzure(
+    runId: string,
+    id: string,
+    secondary: { model: string; price: Price },
+  ) {
+    await this.store.transaction(async (c) => {
+      const run = await this.guard(c, runId);
+      if (run.calls >= RUN_LIMITS.calls) throw Error("run_budget_exhausted");
+      const call = (
+        await c.query(
+          "SELECT * FROM model_calls WHERE id=$1 AND run_id=$2 FOR UPDATE",
+          [id, runId],
+        )
+      ).rows[0];
+      if (
+        !call ||
+        call.state !== "started" ||
+        call.settlement_fenced ||
+        call.provider !== "openai"
+      )
+        throw Error("usage_conflict");
+      await c.query("UPDATE model_runs SET calls=calls+1 WHERE id=$1", [runId]);
+      await c.query(
+        "UPDATE model_months SET reserved_micros=reserved_micros-$1 WHERE provider='openai' AND month=$2",
+        [call.reserved_micros, call.month],
+      );
+      const startedAt = this.store.now();
+      call.month = taipeiMonth(startedAt);
+      call.reserved_micros = reservation({
+        price: secondary.price,
+        inputTokens: call.input_limit,
+        maxOutputTokens: call.output_limit,
+      }).toString();
+      await c.query(
+        "INSERT INTO model_months(provider,month,reserved_micros) VALUES('azure',$1,$2) ON CONFLICT(provider,month) DO UPDATE SET reserved_micros=model_months.reserved_micros+excluded.reserved_micros",
+        [call.month, call.reserved_micros],
+      );
+      await c.query(
+        "UPDATE model_calls SET provider='azure', model=$2, price=$3,reserved_micros=$4,month=$5,started_at=$6 WHERE id=$1",
+        [
+          id,
+          secondary.model,
+          secondary.price,
+          call.reserved_micros,
+          call.month,
+          startedAt,
+        ],
+      );
+
+      const month = (
+        await c.query(
+          "SELECT charged_micros,reserved_micros FROM model_months WHERE provider='azure' AND month=$1",
+          [call.month],
+        )
+      ).rows[0];
+      if (
+        BigInt(month.charged_micros) + BigInt(month.reserved_micros) >
+        100_000_000n
+      )
+        await this.alert(c, "azure", call.month, "azure_threshold");
+    });
+  }
+  async settle(
+    id: string,
+    usage: TokenUsage,
+    route?: { provider: Provider; model: string; price: Price },
+  ) {
     integer(usage.inputTokens);
     integer(usage.outputTokens);
     return this.store.transaction(async (c) => {
@@ -298,6 +373,13 @@ export class Budgets {
         await c.query("SELECT * FROM model_calls WHERE id=$1 FOR UPDATE", [id])
       ).rows[0];
       if (call.settlement_fenced) throw new Error("restored_model_call");
+      if (
+        route &&
+        (call.provider !== route.provider ||
+          call.model !== route.model ||
+          !isDeepStrictEqual(call.price, route.price))
+      )
+        throw Error("usage_conflict");
       const actual = cost(
         usage.inputTokens,
         usage.outputTokens,
