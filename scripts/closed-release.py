@@ -341,6 +341,23 @@ def require_vehicle_scope(serving, application_only):
             raise ValueError('wrong helper group scope')
 
 
+def writer_bindings(current, image, secrets, base_image):
+    # Only the pinned incumbent digest may use the approved previous AI pair.
+    raw = os.environ.get("AI_BASE_BINDINGS")
+    if not raw or current == image:
+        return secrets
+    previous = json.loads(raw)
+    direct, shared = {"openai-key","openai-proxy"}, {"ai-line-token","ai-embedding-token"}
+    slots = direct | shared
+    if (current != APPLICATION_BASE_IMAGE or current != base_image or
+            not isinstance(previous,dict) or set(previous) != {"image","slots"} or
+            previous["image"] != current or not isinstance(previous["slots"],dict) or
+            set(previous["slots"]) not in (direct,shared) or
+            set(secrets) & slots != slots - set(previous["slots"])):
+        raise ValueError("invalid previous AI bindings")
+    return {k:v for k,v in secrets.items() if k not in slots} | previous["slots"]
+
+
 def verify_failed_candidate(actual, revisions, image, secrets, serving):
     # Only the same workflow attempt's retained publish output and the pinned prior image
     # may participate. Check the effective traffic on each revision, not the latest alias.
@@ -368,9 +385,11 @@ def verify_failed_candidate(actual, revisions, image, secrets, serving):
             expected_image = image
         revision_actual = dict(actual, properties=dict(props, template=p['template']))
         # Secrets belong to the app, while the old healthy revision retains its old env.
-        expected = render('api', expected_image, secrets, serving)['resources'][0]
-        if name == ready and 'BOOKING_VEHICLE_CONFIG' in serving:
-            expected['properties']['configuration'] = render('api', image, secrets, serving)['resources'][0]['properties']['configuration']
+        expected = render('api', expected_image, writer_bindings(expected_image,image,secrets,APPLICATION_BASE_IMAGE), serving)['resources'][0]
+        if name == ready and ('BOOKING_VEHICLE_CONFIG' in serving or os.environ.get('AI_BASE_BINDINGS')):
+            candidate = render('api', image, secrets, serving)['resources'][0]
+            expected['properties']['configuration'] = candidate['properties']['configuration']
+            expected['identity'] = candidate['identity']
         verify(revision_actual, expected)
         checked.add(name)
     if checked != {ready, failed}:
@@ -389,7 +408,7 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
         containers = template['containers']
         if len(containers) != 1 or containers[0]['image'] not in allowed:
             raise ValueError('unverified writer image')
-        expected = render(stage, containers[0]['image'], secrets, serving)['resources'][0]
+        expected = render(stage, containers[0]['image'], writer_bindings(containers[0]['image'],image,secrets,base_image), serving)['resources'][0]
         verify_entrypoint(template, expected['properties']['template'])
         verify_writer_env(template, expected['properties']['template'], stage if execution else None)
         return containers[0]['image']
@@ -399,7 +418,7 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
         actual = az(*command, 'show', '-g', GROUP, '-n', name)
         props = actual['properties']
         current = check_template(stage, props['template'])
-        verify(actual, render(stage, current, secrets, serving)['resources'][0])
+        verify(actual, render(stage, current, writer_bindings(current,image,secrets,base_image), serving)['resources'][0])
         if stage == 'api':
             revisions = az(*command, 'revision','list','-g',GROUP,'-n',name,'--all')
             for revision in revisions:

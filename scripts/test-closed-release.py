@@ -430,6 +430,18 @@ class ReleaseTest(unittest.TestCase):
         for value in ['9876543210-AbCd1234', '1234567891-bad!', '', '1234567891-abc']:
             with self.assertRaises(ValueError): release.render('api', IMAGE, secrets, dict(settings, LINE_LIFF_ID=value))
 
+    def test_private_transition_retry_and_rollback(self):
+        base = release.APPLICATION_BASE_IMAGE
+        pairs = [{"openai-key":"a","openai-proxy":"b"},{"ai-line-token":"c","ai-embedding-token":"d"}]
+        for old,new in [pairs,pairs[::-1]]:
+            with patch.dict(release.os.environ,AI_BASE_BINDINGS=json.dumps({"image":base,"slots":old})):
+                self.assertEqual(release.writer_bindings(base,IMAGE,new,base),old)
+                self.assertEqual(release.writer_bindings(IMAGE,IMAGE,new,base),new)
+                with self.assertRaises(ValueError):
+                    release.writer_bindings(release.BOOKING_BASE_IMAGE,IMAGE,new,base)
+                with self.assertRaises(ValueError):
+                    release.writer_bindings(base,IMAGE,new|old,base)
+
     def test_private_inference_bindings(self):
         secrets = {k: 'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-' + k + '/' + 'b'*32 for k in ['api-database-url','channel-secret','api-line-token','reply-key','source-gate-token','account-token','gateway-token','audit-token','openai-key','openai-proxy','worker-database-url','download-token']}
         settings = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123','HARNESS_RUNTIME_GENERATION':'2','EMBEDDING_CLIENT_ID':'11111111-1111-4111-8111-111111111111'}

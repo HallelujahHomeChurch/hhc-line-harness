@@ -33,10 +33,12 @@ async function fixture(
   let calls = 0;
   const provider = {
     ...config,
-    embed: async (inputs: string[], signal: AbortSignal) => {
+    embed: async (
+      ...[inputs, signal, admission]: Parameters<EmbeddingProvider["embed"]>
+    ) => {
       calls++;
       return embed
-        ? embed(inputs, signal)
+        ? embed(inputs, signal, admission)
         : {
             vectors: inputs.map((text) =>
               text.includes("敬拜") ? [1, 0, 0] : [0, 1, 0],
@@ -260,5 +262,31 @@ test(
     t.diagnostic(
       "synthetic pgvector engine top-5 30/30; no real model quality claim",
     );
+  },
+);
+
+test(
+  "a revoked source cannot be submitted again on quota continuation",
+  { skip: !databaseEnabled },
+  async (t) => {
+    let f: Awaited<ReturnType<typeof fixture>>,
+      id: string,
+      checked = false,
+      resumed = false;
+    f = await fixture(t, async (_inputs, _signal, admission) => {
+      const { invalidate } = await import("../src/domain/lifecycle.ts");
+      await f.store.transaction((c) =>
+        invalidate(c, id, f.store.now(), "revoked"),
+      );
+      checked = !!admission;
+      await admission!.beforeAzure();
+      resumed = true;
+      throw Error("unexpected_azure");
+    });
+    id = await f.add("fixture");
+    await f.index.prepare();
+    await f.index.processOne();
+    assert.ok(checked);
+    assert.equal(resumed, false);
   },
 );

@@ -90,6 +90,8 @@ function validate(config: EmbeddingConfig) {
       throw Error("invalid_embedding_config");
     return;
   }
+  if (config.version === "shared-text-embedding-3-small-v1")
+    throw Error("invalid_embedding_config");
   if (config.provider === "openai") {
     readOpenAiProxyUrl(config.openaiProxyUrl);
     if (!config.openaiKey) throw new Error("invalid_embedding_config");

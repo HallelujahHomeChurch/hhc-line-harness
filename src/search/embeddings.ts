@@ -258,7 +258,11 @@ export class EmbeddingIndex {
       );
     });
   }
-  async embed(runId: string, text: string[]): Promise<number[][]> {
+  async embed(
+    runId: string,
+    text: string[],
+    recheck: () => Promise<void>,
+  ): Promise<number[][]> {
     if (
       !text.length ||
       text.length > 4 ||
@@ -292,8 +296,13 @@ export class EmbeddingIndex {
       };
       const result = await p.embed(text, AbortSignal.timeout(remaining), {
         id,
-        beforeAzure: () =>
-          this.budgets.continueAzure(runId, id, { model: p.model, price }),
+        beforeAzure: async () => {
+          await recheck();
+          await this.budgets.continueAzure(runId, id, {
+            model: p.model,
+            price,
+          });
+        },
       });
       if (!Number.isSafeInteger(result.inputTokens) || result.inputTokens < 0)
         throw new Error("embedding_usage_unknown");
@@ -480,7 +489,9 @@ export class EmbeddingIndex {
         kind: "index",
         groupId: job.group_id,
       });
-      const vectors = await this.embed(runId, batch);
+      const vectors = await this.embed(runId, batch, () =>
+        this.store.transaction((c) => this.guard(c, job)),
+      );
       await this.store.transaction(async (c) => {
         await this.guard(c, job);
         await this.budgets.guard(c, runId);
@@ -532,9 +543,10 @@ export class EmbeddingIndex {
     groupId: string,
     query: string,
     filters: Omit<SearchInput, "query"> = {},
+    authorize?: () => Promise<unknown>,
   ): Promise<string[]> {
     Search.validateInput({ query, ...filters });
-    return this.similarity(runId, groupId, query, false, filters);
+    return this.similarity(runId, groupId, query, false, filters, authorize);
   }
   private async similarity(
     runId: string,
@@ -542,6 +554,7 @@ export class EmbeddingIndex {
     query: string,
     evaluation: boolean,
     filters: Omit<SearchInput, "query"> = {},
+    authorize?: () => Promise<unknown>,
   ): Promise<string[]> {
     const active = (
       await this.store.pool.query(
@@ -558,7 +571,17 @@ export class EmbeddingIndex {
       run.group_id !== groupId
     )
       throw new Error("embedding_forbidden");
-    const [vector] = await this.embed(runId, [query]);
+    const [vector] = await this.embed(runId, [query], async () => {
+      if (!evaluation) {
+        if (!authorize) throw Error("embedding_forbidden");
+        await authorize();
+      }
+      const current = await this.store.pool.query(
+        "SELECT id FROM embedding_versions WHERE channel_id=$1 AND id=$2 AND (state='active' OR ($3 AND state='building'))",
+        [this.store.channelId, this.provider.version, evaluation],
+      );
+      if (!current.rowCount) throw Error("embedding_unavailable");
+    });
     return this.store.transaction(async (c) => {
       await c.query("SET LOCAL statement_timeout='2000ms'");
       await this.budgets.guard(c, runId);

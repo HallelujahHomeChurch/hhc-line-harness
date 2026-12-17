@@ -87,3 +87,14 @@ test("only an approved and unbilled Azure continuation can retrieve vectors", as
     assert.equal(calls, ["denied", "limit"].includes(mode) ? 1 : 2);
   }
 });
+
+test("a direct provider cannot reopen the private index", () => {
+  const { HHC_AI_URL, HHC_AI_EMBEDDING_TOKEN, ...direct } = env;
+  assert.throws(() =>
+    loadEmbeddingConfig({
+      ...direct,
+      OPENAI_API_KEY: "test",
+      OPENAI_PROXY_URL: "http://fixture.invalid",
+    }),
+  );
+});
