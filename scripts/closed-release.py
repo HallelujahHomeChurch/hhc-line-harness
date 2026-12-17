@@ -112,6 +112,16 @@ def render(stage, image, secrets, serving=None):
     if stage == 'worker':
         bindings = {'LINE_DOWNLOAD_ACCESS_TOKEN': 'download-token'}
     keys += list(bindings.values())
+    if stage=="api" and serving and os.environ.get("AI_BASE_BINDINGS"):
+        # ACA's identity and secret catalog are app-wide. During transition the
+        # old revision must still start, even if the candidate fails to boot.
+        previous = json.loads(os.environ["AI_BASE_BINDINGS"])
+        cleanup = previous.get("cleanup") is True
+        if (image == APPLICATION_BASE_IMAGE) == cleanup:
+            old = prior_pair(previous, secrets)
+            secrets = secrets | old
+            keys += sorted(old)
+
     for key in keys:
         vault_name = "hhc-ai-api-" + ai_slots[key] + "-token" if key in ai_slots else 'operations-harness-private-token' if key == 'operations-booking-token' else 'hhc-line-harness-' + key
         if not re.fullmatch(r'https://alive-vault\.vault\.azure\.net/secrets/' + re.escape(vault_name) + r'/[0-9a-f]{32}', secrets.get(key, '')):
@@ -347,15 +357,23 @@ def writer_bindings(current, image, secrets, base_image):
     if not raw or current == image:
         return secrets
     previous = json.loads(raw)
+    if current != APPLICATION_BASE_IMAGE or current != base_image:
+        raise ValueError("unexpected AI transition digest")
+    old = prior_pair(previous, secrets)
+    if previous.get("cleanup"):
+        return secrets
+    return {k:v for k,v in secrets.items() if k not in {"openai-key","openai-proxy","ai-line-token","ai-embedding-token"}} | old
+
+
+def prior_pair(previous, secrets):
     direct, shared = {"openai-key","openai-proxy"}, {"ai-line-token","ai-embedding-token"}
     slots = direct | shared
-    if (current != APPLICATION_BASE_IMAGE or current != base_image or
-            not isinstance(previous,dict) or set(previous) != {"image","slots"} or
-            previous["image"] != current or not isinstance(previous["slots"],dict) or
+    if (not isinstance(previous,dict) or set(previous) not in ({"image","slots"},{"image","slots","cleanup"}) or
+            type(previous.get("cleanup",False)) is not bool or previous["image"] != APPLICATION_BASE_IMAGE or not isinstance(previous["slots"],dict) or
             set(previous["slots"]) not in (direct,shared) or
             set(secrets) & slots != slots - set(previous["slots"])):
         raise ValueError("invalid previous AI bindings")
-    return {k:v for k,v in secrets.items() if k not in slots} | previous["slots"]
+    return previous["slots"]
 
 
 def verify_failed_candidate(actual, revisions, image, secrets, serving):
@@ -444,7 +462,9 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
                     detail = az(*command,'execution','show','-g',GROUP,'-n',name,'--job-execution-name',execution['name'])
                     if detail['name'] != execution['name']:
                         raise ValueError('unexpected writer execution')
-                    check_template(stage, detail['properties']['template'], execution=True)
+                    running = check_template(stage, detail['properties']['template'], execution=True)
+                    if stage == "embedding" and os.environ.get("AI_BASE_BINDINGS") and running != image:
+                        raise ValueError("drain incumbent embedding executions before AI transition")
     return stranded
 
 def verify_schema_job(image, secrets, serving):
@@ -514,6 +534,8 @@ def check_writers_after_cutover(*args):
 def deploy(stage, image, secrets, serving=None, booking_online=False, application_only=False):
     if booking_online and application_only:
         raise ValueError('release modes are mutually exclusive')
+    if os.environ.get("AI_BASE_BINDINGS") and (not application_only or not serving or image==APPLICATION_BASE_IMAGE):
+        raise ValueError("AI transition requires pinned application release")
     require_vehicle_scope(serving, application_only)
     online = booking_online or application_only
     if az('account', 'show')['id'] != SUBSCRIPTION:
@@ -573,8 +595,12 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
         check_preview(preview, stage)
         if application_only and stage == 'migrate':
             check_schema_preview(preview, image)
+        if stage == "embedding" and os.environ.get("AI_BASE_BINDINGS"):
+            verify_serving_writers(image,secrets,serving,APPLICATION_BASE_IMAGE)
         az('deployment', 'group', 'create', '-g', GROUP, '-n', 'harness-closed-' + stage,
            '--mode', 'Incremental', '--template-file', str(path))
+        if stage == 'embedding' and os.environ.get('AI_BASE_BINDINGS'):
+            verify_serving_writers(image,secrets,serving,APPLICATION_BASE_IMAGE)
     actual = az(*command, 'show', '-g', GROUP, '-n', name)
     verify(actual, expected)
     if stage in ['worker', 'embedding']:

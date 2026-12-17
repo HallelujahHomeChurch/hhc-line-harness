@@ -338,6 +338,11 @@ export class EmbeddingIndex {
     }
   }
   async guard(c: PoolClient, job: Document) {
+    const version = await c.query(
+      "SELECT id FROM embedding_versions WHERE id=$1 AND channel_id=$2 AND state IN ('building','active') FOR SHARE",
+      [this.provider.version, this.store.channelId],
+    );
+    if (!version.rowCount) throw Error("embedding_fenced");
     const runtime = (await c.query("SELECT * FROM runtime_state FOR SHARE"))
       .rows[0];
     if (

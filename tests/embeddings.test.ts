@@ -290,3 +290,28 @@ test(
     assert.equal(resumed, false);
   },
 );
+test(
+  "a retired version cannot be submitted again on quota continuation",
+  { skip: !databaseEnabled },
+  async (t) => {
+    let f: Awaited<ReturnType<typeof fixture>>,
+      id: string,
+      checked = false,
+      resumed = false;
+    f = await fixture(t, async (_inputs, _signal, admission) => {
+      await f.pool.query(
+        "UPDATE embedding_versions SET state='retired' WHERE id=$1",
+        [config.version],
+      );
+      checked = !!admission;
+      await admission!.beforeAzure();
+      resumed = true;
+      throw Error("unexpected_azure");
+    });
+    id = await f.add("fixture");
+    await f.index.prepare();
+    await f.index.processOne();
+    assert.ok(checked);
+    assert.equal(resumed, false);
+  },
+);
