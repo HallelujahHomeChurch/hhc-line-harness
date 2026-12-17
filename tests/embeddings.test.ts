@@ -102,12 +102,18 @@ test(
       groupId: f.group,
       actorId: "U" + "2".repeat(32),
     });
-    assert.deepEqual(await f.index.search(run, f.group, "敬拜"), [source]);
+    assert.deepEqual(
+      await f.index.search(run, f.group, "敬拜", {}, async () => true),
+      [source],
+    );
     await f.pool.query(
       "UPDATE sources SET state='revoked',revision=revision+1 WHERE id=$1",
       [source],
     );
-    assert.deepEqual(await f.index.search(run, f.group, "敬拜"), []);
+    assert.deepEqual(
+      await f.index.search(run, f.group, "敬拜", {}, async () => true),
+      [],
+    );
     assert.equal(
       (
         await f.pool.query(
@@ -220,11 +226,23 @@ test(
       groupId: f.group,
       actorId: "U" + "2".repeat(32),
     });
-    const unfiltered = await f.index.search(run, f.group, "敬拜");
+    const unfiltered = await f.index.search(
+      run,
+      f.group,
+      "敬拜",
+      {},
+      async () => true,
+    );
     assert.equal(unfiltered.length, 20);
     assert.ok(!unfiltered.includes(target));
     assert.deepEqual(
-      await f.index.search(run, f.group, "敬拜", { kind: "file" }),
+      await f.index.search(
+        run,
+        f.group,
+        "敬拜",
+        { kind: "file" },
+        async () => true,
+      ),
       [target],
     );
   },
@@ -340,5 +358,59 @@ test(
     await f.index.processOne();
     assert.ok(checked);
     assert.equal(resumed, false);
+  },
+);
+
+test(
+  "initial reservation cannot outlive source authorization",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t);
+    const source = await f.add("fixture");
+    await f.index.prepare();
+    const reserve = f.index.budgets.reserve.bind(f.index.budgets);
+    f.index.budgets.reserve = async (...args) => {
+      const result = await reserve(...args);
+      await f.pool.query(
+        "UPDATE sources SET state='revoked',revision=revision+1 WHERE id=$1",
+        [source],
+      );
+      return result;
+    };
+    await f.index.processOne();
+    assert.equal(f.calls(), 0);
+    assert.equal(
+      (await f.pool.query("SELECT state FROM model_calls")).rows[0].state,
+      "settled",
+    );
+  },
+);
+
+test(
+  "unknown usage and interrupted dispatch stay fenced after lease expiry",
+  { skip: !databaseEnabled },
+  async (t) => {
+    let pending = false;
+    const f = await fixture(t, async () => {
+      pending = (
+        await f.pool.query(
+          "SELECT available_at='infinity' AS held FROM embedding_documents",
+        )
+      ).rows[0].held;
+      throw Error("lost_response");
+    });
+    await f.add("fixture");
+    await f.index.prepare();
+    await f.index.processOne();
+    assert.equal(pending, true);
+    await f.pool.query(
+      "UPDATE embedding_documents SET available_at=available_at-interval '2 hours'",
+    );
+    assert.equal(await f.index.processOne(), false);
+    await f.pool.query(
+      "UPDATE embedding_documents SET state='processing',lease_until=now()-interval '1 hour'",
+    );
+    assert.equal(await f.index.processOne(), false);
+    assert.equal(f.calls(), 1);
   },
 );

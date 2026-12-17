@@ -287,13 +287,17 @@ export class EmbeddingIndex {
         outputMicrosPerMillion: 0,
       },
     });
+    let sent = false;
     try {
+      await this.store.transaction((c) => this.budgets.guard(c, runId));
+      await recheck();
       const remaining = run.deadline.getTime() - this.store.now().getTime();
       if (remaining <= 0) throw new Error("run_fenced");
       const price = {
         inputMicrosPerMillion: p.inputMicrosPerMillion,
         outputMicrosPerMillion: 0,
       };
+      sent = true;
       const result = await p.embed(text, AbortSignal.timeout(remaining), {
         id,
         beforeAzure: async () => {
@@ -333,9 +337,10 @@ export class EmbeddingIndex {
       await this.store.transaction((c) => this.budgets.guard(c, runId));
       return result.vectors;
     } catch (error) {
-      if (error instanceof UnbilledRejection)
+      if (!sent || error instanceof UnbilledRejection) {
         await this.budgets.settle(id, { inputTokens: 0, outputTokens: 0 });
-      else await this.budgets.unknown(id);
+        if (!sent) throw new UnbilledRejection("embedding_fenced");
+      } else await this.budgets.unknown(id);
       throw error;
     }
   }
@@ -419,7 +424,7 @@ export class EmbeddingIndex {
       if (!version || version.state === "retired") return;
       const source = (
         await c.query<Document>(
-          `WITH current_sources AS (${eligible}) SELECT s.* FROM current_sources s LEFT JOIN embedding_documents d ON d.source_id=s.source_id AND d.version=$3 WHERE d.source_id IS NULL OR d.source_revision<>s.source_revision OR d.description_revision<>s.description_revision OR d.text_hash<>s.text_hash OR d.runtime_generation<>s.runtime_generation OR (d.state='queued' AND d.available_at<=$2) OR (d.state='processing' AND d.lease_until<=$2) ORDER BY s.source_id LIMIT 1`,
+          `WITH current_sources AS (${eligible}) SELECT s.* FROM current_sources s LEFT JOIN embedding_documents d ON d.source_id=s.source_id AND d.version=$3 WHERE d.source_id IS NULL OR d.source_revision<>s.source_revision OR d.description_revision<>s.description_revision OR d.text_hash<>s.text_hash OR d.runtime_generation<>s.runtime_generation OR (d.state='queued' AND d.available_at<=$2) OR (d.state='processing' AND d.lease_until<=$2 AND isfinite(d.available_at)) ORDER BY s.source_id LIMIT 1`,
           [this.store.channelId, this.store.now(), this.provider.version],
         )
       ).rows[0];
@@ -498,7 +503,15 @@ export class EmbeddingIndex {
         groupId: job.group_id,
       });
       const vectors = await this.embed(runId, batch, () =>
-        this.store.transaction((c) => this.guard(c, job)),
+        this.store.transaction(async (c) => {
+          await this.guard(c, job);
+          // Commit the hold before dispatch. A crash or lost response must
+          // never make the identical batch eligible on lease expiry.
+          await c.query(
+            "UPDATE embedding_documents SET available_at='infinity' WHERE source_id=$1 AND version=$2",
+            [job.source_id, this.provider.version],
+          );
+        }),
       );
       await this.store.transaction(async (c) => {
         await this.guard(c, job);
@@ -529,14 +542,15 @@ export class EmbeddingIndex {
           runId,
         ]);
       });
-    } catch {
+    } catch (error) {
       await this.store.pool.query(
-        "UPDATE embedding_documents SET state='queued',available_at=$4,lease_until=NULL WHERE source_id=$1 AND version=$2 AND fence=$3 AND state='processing'",
+        "UPDATE embedding_documents SET state='queued',available_at=CASE WHEN $5 OR isfinite(available_at) THEN $4::timestamptz ELSE available_at END,lease_until=NULL WHERE source_id=$1 AND version=$2 AND fence=$3 AND state='processing'",
         [
           job.source_id,
           this.provider.version,
           job.fence,
           new Date(this.store.now().getTime() + 3600000),
+          error instanceof UnbilledRejection,
         ],
       );
       await this.store.pool.query(
