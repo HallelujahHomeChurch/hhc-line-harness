@@ -84,6 +84,7 @@ test("private agent uses a single authenticated, non-retrying request and no pro
   for (const url of [
     "",
     "http://fixture",
+    "https://outside.invalid",
     "https://host/path",
     "https://host?query",
     "https://x@host",

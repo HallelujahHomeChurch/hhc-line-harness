@@ -20,9 +20,11 @@ export interface ProviderModel {
   name: string;
   price: Price;
 }
+export class UnbilledRejection extends Error {}
 export type ModelProviders = Record<Provider, ProviderModel> & {
   shared?: (
     request: ModelRequest,
+    requestId: string,
   ) => Promise<{ response: ModelResponse; provider: Provider }>;
 };
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -88,12 +90,15 @@ export function portable(input: AgentInputItem[]): AgentInputItem[] {
       throw new Error("unsupported_model_content");
     });
 }
-function usage(raw: Record<string, unknown> | undefined): TokenUsage {
+function usage(
+  raw: Record<string, unknown> | undefined,
+  shared = false,
+): TokenUsage {
   const details = raw?.input_tokens_details as
     Record<string, unknown> | undefined;
   const input = raw?.input_tokens,
     output = raw?.output_tokens,
-    cached = details?.cached_tokens,
+    cached = details?.cached_tokens ?? (shared ? 0 : undefined),
     written = details?.cache_write_tokens ?? 0;
   if (
     [input, output, cached, written].some(
@@ -239,11 +244,11 @@ export class BudgetModel implements Model {
           AbortSignal.timeout(remaining),
           ...(request.signal ? [request.signal] : []),
         ]);
-        const routed = await this.providers.shared?.({ ...safe, signal });
+        const routed = await this.providers.shared?.({ ...safe, signal }, id);
         const response =
           routed?.response ??
           (await selected.model.getResponse({ ...safe, signal }));
-        const tokens = usage(response.rawUsage);
+        const tokens = usage(response.rawUsage, !!routed);
         await this.budgets.settle(
           id,
           tokens,
@@ -278,7 +283,14 @@ export class BudgetModel implements Model {
         });
         return { output, usage: new Usage(tokens) };
       } catch (e) {
-        if (callId) await this.budgets.unknown(callId);
+        if (callId) {
+          if (this.providers.shared && e instanceof UnbilledRejection)
+            await this.budgets.settle(callId, {
+              inputTokens: 0,
+              outputTokens: 0,
+            });
+          else await this.budgets.unknown(callId);
+        }
         if (this.providers.shared || provider !== "openai" || !retryable(e))
           throw e;
         await this.budgets.store.transaction(async (c) => {

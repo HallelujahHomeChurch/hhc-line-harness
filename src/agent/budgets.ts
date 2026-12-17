@@ -84,6 +84,24 @@ export interface ReserveInput {
   maxOutputTokens: number;
   price: Price;
 }
+function reservation(
+  input: Pick<ReserveInput, "inputTokens" | "maxOutputTokens" | "price">,
+) {
+  const reserve =
+    (cost(input.inputTokens, input.maxOutputTokens, {
+      ...input.price,
+      inputMicrosPerMillion: Math.max(
+        input.price.inputMicrosPerMillion,
+        input.price.cacheWriteMicrosPerMillion ?? 0,
+        input.price.cacheWriteLongMicrosPerMillion ?? 0,
+        input.price.cachedInputMicrosPerMillion ?? 0,
+      ),
+    }) *
+      120n +
+      99n) /
+    100n;
+  return reserve;
+}
 export class Budgets {
   readonly store: Store;
   constructor(store: Store) {
@@ -190,19 +208,7 @@ export class Budgets {
       input.model.length > 128
     )
       throw new Error("invalid_usage");
-    const reserve =
-      (cost(input.inputTokens, input.maxOutputTokens, {
-        ...input.price,
-        inputMicrosPerMillion: Math.max(
-          input.price.inputMicrosPerMillion,
-          input.price.cacheWriteMicrosPerMillion ?? 0,
-          input.price.cacheWriteLongMicrosPerMillion ?? 0,
-          input.price.cachedInputMicrosPerMillion ?? 0,
-        ),
-      }) *
-        120n +
-        99n) /
-      100n;
+    const reserve = reservation(input);
     return this.store.transaction(async (c) => {
       const run = await this.guard(c, input.runId);
       if (
@@ -309,13 +315,18 @@ export class Budgets {
           "UPDATE model_months SET reserved_micros=reserved_micros-$1 WHERE provider='openai' AND month=$2",
           [call.reserved_micros, call.month],
         );
+        call.reserved_micros = reservation({
+          price: secondary.price,
+          inputTokens: call.input_limit,
+          maxOutputTokens: call.output_limit,
+        }).toString();
         await c.query(
           "INSERT INTO model_months(provider,month,reserved_micros) VALUES('azure',$1,$2) ON CONFLICT(provider,month) DO UPDATE SET reserved_micros=model_months.reserved_micros+excluded.reserved_micros",
           [call.month, call.reserved_micros],
         );
         await c.query(
-          "UPDATE model_calls SET provider='azure', model=$2, price=$3 WHERE id=$1",
-          [id, secondary.model, secondary.price],
+          "UPDATE model_calls SET provider='azure', model=$2, price=$3,reserved_micros=$4 WHERE id=$1",
+          [id, secondary.model, secondary.price, call.reserved_micros],
         );
         call.provider = "azure";
         call.price = secondary.price;

@@ -253,3 +253,46 @@ test(
     );
   },
 );
+test(
+  "private calls correlate IDs, handle missing cache details and release only confirmed unbilled reservations",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const { UnbilledRejection } = await import("../src/agent/model.ts");
+    const never = model(async () => {
+      throw Error("second request");
+    });
+    const f = await fixture(t, never, never);
+    const m = f.make();
+    const calls: string[] = [];
+    m.providers.shared = async (_, id) => {
+      calls.push(id);
+      if (calls.length === 2) throw new UnbilledRejection();
+      return {
+        provider: "azure",
+        response: {
+          ...response(),
+          rawUsage: { input_tokens: 10, output_tokens: 5 },
+        },
+      };
+    };
+    await m.getResponse(request);
+    await assert.rejects(m.getResponse(request), UnbilledRejection);
+    const rows = (
+      await f.pool.query(
+        "SELECT id,actual_micros FROM model_calls ORDER BY actual_micros DESC",
+      )
+    ).rows;
+    assert.deepEqual(rows, [
+      { id: calls[0], actual_micros: "35" },
+      { id: calls[1], actual_micros: "0" },
+    ]);
+    assert.equal(
+      (
+        await f.pool.query(
+          "SELECT sum(reserved_micros) AS held FROM model_months",
+        )
+      ).rows[0].held,
+      "0",
+    );
+  },
+);

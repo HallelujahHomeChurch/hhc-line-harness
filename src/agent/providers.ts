@@ -7,7 +7,7 @@ import {
 } from "@azure/identity";
 import { z } from "zod";
 import type { Price } from "./budgets.ts";
-import type { ModelProviders } from "./model.ts";
+import { UnbilledRejection, type ModelProviders } from "./model.ts";
 import {
   createOpenAiTransport,
   readOpenAiProxyUrl,
@@ -155,6 +155,9 @@ function validatePrivate(c: SharedConfig) {
   if (
     u.protocol !== "https:" ||
     u.origin !== c.shared.origin ||
+    !/^hhc-ai-api\.internal(?:\.[a-z0-9-]+\.[a-z0-9-]+\.azurecontainerapps\.io)?$/.test(
+      u.host,
+    ) ||
     !/^[a-zA-Z0-9_.~-]{32,256}$/.test(c.shared.token) ||
     ![c.openaiModel, c.azureDeployment].every((m) =>
       /^[a-zA-Z0-9_.-]{1,128}$/.test(m),
@@ -170,7 +173,11 @@ function sharedProviders(
   validatePrivate(c);
   const endpoint = c.shared.origin + "/priv/v1/line";
   // Per-call metadata stays local to the request, including concurrent group turns.
-  function model(onResult: (provider: "openai" | "azure") => void) {
+  function model(
+    onResult: (provider: "openai" | "azure") => void,
+    requestId?: string,
+    onRejected?: () => void,
+  ) {
     const client = new OpenAI({
       baseURL: endpoint,
       apiKey: "private-service",
@@ -192,9 +199,11 @@ function sharedProviders(
           headers: {
             "content-type": "application/json",
             authorization: "Bearer " + c.shared.token,
-            "x-request-id": randomUUID(),
+            "x-request-id": requestId ?? randomUUID(),
           },
         });
+        if (!response.ok && response.headers.get("x-ai-outcome") === "unbilled")
+          onRejected?.();
         if (response.ok) {
           const selected = response.headers.get("x-ai-provider");
           if (
@@ -215,11 +224,23 @@ function sharedProviders(
     close: async () => {},
     openai: { model: adapter, name: c.openaiModel, price: c.openaiPrice },
     azure: { model: adapter, name: c.azureDeployment, price: c.azurePrice },
-    shared: async (request) => {
+    shared: async (request, id) => {
+      let unbilled = false;
       let provider: "openai" | "azure" | undefined;
-      const response = await model((selected) => {
-        provider = selected;
-      }).getResponse(request);
+      const response = await model(
+        (selected) => {
+          provider = selected;
+        },
+        id,
+        () => {
+          unbilled = true;
+        },
+      )
+        .getResponse(request)
+        .catch((err: unknown) => {
+          if (unbilled) throw new UnbilledRejection("private_request_rejected");
+          throw err;
+        });
       if (!provider) throw Error("unknown_private_route");
       return { response, provider };
     },

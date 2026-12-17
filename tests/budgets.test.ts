@@ -356,14 +356,20 @@ test(
     });
     const usage = { inputTokens: 10, outputTokens: 10 };
     for (let i = 0; i < 2; i++)
-      await f.budgets.settle(id, usage, { model: "secondary", price });
+      await f.budgets.settle(id, usage, {
+        model: "secondary",
+        price: {
+          inputMicrosPerMillion: 100000000,
+          outputMicrosPerMillion: 500000000,
+        },
+      });
     const rows = (
       await f.pool.query(
         "select provider,charged_micros,reserved_micros from model_months order by provider",
       )
     ).rows;
     assert.deepEqual(rows, [
-      { provider: "azure", charged_micros: "60", reserved_micros: "0" },
+      { provider: "azure", charged_micros: "6000", reserved_micros: "0" },
       { provider: "openai", charged_micros: "0", reserved_micros: "0" },
     ]);
   },
