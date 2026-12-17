@@ -295,7 +295,6 @@ test(
   { skip: !databaseEnabled },
   async (t) => {
     let f: Awaited<ReturnType<typeof fixture>>,
-      id: string,
       checked = false,
       resumed = false;
     f = await fixture(t, async (_inputs, _signal, admission) => {
