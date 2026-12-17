@@ -160,3 +160,60 @@ test("private chat preserves an independent embedding proxy when configured", as
   assert.ok(!("openaiKey" in loadAgentConfig(env)!));
   assert.equal(loadEmbeddingConfig(env)?.openaiProxyUrl, env.OPENAI_PROXY_URL);
 });
+test("only an unbilled challenge can resume the identical request after authorization", async () => {
+  assert.throws(() =>
+    loadAgentConfig({ ...privateEnv, OPENAI_MODEL: "-invalid" }),
+  );
+  for (const allowed of [true, false]) {
+    let attempts = 0,
+      checks = 0,
+      body: unknown;
+    const p = createModelProviders(
+      loadAgentConfig(privateEnv)!,
+      async (_, init) => {
+        attempts++;
+        const h = new Headers(init?.headers);
+        assert.equal(h.get("x-request-id"), "fixture");
+        if (attempts === 1) body = init?.body;
+        else {
+          assert.equal(h.get("x-ai-continue"), "azure");
+          assert.equal(checks, 1);
+          assert.equal(body, init?.body);
+        }
+        return Response.json(
+          { error: { message: "quota" } },
+          {
+            status: 409,
+            headers: { "x-ai-outcome": "unbilled", "x-ai-continue": "azure" },
+          },
+        );
+      },
+    );
+    const runner = new Runner({
+      tracingDisabled: true,
+      modelSettings: { store: false, retry: { maxRetries: 0 } },
+    });
+    const agent = new Agent({
+      name: "fixture",
+      model: {
+        getResponse: async (request) =>
+          (
+            await p.shared!(request, "fixture", async () => {
+              checks++;
+              if (!allowed) throw Error("revoked");
+            })
+          ).response,
+        async *getStreamedResponse(): AsyncGenerator<never> {
+          throw Error("streaming");
+        },
+      },
+    });
+    await assert.rejects(
+      runner.run(agent, "synthetic"),
+      /private_request_rejected/,
+    );
+    assert.equal(attempts, allowed ? 2 : 1);
+    assert.equal(checks, 1);
+    await p.close();
+  }
+});

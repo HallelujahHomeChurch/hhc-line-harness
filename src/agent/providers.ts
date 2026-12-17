@@ -160,7 +160,7 @@ function validatePrivate(c: SharedConfig) {
     ) ||
     !/^[a-zA-Z0-9_.~-]{32,256}$/.test(c.shared.token) ||
     ![c.openaiModel, c.azureDeployment].every((m) =>
-      /^[a-zA-Z0-9_.-]{1,128}$/.test(m),
+      /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(m),
     )
   )
     throw Error("invalid_agent_config");
@@ -177,6 +177,7 @@ function sharedProviders(
     onResult: (provider: "openai" | "azure") => void,
     requestId?: string,
     onRejected?: () => void,
+    beforeAzure?: () => Promise<void>,
   ) {
     const client = new OpenAI({
       baseURL: endpoint,
@@ -191,25 +192,48 @@ function sharedProviders(
           typeof init.body !== "string"
         )
           throw Error("invalid_private_request");
-        const response = await fetcher(endpoint + "/responses", {
-          method: "POST",
-          redirect: "error",
-          signal: init.signal,
-          body: init.body,
-          headers: {
-            "content-type": "application/json",
-            authorization: "Bearer " + c.shared.token,
-            "x-request-id": requestId ?? randomUUID(),
-            "x-ai-expected-openai": c.openaiModel,
-            "x-ai-expected-azure": c.azureDeployment,
-          },
-        });
+        const id = requestId ?? randomUUID();
+        const send = (resume = false) =>
+          fetcher(endpoint + "/responses", {
+            method: "POST",
+            redirect: "error",
+            signal: init.signal,
+            body: init.body,
+            headers: {
+              "content-type": "application/json",
+              authorization: "Bearer " + c.shared.token,
+              "x-request-id": id,
+              ...(resume ? { "x-ai-continue": "azure" } : {}),
+              "x-ai-expected-openai": c.openaiModel,
+              "x-ai-expected-azure": c.azureDeployment,
+            },
+          });
+        let response = await send();
+        let resumed = false;
+        if (
+          response.status === 409 &&
+          response.headers.get("x-ai-continue") === "azure" &&
+          response.headers.get("x-ai-outcome") === "unbilled" &&
+          beforeAzure
+        ) {
+          try {
+            await response.body?.cancel();
+            init.signal?.throwIfAborted();
+            await beforeAzure();
+            init.signal?.throwIfAborted();
+          } catch {
+            onRejected?.();
+            throw Error("continuation_rejected");
+          }
+          resumed = true;
+          response = await send(true);
+        }
         if (!response.ok && response.headers.get("x-ai-outcome") === "unbilled")
           onRejected?.();
         if (response.ok) {
           const selected = response.headers.get("x-ai-provider");
           if (
-            (selected !== "openai" && selected !== "azure") ||
+            selected !== (resumed ? "azure" : "openai") ||
             response.headers.get("x-ai-model") !==
               (selected === "azure" ? c.azureDeployment : c.openaiModel)
           )
@@ -226,7 +250,7 @@ function sharedProviders(
     close: async () => {},
     openai: { model: adapter, name: c.openaiModel, price: c.openaiPrice },
     azure: { model: adapter, name: c.azureDeployment, price: c.azurePrice },
-    shared: async (request, id) => {
+    shared: async (request, id, beforeAzure) => {
       let unbilled = false;
       let provider: "openai" | "azure" | undefined;
       const response = await model(
@@ -237,6 +261,7 @@ function sharedProviders(
         () => {
           unbilled = true;
         },
+        beforeAzure,
       )
         .getResponse(request)
         .catch((err: unknown) => {

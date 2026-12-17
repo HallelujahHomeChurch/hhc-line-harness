@@ -25,6 +25,7 @@ export type ModelProviders = Record<Provider, ProviderModel> & {
   shared?: (
     request: ModelRequest,
     requestId: string,
+    beforeAzure: () => Promise<void>,
   ) => Promise<{ response: ModelResponse; provider: Provider }>;
 };
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -108,8 +109,10 @@ function usage(
     throw new Error("model_usage_unknown");
   const retention = details?.cache_write_tokens_details as
     Record<string, unknown> | undefined;
-  const short = retention?.ttl_30m_tokens ?? (written === 0 ? 0 : undefined);
-  const long = retention?.ttl_12h_tokens ?? (written === 0 ? 0 : undefined);
+  const short =
+    retention?.ttl_30m_tokens ?? (shared || written === 0 ? 0 : undefined);
+  const long =
+    retention?.ttl_12h_tokens ?? (shared || written === 0 ? 0 : undefined);
   if (
     [short, long].some(
       (n) => typeof n !== "number" || !Number.isSafeInteger(n) || n < 0,
@@ -244,7 +247,18 @@ export class BudgetModel implements Model {
           AbortSignal.timeout(remaining),
           ...(request.signal ? [request.signal] : []),
         ]);
-        const routed = await this.providers.shared?.({ ...safe, signal }, id);
+        const routed = await this.providers.shared?.(
+          { ...safe, signal },
+          id,
+          async () => {
+            await this.authorize();
+            const azure = this.providers.azure;
+            await this.budgets.continueAzure(this.runId, id, {
+              model: azure.name,
+              price: azure.price,
+            });
+          },
+        );
         const response =
           routed?.response ??
           (await selected.model.getResponse({ ...safe, signal }));

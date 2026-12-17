@@ -139,3 +139,5 @@ configuration for baseline verification on later releases.
 只在通過獨立驗收後才提供 `HHC_AI_URL`（無尾斜線的私有 HTTPS origin）及 `HHC_AI_LINE_TOKEN`（LINE 專屬服務憑證）。啟用時，群組 Agent 及預約解讀均透過 POST /priv/v1/line/responses，保留現有 AGENT_ENABLED、模型、Azure 部署名稱與費率快照。僅在沒有其他消費者時移除本地供應商金鑰與 Proxy。若同時啟用 OpenAI 向量，仍須保留其專用 OPENAI_API_KEY 和既有 OPENAI_PROXY_URL，不得將向量流量改成直連。私有對話不使用這組金鑰。任一私有設定不完整時拒絕啟動 Agent。兩者皆移除才回復舊模式，回復前須確認原設定可用。
 
 私有模式由 hhc-ai-api 共用額度並判斷是否轉 Azure。LINE 不因一般限流、網路或 5xx 另行重試。LINE 仍核對每次工具權限與本地預算，按私有服務的實際供應商結算。未知結果保留預留額，與共用帳本對帳時不可合計兩邊費用。
+
+LINE 只接受已確認 OpenAI 額度耗盡且未計費的續行通知。送 Azure 前重新確認授權、工作期限及每回合最多四次呼叫，將同一筆預留轉入 Azure。續行須於十秒內沿用相同請求識別與內容，僅能成功一次。補值後下一次新請求再從 OpenAI 開始。

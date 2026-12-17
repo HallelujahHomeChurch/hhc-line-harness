@@ -286,6 +286,61 @@ export class Budgets {
       [id],
     );
   }
+  // An explicit quota rejection uses no tokens. Move the hold before
+  // dispatch so an ambiguous Azure outcome remains reserved on Azure.
+  async continueAzure(
+    runId: string,
+    id: string,
+    secondary: { model: string; price: Price },
+  ) {
+    await this.store.transaction(async (c) => {
+      const run = await this.guard(c, runId);
+      if (run.calls >= RUN_LIMITS.calls) throw Error("run_budget_exhausted");
+      const call = (
+        await c.query(
+          "SELECT * FROM model_calls WHERE id=$1 AND run_id=$2 FOR UPDATE",
+          [id, runId],
+        )
+      ).rows[0];
+      if (
+        !call ||
+        call.state !== "started" ||
+        call.settlement_fenced ||
+        call.provider !== "openai"
+      )
+        throw Error("usage_conflict");
+      await c.query("UPDATE model_runs SET calls=calls+1 WHERE id=$1", [runId]);
+      await c.query(
+        "UPDATE model_months SET reserved_micros=reserved_micros-$1 WHERE provider='openai' AND month=$2",
+        [call.reserved_micros, call.month],
+      );
+      call.reserved_micros = reservation({
+        price: secondary.price,
+        inputTokens: call.input_limit,
+        maxOutputTokens: call.output_limit,
+      }).toString();
+      await c.query(
+        "INSERT INTO model_months(provider,month,reserved_micros) VALUES('azure',$1,$2) ON CONFLICT(provider,month) DO UPDATE SET reserved_micros=model_months.reserved_micros+excluded.reserved_micros",
+        [call.month, call.reserved_micros],
+      );
+      await c.query(
+        "UPDATE model_calls SET provider='azure', model=$2, price=$3,reserved_micros=$4 WHERE id=$1",
+        [id, secondary.model, secondary.price, call.reserved_micros],
+      );
+
+      const month = (
+        await c.query(
+          "SELECT charged_micros,reserved_micros FROM model_months WHERE provider='azure' AND month=$1",
+          [call.month],
+        )
+      ).rows[0];
+      if (
+        BigInt(month.charged_micros) + BigInt(month.reserved_micros) >
+        100_000_000n
+      )
+        await this.alert(c, "azure", call.month, "azure_threshold");
+    });
+  }
   async settle(
     id: string,
     usage: TokenUsage,
@@ -309,42 +364,13 @@ export class Budgets {
         await c.query("SELECT * FROM model_calls WHERE id=$1 FOR UPDATE", [id])
       ).rows[0];
       if (call.settlement_fenced) throw new Error("restored_model_call");
-      // The shared service can switch once, after an explicit quota rejection.
-      // Move the reservation and charge inside the existing settlement transaction.
       if (
         route &&
-        (call.state === "settled" || route.provider === call.provider) &&
         (call.provider !== route.provider ||
           call.model !== route.model ||
           !isDeepStrictEqual(call.price, route.price))
       )
         throw Error("usage_conflict");
-      if (
-        route?.provider === "azure" &&
-        call.state !== "settled" &&
-        call.provider === "openai"
-      ) {
-        const secondary = route;
-        await c.query(
-          "UPDATE model_months SET reserved_micros=reserved_micros-$1 WHERE provider='openai' AND month=$2",
-          [call.reserved_micros, call.month],
-        );
-        call.reserved_micros = reservation({
-          price: secondary.price,
-          inputTokens: call.input_limit,
-          maxOutputTokens: call.output_limit,
-        }).toString();
-        await c.query(
-          "INSERT INTO model_months(provider,month,reserved_micros) VALUES('azure',$1,$2) ON CONFLICT(provider,month) DO UPDATE SET reserved_micros=model_months.reserved_micros+excluded.reserved_micros",
-          [call.month, call.reserved_micros],
-        );
-        await c.query(
-          "UPDATE model_calls SET provider='azure', model=$2, price=$3,reserved_micros=$4 WHERE id=$1",
-          [id, secondary.model, secondary.price, call.reserved_micros],
-        );
-        call.provider = "azure";
-        call.price = secondary.price;
-      }
       const actual = cost(
         usage.inputTokens,
         usage.outputTokens,

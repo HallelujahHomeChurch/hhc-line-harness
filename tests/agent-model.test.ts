@@ -264,9 +264,10 @@ test(
     const f = await fixture(t, never, never);
     const m = f.make();
     const calls: string[] = [];
-    m.providers.shared = async (_, id) => {
+    m.providers.shared = async (_, id, beforeAzure) => {
       calls.push(id);
       if (calls.length === 2) throw new UnbilledRejection();
+      await beforeAzure();
       return {
         provider: "azure",
         response: {
@@ -296,3 +297,63 @@ test(
     );
   },
 );
+
+for (const previous of [0, 2, 3])
+  test(
+    "private continuation rechecks membership and call limit after " +
+      previous +
+      " calls",
+    { skip: !databaseEnabled },
+    async (t) => {
+      const never = model(async () => {
+        throw Error("direct");
+      });
+      const f = await fixture(t, never, never);
+      const m = f.make();
+      m.providers.shared = async () => ({
+        response: response(),
+        provider: "openai",
+      });
+      for (let i = 0; i < previous; i++) await m.getResponse(request);
+      let checks = 0,
+        sent = false;
+      const guarded = new BudgetModel(
+        m.budgets,
+        m.runId,
+        m.providers,
+        async () => {
+          if (++checks === 3 && previous === 0) throw Error("revoked");
+        },
+      );
+      guarded.ordinal = previous;
+      m.providers.shared = async (_, __, beforeAzure) => {
+        await beforeAzure();
+        sent = true;
+        return {
+          provider: "azure",
+          response: {
+            ...response(),
+            rawUsage: {
+              input_tokens: 10,
+              output_tokens: 5,
+              input_tokens_details: {
+                cache_write_tokens: 3,
+                cache_write_tokens_details: { ttl_30m_tokens: 3 },
+              },
+            },
+          },
+        };
+      };
+      if (previous === 2) await guarded.getResponse(request);
+      else
+        await assert.rejects(
+          guarded.getResponse(request),
+          previous === 0 ? /revoked/ : /run_budget_exhausted/,
+        );
+      assert.equal(sent, previous === 2);
+      assert.equal(
+        (await f.pool.query("select calls from model_runs")).rows[0].calls,
+        previous === 0 ? 1 : 4,
+      );
+    },
+  );

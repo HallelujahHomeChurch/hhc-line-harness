@@ -344,9 +344,10 @@ test(
   async (t) => {
     const f = await fixture(t),
       id = randomUUID();
+    const runId = await f.run();
     await f.budgets.reserve({
       id,
-      runId: await f.run(),
+      runId,
       provider: "openai",
       model: "fixture",
       purpose: "answer",
@@ -354,6 +355,16 @@ test(
       maxOutputTokens: 100,
       price,
     });
+    const transfer = () =>
+      f.budgets.continueAzure(runId, id, {
+        model: "secondary",
+        price: {
+          inputMicrosPerMillion: 100000000,
+          outputMicrosPerMillion: 500000000,
+        },
+      });
+    await transfer();
+    await assert.rejects(transfer(), /usage_conflict/);
     const usage = { inputTokens: 10, outputTokens: 10 };
     for (let i = 0; i < 2; i++)
       await f.budgets.settle(id, usage, {
