@@ -322,7 +322,7 @@ for (const previous of [0, 2, 3])
         m.runId,
         m.providers,
         async () => {
-          if (++checks === 3 && previous === 0) throw Error("revoked");
+          if (++checks === 4 && previous === 0) throw Error("revoked");
         },
       );
       guarded.ordinal = previous;
@@ -355,5 +355,46 @@ for (const previous of [0, 2, 3])
         (await f.pool.query("select calls from model_runs")).rows[0].calls,
         previous === 0 ? 1 : 4,
       );
+    },
+  );
+
+for (const phase of ["initial", "continuation"])
+  test(
+    "admission expires during " + phase + " budget lock",
+    { skip: !databaseEnabled },
+    async (t) => {
+      const never = model(async () => {
+        throw Error("direct");
+      });
+      const f = await fixture(t, never, never);
+      const m = f.make();
+      let revoked = false,
+        sent = false;
+      const guarded = new BudgetModel(
+        m.budgets,
+        m.runId,
+        m.providers,
+        async () => {
+          if (revoked) throw Error("revoked");
+        },
+      );
+      const reserve = m.budgets.reserve.bind(m.budgets);
+      m.budgets.reserve = async (...args) => {
+        const result = await reserve(...args);
+        revoked = phase === "initial";
+        return result;
+      };
+      const transfer = m.budgets.continueAzure.bind(m.budgets);
+      m.budgets.continueAzure = async (...args) => {
+        await transfer(...args);
+        revoked = true;
+      };
+      m.providers.shared = async (_, __, beforeAzure) => {
+        if (phase === "continuation") await beforeAzure();
+        sent = true;
+        throw Error("unexpected dispatch");
+      };
+      await assert.rejects(guarded.getResponse(request));
+      assert.equal(sent, false);
     },
   );

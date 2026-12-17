@@ -424,7 +424,7 @@ export class EmbeddingIndex {
       if (!version || version.state === "retired") return;
       const source = (
         await c.query<Document>(
-          `WITH current_sources AS (${eligible}) SELECT s.* FROM current_sources s LEFT JOIN embedding_documents d ON d.source_id=s.source_id AND d.version=$3 WHERE d.source_id IS NULL OR d.source_revision<>s.source_revision OR d.description_revision<>s.description_revision OR d.text_hash<>s.text_hash OR d.runtime_generation<>s.runtime_generation OR (d.state='queued' AND d.available_at<=$2) OR (d.state='processing' AND d.lease_until<=$2 AND isfinite(d.available_at)) ORDER BY s.source_id LIMIT 1`,
+          `WITH current_sources AS (${eligible}) SELECT s.* FROM current_sources s LEFT JOIN embedding_documents d ON d.source_id=s.source_id AND d.version=$3 WHERE d.source_id IS NULL OR ((isfinite(d.available_at) OR d.text_hash<>s.text_hash) AND (d.source_revision<>s.source_revision OR d.description_revision<>s.description_revision OR d.text_hash<>s.text_hash OR d.runtime_generation<>s.runtime_generation OR (d.state='queued' AND d.available_at<=$2) OR (d.state='processing' AND d.lease_until<=$2 AND isfinite(d.available_at)))) ORDER BY s.source_id LIMIT 1`,
           [this.store.channelId, this.store.now(), this.provider.version],
         )
       ).rows[0];

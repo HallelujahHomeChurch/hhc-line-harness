@@ -451,7 +451,11 @@ export class Recovery {
       );
       await c.query("DELETE FROM model_steps");
       await c.query("DELETE FROM agent_tools");
-      await c.query("DELETE FROM embedding_documents");
+      // Preserve unresolved charge fences even when rebuilding all vectors.
+      await c.query("DELETE FROM source_vectors");
+      await c.query(
+        "DELETE FROM embedding_documents WHERE isfinite(available_at)",
+      );
       await c.query(
         "UPDATE jobs SET state='cancelled',fence=fence+1,lease_until=NULL WHERE kind NOT IN ('cleanup','unpublish') AND state NOT IN ('completed','failed')",
       );

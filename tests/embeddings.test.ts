@@ -411,6 +411,10 @@ test(
       "UPDATE embedding_documents SET state='processing',lease_until=now()-interval '1 hour'",
     );
     assert.equal(await f.index.processOne(), false);
+    await f.pool.query(
+      "UPDATE runtime_state SET generation=generation+1;UPDATE source_indexes SET runtime_generation=runtime_generation+1",
+    );
+    assert.equal(await f.index.processOne(), false);
     assert.equal(f.calls(), 1);
   },
 );

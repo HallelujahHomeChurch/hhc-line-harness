@@ -224,6 +224,7 @@ export class BudgetModel implements Model {
     let provider: Provider = this.providers.shared ? "openai" : state.provider;
     for (;;) {
       let callId: string | undefined;
+      let sent = false;
       try {
         await this.authorize();
         const selected = this.providers[provider];
@@ -240,6 +241,7 @@ export class BudgetModel implements Model {
           price: selected.price,
         });
         callId = id;
+        await this.authorize();
         const remaining =
           state.deadline.getTime() - this.budgets.store.now().getTime();
         if (remaining <= 0) throw new Error("run_fenced");
@@ -247,6 +249,8 @@ export class BudgetModel implements Model {
           AbortSignal.timeout(remaining),
           ...(request.signal ? [request.signal] : []),
         ]);
+        signal.throwIfAborted();
+        sent = true;
         const routed = await this.providers.shared?.(
           { ...safe, signal },
           id,
@@ -257,6 +261,7 @@ export class BudgetModel implements Model {
               model: azure.name,
               price: azure.price,
             });
+            await this.authorize();
           },
         );
         const response =
@@ -299,14 +304,22 @@ export class BudgetModel implements Model {
         return { output, usage: new Usage(tokens) };
       } catch (e) {
         if (callId) {
-          if (this.providers.shared && e instanceof UnbilledRejection)
+          if (
+            !sent ||
+            (this.providers.shared && e instanceof UnbilledRejection)
+          )
             await this.budgets.settle(callId, {
               inputTokens: 0,
               outputTokens: 0,
             });
           else await this.budgets.unknown(callId);
         }
-        if (this.providers.shared || provider !== "openai" || !retryable(e))
+        if (
+          !sent ||
+          this.providers.shared ||
+          provider !== "openai" ||
+          !retryable(e)
+        )
           throw e;
         await this.budgets.store.transaction(async (c) => {
           await this.budgets.guard(c, this.runId);
