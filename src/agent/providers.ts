@@ -200,6 +200,8 @@ function sharedProviders(
             "content-type": "application/json",
             authorization: "Bearer " + c.shared.token,
             "x-request-id": requestId ?? randomUUID(),
+            "x-ai-expected-openai": c.openaiModel,
+            "x-ai-expected-azure": c.azureDeployment,
           },
         });
         if (!response.ok && response.headers.get("x-ai-outcome") === "unbilled")

@@ -109,6 +109,14 @@ test("private agent uses a single authenticated, non-retrying request and no pro
       );
       assert.equal(headers.get("api-key"), null);
       assert.ok(headers.get("x-request-id"));
+      assert.equal(
+        headers.get("x-ai-expected-openai"),
+        privateEnv.OPENAI_MODEL,
+      );
+      assert.equal(
+        headers.get("x-ai-expected-azure"),
+        privateEnv.AZURE_OPENAI_DEPLOYMENT,
+      );
       assert.equal(init?.redirect, "error");
       assert.equal(JSON.parse(String(init?.body)).store, false);
       return Response.json(
@@ -133,4 +141,22 @@ test("private agent uses a single authenticated, non-retrying request and no pro
   );
   assert.equal(attempts, 1);
   await p.close();
+});
+test("private chat preserves an independent embedding proxy when configured", async () => {
+  const { loadEmbeddingConfig } =
+    await import("../src/providers/embeddings.ts");
+  const env = {
+    ...privateEnv,
+    EMBEDDING_ENABLED: "true",
+    EMBEDDING_PROVIDER: "openai",
+    EMBEDDING_MODEL: "fixture",
+    EMBEDDING_RESPONSE_MODEL: "fixture",
+    EMBEDDING_VERSION: "fixture-v1",
+    EMBEDDING_DIMENSIONS: "3",
+    EMBEDDING_INPUT_MICROS_PER_MILLION: "20",
+    OPENAI_API_KEY: "synthetic",
+    OPENAI_PROXY_URL: "https://fixture.invalid",
+  };
+  assert.ok(!("openaiKey" in loadAgentConfig(env)!));
+  assert.equal(loadEmbeddingConfig(env)?.openaiProxyUrl, env.OPENAI_PROXY_URL);
 });

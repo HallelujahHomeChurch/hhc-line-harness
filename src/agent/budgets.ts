@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { PoolClient } from "pg";
 import type { Store } from "../persistence/store.ts";
 export type Provider = "openai" | "azure";
@@ -288,7 +289,7 @@ export class Budgets {
   async settle(
     id: string,
     usage: TokenUsage,
-    secondary?: { model: string; price: Price },
+    route?: { provider: Provider; model: string; price: Price },
   ) {
     integer(usage.inputTokens);
     integer(usage.outputTokens);
@@ -310,7 +311,20 @@ export class Budgets {
       if (call.settlement_fenced) throw new Error("restored_model_call");
       // The shared service can switch once, after an explicit quota rejection.
       // Move the reservation and charge inside the existing settlement transaction.
-      if (secondary && call.state !== "settled" && call.provider === "openai") {
+      if (
+        route &&
+        (call.state === "settled" || route.provider === call.provider) &&
+        (call.provider !== route.provider ||
+          call.model !== route.model ||
+          !isDeepStrictEqual(call.price, route.price))
+      )
+        throw Error("usage_conflict");
+      if (
+        route?.provider === "azure" &&
+        call.state !== "settled" &&
+        call.provider === "openai"
+      ) {
+        const secondary = route;
         await c.query(
           "UPDATE model_months SET reserved_micros=reserved_micros-$1 WHERE provider='openai' AND month=$2",
           [call.reserved_micros, call.month],

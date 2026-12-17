@@ -357,12 +357,21 @@ test(
     const usage = { inputTokens: 10, outputTokens: 10 };
     for (let i = 0; i < 2; i++)
       await f.budgets.settle(id, usage, {
+        provider: "azure",
         model: "secondary",
         price: {
           inputMicrosPerMillion: 100000000,
           outputMicrosPerMillion: 500000000,
         },
       });
+    await assert.rejects(
+      f.budgets.settle(id, usage, {
+        provider: "openai",
+        model: "fixture",
+        price,
+      }),
+      /usage_conflict/,
+    );
     const rows = (
       await f.pool.query(
         "select provider,charged_micros,reserved_micros from model_months order by provider",
@@ -372,5 +381,40 @@ test(
       { provider: "azure", charged_micros: "6000", reserved_micros: "0" },
       { provider: "openai", charged_micros: "0", reserved_micros: "0" },
     ]);
+  },
+);
+test(
+  "identical concurrent private settlements agree and conflicting routes are rejected",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t),
+      id = randomUUID();
+    await f.budgets.reserve({
+      id,
+      runId: await f.run(),
+      provider: "openai",
+      model: "fixture",
+      purpose: "answer",
+      inputTokens: 100,
+      maxOutputTokens: 100,
+      price,
+    });
+    const u = { inputTokens: 10, outputTokens: 10 },
+      route = { provider: "openai" as const, model: "fixture", price };
+    await Promise.all([
+      f.budgets.settle(id, u, route),
+      f.budgets.settle(id, u, route),
+    ]);
+    await assert.rejects(
+      f.budgets.settle(id, u, { ...route, provider: "azure" }),
+      /usage_conflict/,
+    );
+    await assert.rejects(
+      f.budgets.settle(id, u, {
+        ...route,
+        price: { ...price, outputMicrosPerMillion: 1 },
+      }),
+      /usage_conflict/,
+    );
   },
 );

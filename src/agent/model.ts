@@ -252,10 +252,11 @@ export class BudgetModel implements Model {
         await this.budgets.settle(
           id,
           tokens,
-          routed?.provider === "azure"
+          routed
             ? {
-                model: this.providers.azure.name,
-                price: this.providers.azure.price,
+                provider: routed.provider,
+                model: this.providers[routed.provider].name,
+                price: this.providers[routed.provider].price,
               }
             : undefined,
         );
