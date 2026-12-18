@@ -160,6 +160,10 @@ def render(stage, image, secrets, serving=None):
             tariff = json.dumps({'inputMicrosPerMillion': 1000000, 'outputMicrosPerMillion': 5000000,
                 'cachedInputMicrosPerMillion': 50000, 'cacheWriteMicrosPerMillion': 1250000,
                 'cacheWriteLongMicrosPerMillion': 2500000}, separators=(',', ':'))
+            if shared:
+                tariff = json.dumps({'inputMicrosPerMillion': 2000000, 'outputMicrosPerMillion': 7500000,
+                    'cachedInputMicrosPerMillion': 100000, 'cacheWriteMicrosPerMillion': 2500000,
+                    'cacheWriteLongMicrosPerMillion': 5000000}, separators=(',', ':'))
             values.update({'AGENT_ENABLED': 'true', 'OPENAI_MODEL': 'gpt-6.1-terra',
                 'AZURE_OPENAI_DEPLOYMENT': 'hhc-bulletin-ai',
                 'OPENAI_TARIFF_JSON': tariff, 'AZURE_OPENAI_TARIFF_JSON': tariff})
@@ -511,6 +515,67 @@ def check_schema_preview(preview, image):
 
 
 
+def check_pause_preview(preview):
+    check_preview(preview, "embedding")
+    target = resource_id("embedding").lower()
+    change = next(c for c in preview["changes"] if c["resourceId"].lower() == target)
+    before = json.loads(json.dumps(change.get("before")))
+    if change["changeType"] != "Modify" or not before or not change.get("after"):
+        raise ValueError("missing schedule transition evidence")
+    config = before["properties"]["configuration"]
+    if (before["properties"]["template"]["containers"][0]["image"] != APPLICATION_BASE_IMAGE
+            or config["triggerType"] != "Schedule" or config.get("manualTriggerConfig")
+            or config.pop("scheduleTriggerConfig") != {"cronExpression":"*/15 * * * *","parallelism":1,"replicaCompletionCount":1}):
+        raise ValueError("unexpected incumbent schedule")
+    config.update(triggerType="Manual", manualTriggerConfig={"parallelism":1,"replicaCompletionCount":1})
+    if before != change["after"]:
+        raise ValueError("preview exceeds trigger-only change")
+
+
+def pause_embedding(image, secrets, serving):
+    # Only the pinned application-only migration can start the transition.
+    name = "hhc-line-harness-embedding"
+    job = ("containerapp","job","show","-g",GROUP,"-n",name)
+    live = az(*job)
+    if live["id"].lower() != resource_id("embedding").lower():
+        raise ValueError("unexpected embedding job")
+    current = live["properties"]["template"]["containers"][0]["image"]
+    if current == image:
+        verify(live, render("embedding", image, secrets, serving)["resources"][0])
+        return  # already finished on a previous attempt
+    if current != APPLICATION_BASE_IMAGE:
+        raise ValueError("unapproved embedding job image")
+    old = writer_bindings(current, image, secrets, APPLICATION_BASE_IMAGE)
+    manifest = render("embedding", current, old, serving)
+    expected = manifest["resources"][0]
+    if live["properties"]["configuration"]["triggerType"] == "Schedule":
+        scheduled = json.loads(json.dumps(expected))
+        cfg = scheduled["properties"]["configuration"]
+        cfg.pop("manualTriggerConfig")
+        cfg.update(triggerType="Schedule",scheduleTriggerConfig={"cronExpression":"*/15 * * * *","parallelism":1,"replicaCompletionCount":1})
+        verify(live, scheduled)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pause.json"
+            path.write_text(json.dumps(manifest))
+            preview = az("deployment","group","what-if","-g",GROUP,"--template-file",str(path),
+                         "--result-format","FullResourcePayloads","--no-pretty-print")
+            check_pause_preview(preview)
+            verify(az(*job), scheduled)
+            az("deployment","group","create","-g",GROUP,"-n","harness-ai-pause",
+               "--mode","Incremental","--template-file",str(path))
+    paused = az(*job)
+    verify(paused, expected)
+    if paused["properties"]["configuration"].get("scheduleTriggerConfig"):
+        raise ValueError("embedding schedule still present")
+    for attempt in range(46):
+        runs = az("containerapp","job","execution","list","-g",GROUP,"-n",name)
+        if isinstance(runs,list) and all(x["properties"]["status"] in ("Succeeded","Stopped","Failed") for x in runs):
+            return
+        if attempt < 45:
+            time.sleep(15)
+    raise ValueError("embedding drain timed out")
+
+
 def await_api_drain(ready):
     # Readiness can precede retirement of the previous API. This is a wait,
     # never a substitute for the worker step's independent writer checks.
@@ -552,6 +617,8 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
     manifest = render(stage, image, secrets, serving)
     if application_only and stage == 'migrate':
         verify_schema_job(image, secrets, serving)
+        if os.environ.get("AI_BASE_BINDINGS"):
+            pause_embedding(image, secrets, serving)
     if online:
         retry = os.environ.get('GITHUB_RUN_ATTEMPT', '')
         recover = application_only and stage in ('api','migrate') and retry.isdecimal() and int(retry) > 1

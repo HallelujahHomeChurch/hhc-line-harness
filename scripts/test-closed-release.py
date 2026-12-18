@@ -16,6 +16,23 @@ SECRETS = {k: 'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-' + 
 ROOT = '/subscriptions/3765a72c-2c30-492c-8b88-7a26522903f8/resourceGroups/hhc-line-harness/providers/Microsoft.App/'
 
 class ReleaseTest(unittest.TestCase):
+    def test_pause_scope(self):
+        props = {"template":{"containers":[{"image":release.APPLICATION_BASE_IMAGE}]}}
+        count = {"parallelism":1,"replicaCompletionCount":1}
+        change = {"resourceId":release.resource_id("embedding"),"changeType":"Modify",
+                  "before":{"properties":dict(props, configuration={"triggerType":"Schedule",
+                        "scheduleTriggerConfig":dict(count,cronExpression="*/15 * * * *")})},
+                  "after":{"properties":dict(props, configuration={"triggerType":"Manual","manualTriggerConfig":count})}}
+        preview = {"status":"Succeeded","changes":[change]}
+        release.check_pause_preview(preview)
+        for key,value in [("identity",{}),("properties",{}),("name","other")]:
+            changed = dict(change,after=dict(change["after"], **{key:value}))
+            with self.assertRaises(ValueError):
+                release.check_pause_preview(dict(preview,changes=[changed]))
+        for kind in ["Create","NoChange","Delete"]:
+            with self.assertRaises(ValueError):
+                release.check_pause_preview(dict(preview,changes=[dict(change,changeType=kind)]))
+
     def test_waits_for_single_active_api_and_previous_drain(self):
         ready = {"name":"new","properties":{"active":True,"replicas":1}}
         old = {"name":"old","properties":{"active":True,"replicas":1}}
@@ -496,6 +513,12 @@ class ReleaseTest(unittest.TestCase):
             self.assertFalse(set(env) & {"OPENAI_API_KEY","OPENAI_PROXY_URL","AZURE_OPENAI_ENDPOINT"})
             self.assertEqual(len(app["identity"]["userAssignedIdentities"]),1+len(slots))
             self.assertEqual({k for k in env if k.startswith("HHC_AI_") and k.endswith("_TOKEN")},{"HHC_AI_"+k.upper()+"_TOKEN" for k in slots})
+            if stage == "api":
+                for vendor in ("OPENAI","AZURE_OPENAI"):
+                    self.assertEqual(json.loads(env[vendor+"_TARIFF_JSON"]["value"]), {
+                        "inputMicrosPerMillion":2000000,"outputMicrosPerMillion":7500000,
+                        "cachedInputMicrosPerMillion":100000,"cacheWriteMicrosPerMillion":2500000,
+                        "cacheWriteLongMicrosPerMillion":5000000})
             if slots:
                 self.assertEqual(env["EMBEDDING_VERSION"]["value"],"shared-text-embedding-3-small-v1")
                 self.assertTrue(env["HHC_AI_URL"]["value"].startswith("https://hhc-ai-api.internal."))
