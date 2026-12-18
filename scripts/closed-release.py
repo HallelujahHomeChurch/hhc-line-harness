@@ -425,7 +425,7 @@ def verify_failed_candidate(actual, revisions, image, secrets, serving):
         raise ValueError('incomplete failed candidate evidence')
 
 
-def verify_serving_writers(image, secrets, serving, base_image, recover=False):
+def verify_serving_writers(image, secrets, serving, base_image, recover=False, *, pause=False):
     if not serving:
         raise ValueError('missing serving admission settings')
     require_vehicle_scope(serving, base_image == APPLICATION_BASE_IMAGE and image != base_image)
@@ -442,6 +442,8 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
         verify_writer_env(template, expected['properties']['template'], stage if execution else None)
         return containers[0]['image']
     for stage in ['api','worker','embedding']:
+        if pause and stage == 'embedding':
+            pause_embedding(image, secrets, serving)
         name = 'hhc-line-harness-' + stage
         command = ['containerapp'] + ([] if stage == 'api' else ['job'])
         actual = az(*command, 'show', '-g', GROUP, '-n', name)
@@ -617,13 +619,17 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
     manifest = render(stage, image, secrets, serving)
     if application_only and stage == 'migrate':
         verify_schema_job(image, secrets, serving)
-        if os.environ.get("AI_BASE_BINDINGS"):
-            pause_embedding(image, secrets, serving)
     if online:
         retry = os.environ.get('GITHUB_RUN_ATTEMPT', '')
         recover = application_only and stage in ('api','migrate') and retry.isdecimal() and int(retry) > 1
         check_writers = check_writers_after_cutover if application_only and stage == 'worker' else verify_serving_writers
-        stranded = check_writers(image, secrets, serving, APPLICATION_BASE_IMAGE if application_only else BOOKING_BASE_IMAGE, recover)
+        if application_only and stage == 'migrate' and os.environ.get("AI_BASE_BINDINGS"):
+            # Check every new reference before modifying the incumbent schedule.
+            for target in ("api","worker","embedding"):
+                render(target, image, secrets, serving)
+            stranded = verify_serving_writers(image, secrets, serving, APPLICATION_BASE_IMAGE, recover, pause=True)
+        else:
+            stranded = check_writers(image, secrets, serving, APPLICATION_BASE_IMAGE if application_only else BOOKING_BASE_IMAGE, recover)
         if stranded and stage == 'api':
             run = os.environ.get('GITHUB_RUN_ID','')
             if not re.fullmatch('[0-9]{1,16}', run) or not re.fullmatch('[0-9]{1,4}', retry):

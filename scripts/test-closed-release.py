@@ -471,6 +471,11 @@ class ReleaseTest(unittest.TestCase):
                 return release.render("api", image, common|pair, settings)["resources"][0]
             with patch.dict(release.os.environ,AI_BASE_BINDINGS=json.dumps({"image":base,"slots":old})):
                 scheduled = dict(settings,EMBEDDING_CLIENT_ID="11111111-1111-4111-8111-111111111111")
+                invalid = common | new | {next(iter(new)):"invalid"}
+                with patch.object(release, "az", return_value={"id":release.SUBSCRIPTION}), patch.object(release,"verify_schema_job"), patch.object(release,"pause_embedding") as pause:
+                    with self.assertRaisesRegex(ValueError,"expected exact versioned"):
+                        release.deploy("migrate",IMAGE,invalid,scheduled,application_only=True)
+                    pause.assert_not_called()
                 for digest,pair,trigger in [(base,old,"Manual"),(IMAGE,new,"Schedule")]:
                     job = release.render("embedding",digest,common|pair,scheduled)["resources"][0]
                     cfg = job["properties"]["configuration"]
