@@ -463,19 +463,25 @@ export class EmbeddingIndex {
         current.description_revision !== source.description_revision
       )
         return;
+      // The previous owner can commit its dispatch hold, completion or backoff
+      // while we wait for the row. Recheck eligibility under the document lock.
       const old = (
-        await c.query<Document>(
-          "SELECT * FROM embedding_documents WHERE source_id=$1 AND version=$2 FOR UPDATE",
-          [source.source_id, this.provider.version],
+        await c.query<Document & { finite: boolean; due: boolean }>(
+          `SELECT *, isfinite(available_at) AS finite,
+                  (state='queued' AND available_at<=$3 OR state='processing' AND lease_until<=$3) AS due
+             FROM embedding_documents WHERE source_id=$1 AND version=$2 FOR UPDATE`,
+          [source.source_id, this.provider.version, this.store.now()],
         )
       ).rows[0];
-      if (
+      if (old && !old.finite) return;
+      const changed =
         !old ||
         old.text_hash !== source.text_hash ||
         old.source_revision !== source.source_revision ||
         old.description_revision !== source.description_revision ||
-        old.runtime_generation !== source.runtime_generation
-      ) {
+        old.runtime_generation !== source.runtime_generation;
+      if (!changed && !old.due) return;
+      if (changed) {
         if (old)
           await c.query(
             "DELETE FROM source_vectors WHERE source_id=$1 AND version=$2",

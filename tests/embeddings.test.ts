@@ -463,3 +463,42 @@ test(
     assert.equal(f.calls(), 1);
   },
 );
+
+test(
+  "a dispatch hold committed while waiting for the document lock prevents a second claim",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t);
+    await f.add("test");
+    await f.index.prepare();
+    assert.equal(await f.index.processOne(), true);
+    await f.pool.query(
+      "UPDATE embedding_documents SET state='processing',lease_until=now()-interval '1 hour'",
+    );
+    const writer = await f.pool.connect();
+    try {
+      await writer.query("BEGIN");
+      await writer.query(
+        "UPDATE embedding_documents SET available_at='infinity'",
+      );
+      const pending = f.index.processOne();
+      let waiting = false;
+      for (let i = 0; i < 100 && !waiting; i++) {
+        waiting = (
+          await writer.query(
+            "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) AS waiting",
+          )
+        ).rows[0].waiting;
+        if (!waiting) await new Promise((r) => setTimeout(r, 10));
+      }
+      await writer.query("COMMIT");
+      const claimed = await pending;
+      assert.ok(waiting);
+      assert.equal(claimed, false);
+      assert.equal(f.calls(), 1);
+    } finally {
+      await writer.query("ROLLBACK");
+      writer.release();
+    }
+  },
+);

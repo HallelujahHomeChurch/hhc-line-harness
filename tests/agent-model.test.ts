@@ -435,3 +435,39 @@ test(
     }
   },
 );
+
+test(
+  "a transient authorization failure after receiving a response never resends it",
+  { skip: !databaseEnabled },
+  async (t) => {
+    let received = false;
+    let azure = 0;
+    const f = await fixture(
+      t,
+      model(async () => {
+        received = true;
+        return response();
+      }),
+      model(async () => {
+        azure++;
+        return response();
+      }),
+    );
+    const m = f.make();
+    const guarded = new BudgetModel(
+      m.budgets,
+      m.runId,
+      m.providers,
+      async () => {
+        if (received) {
+          received = false;
+          throw Object.assign(new Error("admission_unavailable"), {
+            status: 503,
+          });
+        }
+      },
+    );
+    await assert.rejects(guarded.getResponse(request), /admission_unavailable/);
+    assert.equal(azure, 0);
+  },
+);

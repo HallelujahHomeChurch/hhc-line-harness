@@ -225,6 +225,7 @@ export class BudgetModel implements Model {
     for (;;) {
       let callId: string | undefined;
       let sent = false;
+      let received = false;
       let reserving = false;
       try {
         await this.authorize();
@@ -270,6 +271,7 @@ export class BudgetModel implements Model {
         const response =
           routed?.response ??
           (await selected.model.getResponse({ ...safe, signal }));
+        received = true;
         const tokens = usage(response.rawUsage, !!routed);
         await this.budgets.settle(
           id,
@@ -319,6 +321,7 @@ export class BudgetModel implements Model {
         }
         if (
           this.providers.shared ||
+          received ||
           provider !== "openai" ||
           !(sent
             ? retryable(e)
