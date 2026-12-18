@@ -1,3 +1,4 @@
+import { UnbilledRejection } from "../agent/model.ts";
 import { Search, type SearchInput } from "./search.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
@@ -13,7 +14,12 @@ export interface EmbeddingProvider {
   embed: (
     text: string[],
     signal: AbortSignal,
-  ) => Promise<{ vectors: number[][]; inputTokens: number }>;
+    admission?: { id: string; beforeAzure: () => Promise<void> },
+  ) => Promise<{
+    vectors: number[][];
+    inputTokens: number;
+    provider?: Provider;
+  }>;
 }
 const CHUNKER = "utf8-2000-v1";
 export function chunks(text: string): string[] {
@@ -37,7 +43,7 @@ const eligible = `SELECT s.id AS source_id,s.group_id,s.revision AS source_revis
  concat_ws(E'\\n',s.file_name,s.description,i.extracted_text) AS text,
  encode(sha256(convert_to(concat_ws(E'\\n',s.file_name,s.description,i.extracted_text),'UTF8')),'hex') AS text_hash
  FROM sources s JOIN groups g ON g.id=s.group_id JOIN source_indexes i ON i.source_id=s.id CROSS JOIN runtime_state r
- WHERE g.channel_id=$1 AND g.state='active' AND r.mode='open' AND s.state='ready' AND s.expires_at>$2
+ WHERE g.channel_id=$1 AND NOT g.booking_only AND g.state='active' AND r.mode='open' AND s.state='ready' AND s.expires_at>$2
  AND i.source_revision=s.revision AND i.runtime_generation=r.generation AND i.state<>'failed'
  AND length(trim(concat_ws(E'\\n',s.file_name,s.description,i.extracted_text)))>0`;
 interface Document {
@@ -129,6 +135,8 @@ export class EmbeddingIndex {
       top5: string[];
     }[] = [];
     for (const sample of cases) {
+      if (this.store.bookingOnlyGroups.has(sample.groupId))
+        throw Error("embedding_forbidden");
       const allowed = await this.store.pool.query(
         `${eligible} AND s.group_id=$3 AND s.id=ANY($4::uuid[])`,
         [
@@ -231,8 +239,13 @@ export class EmbeddingIndex {
       )
         throw new Error("embedding_version_conflict");
       const missing = await c.query(
-        `WITH current_sources AS (${eligible}) SELECT s.source_id FROM current_sources s LEFT JOIN embedding_documents d ON d.source_id=s.source_id AND d.version=$3 WHERE d.state IS DISTINCT FROM 'ready' OR d.text_hash<>s.text_hash OR d.source_revision<>s.source_revision OR d.description_revision<>s.description_revision OR d.runtime_generation<>s.runtime_generation LIMIT 1`,
-        [this.store.channelId, this.store.now(), this.provider.version],
+        `WITH current_sources AS (${eligible} AND NOT (s.group_id=ANY($4::uuid[]))) SELECT s.source_id FROM current_sources s LEFT JOIN embedding_documents d ON d.source_id=s.source_id AND d.version=$3 WHERE d.state IS DISTINCT FROM 'ready' OR d.text_hash<>s.text_hash OR d.source_revision<>s.source_revision OR d.description_revision<>s.description_revision OR d.runtime_generation<>s.runtime_generation LIMIT 1`,
+        [
+          this.store.channelId,
+          this.store.now(),
+          this.provider.version,
+          [...this.store.bookingOnlyGroups],
+        ],
       );
       if (missing.rowCount) throw new Error("embedding_backfill_incomplete");
       if (
@@ -252,7 +265,11 @@ export class EmbeddingIndex {
       );
     });
   }
-  async embed(runId: string, text: string[]): Promise<number[][]> {
+  async embed(
+    runId: string,
+    text: string[],
+    recheck: () => Promise<void>,
+  ): Promise<number[][]> {
     if (
       !text.length ||
       text.length > 4 ||
@@ -277,16 +294,41 @@ export class EmbeddingIndex {
         outputMicrosPerMillion: 0,
       },
     });
+    let sent = false;
     try {
+      await this.store.transaction((c) => this.budgets.guard(c, runId));
+      await recheck();
       const remaining = run.deadline.getTime() - this.store.now().getTime();
       if (remaining <= 0) throw new Error("run_fenced");
-      const result = await p.embed(text, AbortSignal.timeout(remaining));
+      const price = {
+        inputMicrosPerMillion: p.inputMicrosPerMillion,
+        outputMicrosPerMillion: 0,
+      };
+      sent = true;
+      const result = await p.embed(text, AbortSignal.timeout(remaining), {
+        id,
+        beforeAzure: async () => {
+          await recheck();
+          await this.budgets.continueAzure(runId, id, {
+            model: p.model,
+            price,
+          });
+          // Budget locks may outlive a document lease or membership.
+          await recheck();
+        },
+      });
       if (!Number.isSafeInteger(result.inputTokens) || result.inputTokens < 0)
         throw new Error("embedding_usage_unknown");
-      await this.budgets.settle(id, {
-        inputTokens: result.inputTokens,
-        outputTokens: 0,
-      });
+      await this.budgets.settle(
+        id,
+        {
+          inputTokens: result.inputTokens,
+          outputTokens: 0,
+        },
+        result.provider
+          ? { provider: result.provider, model: p.model, price }
+          : undefined,
+      );
       if (
         result.vectors.length !== text.length ||
         result.vectors.some(
@@ -302,11 +344,21 @@ export class EmbeddingIndex {
       await this.store.transaction((c) => this.budgets.guard(c, runId));
       return result.vectors;
     } catch (error) {
-      await this.budgets.unknown(id);
+      if (!sent || error instanceof UnbilledRejection) {
+        await this.budgets.settle(id, { inputTokens: 0, outputTokens: 0 });
+        if (!sent) throw new UnbilledRejection("embedding_fenced");
+      } else await this.budgets.unknown(id);
       throw error;
     }
   }
   async guard(c: PoolClient, job: Document) {
+    if (this.store.bookingOnlyGroups.has(job.group_id))
+      throw Error("embedding_fenced");
+    const version = await c.query(
+      "SELECT id FROM embedding_versions WHERE id=$1 AND channel_id=$2 AND state IN ('building','active') FOR SHARE",
+      [this.provider.version, this.store.channelId],
+    );
+    if (!version.rowCount) throw Error("embedding_fenced");
     const runtime = (await c.query("SELECT * FROM runtime_state FOR SHARE"))
       .rows[0];
     if (
@@ -320,18 +372,19 @@ export class EmbeddingIndex {
     await c.query("SELECT id FROM sources WHERE id=$1 FOR SHARE", [
       job.source_id,
     ]);
+    const doc = (
+      await c.query<Document>(
+        "SELECT * FROM embedding_documents WHERE source_id=$1 AND version=$2 FOR UPDATE",
+        [job.source_id, this.provider.version],
+      )
+    ).rows[0];
+    // Read the clock for source expiry only after the document lock is held.
     const source = (
       await c.query<Document>(`${eligible} AND s.id=$3`, [
         this.store.channelId,
         this.store.now(),
         job.source_id,
       ])
-    ).rows[0];
-    const doc = (
-      await c.query<Document>(
-        "SELECT * FROM embedding_documents WHERE source_id=$1 AND version=$2 FOR UPDATE",
-        [job.source_id, this.provider.version],
-      )
     ).rows[0];
     if (
       !source ||
@@ -380,8 +433,13 @@ export class EmbeddingIndex {
       if (!version || version.state === "retired") return;
       const source = (
         await c.query<Document>(
-          `WITH current_sources AS (${eligible}) SELECT s.* FROM current_sources s LEFT JOIN embedding_documents d ON d.source_id=s.source_id AND d.version=$3 WHERE d.source_id IS NULL OR d.source_revision<>s.source_revision OR d.description_revision<>s.description_revision OR d.text_hash<>s.text_hash OR d.runtime_generation<>s.runtime_generation OR (d.state='queued' AND d.available_at<=$2) OR (d.state='processing' AND d.lease_until<=$2) ORDER BY s.source_id LIMIT 1`,
-          [this.store.channelId, this.store.now(), this.provider.version],
+          `WITH current_sources AS (${eligible} AND NOT (s.group_id=ANY($4::uuid[]))) SELECT s.* FROM current_sources s LEFT JOIN embedding_documents d ON d.source_id=s.source_id AND d.version=$3 WHERE d.source_id IS NULL OR (isfinite(d.available_at) AND (d.source_revision<>s.source_revision OR d.description_revision<>s.description_revision OR d.text_hash<>s.text_hash OR d.runtime_generation<>s.runtime_generation OR (d.state='queued' AND d.available_at<=$2) OR (d.state='processing' AND d.lease_until<=$2))) ORDER BY s.source_id LIMIT 1`,
+          [
+            this.store.channelId,
+            this.store.now(),
+            this.provider.version,
+            [...this.store.bookingOnlyGroups],
+          ],
         )
       ).rows[0];
       if (!source) return;
@@ -405,19 +463,25 @@ export class EmbeddingIndex {
         current.description_revision !== source.description_revision
       )
         return;
+      // The previous owner can commit its dispatch hold, completion or backoff
+      // while we wait for the row. Recheck eligibility under the document lock.
       const old = (
-        await c.query<Document>(
-          "SELECT * FROM embedding_documents WHERE source_id=$1 AND version=$2 FOR UPDATE",
-          [source.source_id, this.provider.version],
+        await c.query<Document & { finite: boolean; due: boolean }>(
+          `SELECT *, isfinite(available_at) AS finite,
+                  (state='queued' AND available_at<=$3 OR state='processing' AND lease_until<=$3) AS due
+             FROM embedding_documents WHERE source_id=$1 AND version=$2 FOR UPDATE`,
+          [source.source_id, this.provider.version, this.store.now()],
         )
       ).rows[0];
-      if (
+      if (old && !old.finite) return;
+      const changed =
         !old ||
         old.text_hash !== source.text_hash ||
         old.source_revision !== source.source_revision ||
         old.description_revision !== source.description_revision ||
-        old.runtime_generation !== source.runtime_generation
-      ) {
+        old.runtime_generation !== source.runtime_generation;
+      if (!changed && !old.due) return;
+      if (changed) {
         if (old)
           await c.query(
             "DELETE FROM source_vectors WHERE source_id=$1 AND version=$2",
@@ -458,7 +522,17 @@ export class EmbeddingIndex {
         kind: "index",
         groupId: job.group_id,
       });
-      const vectors = await this.embed(runId, batch);
+      const vectors = await this.embed(runId, batch, () =>
+        this.store.transaction(async (c) => {
+          await this.guard(c, job);
+          // Commit the hold before dispatch. A crash or lost response must
+          // never make the identical batch eligible on lease expiry.
+          await c.query(
+            "UPDATE embedding_documents SET available_at='infinity' WHERE source_id=$1 AND version=$2",
+            [job.source_id, this.provider.version],
+          );
+        }),
+      );
       await this.store.transaction(async (c) => {
         await this.guard(c, job);
         await this.budgets.guard(c, runId);
@@ -488,14 +562,15 @@ export class EmbeddingIndex {
           runId,
         ]);
       });
-    } catch {
+    } catch (error) {
       await this.store.pool.query(
-        "UPDATE embedding_documents SET state='queued',available_at=$4,lease_until=NULL WHERE source_id=$1 AND version=$2 AND fence=$3 AND state='processing'",
+        "UPDATE embedding_documents SET state='queued',available_at=CASE WHEN $5 OR isfinite(available_at) THEN $4::timestamptz ELSE available_at END,lease_until=NULL WHERE source_id=$1 AND version=$2 AND fence=$3 AND state='processing'",
         [
           job.source_id,
           this.provider.version,
           job.fence,
           new Date(this.store.now().getTime() + 3600000),
+          error instanceof UnbilledRejection,
         ],
       );
       await this.store.pool.query(
@@ -510,9 +585,10 @@ export class EmbeddingIndex {
     groupId: string,
     query: string,
     filters: Omit<SearchInput, "query"> = {},
+    authorize?: () => Promise<unknown>,
   ): Promise<string[]> {
     Search.validateInput({ query, ...filters });
-    return this.similarity(runId, groupId, query, false, filters);
+    return this.similarity(runId, groupId, query, false, filters, authorize);
   }
   private async similarity(
     runId: string,
@@ -520,6 +596,7 @@ export class EmbeddingIndex {
     query: string,
     evaluation: boolean,
     filters: Omit<SearchInput, "query"> = {},
+    authorize?: () => Promise<unknown>,
   ): Promise<string[]> {
     const active = (
       await this.store.pool.query(
@@ -536,7 +613,19 @@ export class EmbeddingIndex {
       run.group_id !== groupId
     )
       throw new Error("embedding_forbidden");
-    const [vector] = await this.embed(runId, [query]);
+    const [vector] = await this.embed(runId, [query], async () => {
+      if (!evaluation) {
+        if (!authorize) throw Error("embedding_forbidden");
+        await authorize();
+      }
+      if (this.store.bookingOnlyGroups.has(groupId))
+        throw Error("embedding_forbidden");
+      const current = await this.store.pool.query(
+        "SELECT id FROM embedding_versions WHERE channel_id=$1 AND id=$2 AND (state='active' OR ($3 AND state='building')) AND EXISTS(SELECT 1 FROM groups WHERE channel_id=$1 AND id=$4 AND state='active' AND NOT booking_only)",
+        [this.store.channelId, this.provider.version, evaluation, groupId],
+      );
+      if (!current.rowCount) throw Error("embedding_unavailable");
+    });
     return this.store.transaction(async (c) => {
       await c.query("SET LOCAL statement_timeout='2000ms'");
       await this.budgets.guard(c, runId);

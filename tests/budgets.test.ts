@@ -338,3 +338,103 @@ test(
     );
   },
 );
+test(
+  "a private provider settlement moves only this reservation to Azure exactly once",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t),
+      id = randomUUID();
+    const runId = await f.run();
+    await f.budgets.reserve({
+      id,
+      runId,
+      provider: "openai",
+      model: "fixture",
+      purpose: "answer",
+      inputTokens: 100,
+      maxOutputTokens: 100,
+      price,
+    });
+    const transfer = () =>
+      f.budgets.continueAzure(runId, id, {
+        model: "secondary",
+        price: {
+          inputMicrosPerMillion: 100000000,
+          outputMicrosPerMillion: 500000000,
+        },
+      });
+    f.advance(2000);
+    await transfer();
+    const switched = (
+      await f.pool.query(
+        "SELECT month, started_at FROM model_calls WHERE id=$1",
+        [id],
+      )
+    ).rows[0];
+    assert.equal(switched.month, "2026-12");
+    assert.equal(switched.started_at.toISOString(), "2026-11-30T16:00:01.000Z");
+    await assert.rejects(transfer(), /usage_conflict/);
+    const usage = { inputTokens: 10, outputTokens: 10 };
+    for (let i = 0; i < 2; i++)
+      await f.budgets.settle(id, usage, {
+        provider: "azure",
+        model: "secondary",
+        price: {
+          inputMicrosPerMillion: 100000000,
+          outputMicrosPerMillion: 500000000,
+        },
+      });
+    await assert.rejects(
+      f.budgets.settle(id, usage, {
+        provider: "openai",
+        model: "fixture",
+        price,
+      }),
+      /usage_conflict/,
+    );
+    const rows = (
+      await f.pool.query(
+        "select provider,charged_micros,reserved_micros from model_months order by provider",
+      )
+    ).rows;
+    assert.deepEqual(rows, [
+      { provider: "azure", charged_micros: "6000", reserved_micros: "0" },
+      { provider: "openai", charged_micros: "0", reserved_micros: "0" },
+    ]);
+  },
+);
+test(
+  "identical concurrent private settlements agree and conflicting routes are rejected",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t),
+      id = randomUUID();
+    await f.budgets.reserve({
+      id,
+      runId: await f.run(),
+      provider: "openai",
+      model: "fixture",
+      purpose: "answer",
+      inputTokens: 100,
+      maxOutputTokens: 100,
+      price,
+    });
+    const u = { inputTokens: 10, outputTokens: 10 },
+      route = { provider: "openai" as const, model: "fixture", price };
+    await Promise.all([
+      f.budgets.settle(id, u, route),
+      f.budgets.settle(id, u, route),
+    ]);
+    await assert.rejects(
+      f.budgets.settle(id, u, { ...route, provider: "azure" }),
+      /usage_conflict/,
+    );
+    await assert.rejects(
+      f.budgets.settle(id, u, {
+        ...route,
+        price: { ...price, outputMicrosPerMillion: 1 },
+      }),
+      /usage_conflict/,
+    );
+  },
+);

@@ -350,7 +350,7 @@ class ReleaseTest(unittest.TestCase):
             writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True)
 
     def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
-        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:9a2075378e5c742b3585610658742d666b42fa65917246c05a90381d84b87a80')
+        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:022d54859f5305a5e67dd2e2a264242d2d399929594a2d746646bfeebe607c43')
         expected = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
         expected['id'] = release.resource_id('migrate')
         expected['properties']['template']['containers'][0]['command'].append('verify-applied')
@@ -362,6 +362,7 @@ class ReleaseTest(unittest.TestCase):
             lambda r: r['properties'].update(environmentId='other'),
             lambda r: r['identity'].update(type='SystemAssigned'),
             lambda r: r['properties']['template']['containers'][0].update(command=['other']),
+            lambda r: r['properties']['template']['containers'][0].update(image='alive.azurecr.io/hhc-line-harness@sha256:9a2075378e5c742b3585610658742d666b42fa65917246c05a90381d84b87a80'),
         ]:
             actual = json.loads(json.dumps(expected))
             alter(actual)
@@ -429,6 +430,83 @@ class ReleaseTest(unittest.TestCase):
         self.assertNotIn('LINE_LIFF_ID', env(worker))
         for value in ['9876543210-AbCd1234', '1234567891-bad!', '', '1234567891-abc']:
             with self.assertRaises(ValueError): release.render('api', IMAGE, secrets, dict(settings, LINE_LIFF_ID=value))
+
+    def test_private_transition_retry_and_rollback(self):
+        base = release.APPLICATION_BASE_IMAGE
+        pairs = [{"openai-key":"a","openai-proxy":"b"},{"ai-line-token":"c","ai-embedding-token":"d"}]
+        for old,new in [pairs,pairs[::-1]]:
+            with patch.dict(release.os.environ,AI_BASE_BINDINGS=json.dumps({"image":base,"slots":old})):
+                self.assertEqual(release.writer_bindings(base,IMAGE,new,base),old)
+                self.assertEqual(release.writer_bindings(IMAGE,IMAGE,new,base),new)
+                with self.assertRaises(ValueError):
+                    release.writer_bindings(release.BOOKING_BASE_IMAGE,IMAGE,new,base)
+                with self.assertRaises(ValueError):
+                    release.writer_bindings(base,IMAGE,new|old,base)
+
+    def test_transition_keeps_exact_old_catalog_until_separate_cleanup(self):
+        settings = dict(LINE_CHANNEL_ID="U"+"a"*32,LINE_BOT_ID="U"+"a"*32,LINE_LOGIN_CHANNEL_ID="123",HARNESS_RUNTIME_GENERATION="2")
+        common = SECRETS | {k:"https://alive-vault.vault.azure.net/secrets/hhc-line-harness-"+k+"/"+"b"*32 for k in ["api-line-token","reply-key","source-gate-token","account-token","gateway-token","audit-token"]}
+        direct = {k:"https://alive-vault.vault.azure.net/secrets/hhc-line-harness-"+k+"/"+"b"*32 for k in ["openai-key","openai-proxy"]}
+        private = {"ai-"+k+"-token":"https://alive-vault.vault.azure.net/secrets/hhc-ai-api-"+k+"-token/"+"a"*32 for k in ["line","embedding"]}
+        base = release.APPLICATION_BASE_IMAGE
+        for old,new in [(direct,private),(private,direct)]:
+            def app(image,pair):
+                return release.render("api", image, common|pair, settings)["resources"][0]
+            with patch.dict(release.os.environ,AI_BASE_BINDINGS=json.dumps({"image":base,"slots":old})):
+                scheduled = dict(settings,EMBEDDING_CLIENT_ID="11111111-1111-4111-8111-111111111111")
+                for digest,pair,trigger in [(base,old,"Manual"),(IMAGE,new,"Schedule")]:
+                    job = release.render("embedding",digest,common|pair,scheduled)["resources"][0]
+                    cfg = job["properties"]["configuration"]
+                    self.assertEqual(cfg["triggerType"],trigger)
+                    self.assertEqual("scheduleTriggerConfig" in cfg, digest==IMAGE)
+                candidate = app(IMAGE,new)
+                catalog = candidate["properties"]["configuration"]["secrets"]
+                self.assertEqual({s["name"]:s["keyVaultUrl"] for s in catalog if s["name"] in (old|new)},old|new)
+                self.assertEqual(len(candidate["identity"]["userAssignedIdentities"]),3)
+                env = candidate["properties"]["template"]["containers"][0]["env"]
+                self.assertEqual({e.get("secretRef") for e in env} & set(old|new),set(new))
+                candidate["properties"].update(latestRevisionName="failed",latestReadyRevisionName="ready")
+                revisions = [dict(name=name,properties=dict(trafficWeight=weight,active=True,replicas=1,healthState="Healthy",provisioningState="Failed" if not weight else "Provisioned",template=app(img,pair)["properties"]["template"])) for name,weight,img,pair in [("ready",100,base,old),("failed",0,IMAGE,new)]]
+                release.verify_failed_candidate(candidate,revisions,IMAGE,common|new,settings)
+                with patch.dict(release.os.environ, AI_BASE_BINDINGS=json.dumps({"image":base,"slots":new,"retained":old})):
+                    previous = release.writer_bindings(base,IMAGE,common|old,base)
+                    incumbent = release.render("api",base,previous,settings)["resources"][0]
+                    self.assertEqual(incumbent["properties"]["configuration"],candidate["properties"]["configuration"])
+                    self.assertEqual(incumbent["identity"],candidate["identity"])
+                    reverse = app(IMAGE,old)
+                    self.assertEqual({e.get("secretRef") for e in reverse["properties"]["template"]["containers"][0]["env"]} & set(old|new),set(old))
+                catalog.pop()
+                with self.assertRaises(ValueError):
+                    release.verify_failed_candidate(candidate,revisions,IMAGE,common|new,settings)
+            with patch.dict(release.os.environ,AI_BASE_BINDINGS=json.dumps({"image":base,"slots":old,"cleanup":True})):
+                self.assertTrue(set(old)<={s["name"] for s in app(base,new)["properties"]["configuration"]["secrets"]})
+                self.assertFalse(set(old)&{s["name"] for s in app(IMAGE,new)["properties"]["configuration"]["secrets"]})
+
+    def test_private_inference_bindings(self):
+        secrets = {k: 'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-' + k + '/' + 'b'*32 for k in ['api-database-url','channel-secret','api-line-token','reply-key','source-gate-token','account-token','gateway-token','audit-token','openai-key','openai-proxy','worker-database-url','download-token']}
+        settings = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123','HARNESS_RUNTIME_GENERATION':'2','EMBEDDING_CLIENT_ID':'11111111-1111-4111-8111-111111111111'}
+        secrets.pop("openai-key")
+        secrets.pop("openai-proxy")
+        for slot in ("line", "embedding"):
+            secrets["ai-"+slot+"-token"] = "https://alive-vault.vault.azure.net/secrets/hhc-ai-api-"+slot+"-token/"+"a"*32
+        for stage, slots in [("api",["line","embedding"]),("embedding",["embedding"]),("worker",[])]:
+            app = release.render(stage, IMAGE, secrets, settings)["resources"][0]
+            props = app["properties"]
+            env = {e["name"]: e for e in props["template"]["containers"][0]["env"]}
+            self.assertFalse(set(env) & {"OPENAI_API_KEY","OPENAI_PROXY_URL","AZURE_OPENAI_ENDPOINT"})
+            self.assertEqual(len(app["identity"]["userAssignedIdentities"]),1+len(slots))
+            self.assertEqual({k for k in env if k.startswith("HHC_AI_") and k.endswith("_TOKEN")},{"HHC_AI_"+k.upper()+"_TOKEN" for k in slots})
+            if slots:
+                self.assertEqual(env["EMBEDDING_VERSION"]["value"],"shared-text-embedding-3-small-v1")
+                self.assertTrue(env["HHC_AI_URL"]["value"].startswith("https://hhc-ai-api.internal."))
+            for slot in slots:
+                key = env["HHC_AI_"+slot.upper()+"_TOKEN"]["secretRef"]
+                ref = next(r for r in props["configuration"]["secrets"] if r["name"]==key)
+                self.assertIn(ref["identity"], app["identity"]["userAssignedIdentities"])
+                self.assertTrue(ref["identity"].endswith("/hhc-ai-api-caller-"+slot))
+        del secrets["ai-line-token"]
+        with self.assertRaises(ValueError):
+            release.render("embedding",IMAGE,secrets,settings)
 
     def test_models_and_embedding_job_remain_separate_from_original_downloads(self):
         secrets = {k: 'https://alive-vault.vault.azure.net/secrets/hhc-line-harness-' + k + '/' + 'b'*32 for k in ['api-database-url','channel-secret','api-line-token','reply-key','source-gate-token','account-token','gateway-token','audit-token','openai-key','openai-proxy','worker-database-url','download-token']}

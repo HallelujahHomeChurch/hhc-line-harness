@@ -89,6 +89,16 @@ def render(stage, image, secrets, serving=None):
         bindings = {'LINE_API_ACCESS_TOKEN': 'api-line-token', 'REPLY_ENCRYPTION_KEY': 'reply-key',
                     'ASSET_SOURCE_GATE_TOKEN': 'source-gate-token', 'ACCOUNT_HARNESS_PRIVATE_TOKEN': 'account-token',
                     'HARNESS_GATEWAY_PRIVATE_TOKEN': 'gateway-token', 'AUDIT_HARNESS_TOKEN': 'audit-token', 'OPENAI_API_KEY': 'openai-key', 'OPENAI_PROXY_URL': 'openai-proxy'}
+    ai_slots = {"ai-line-token": "line", "ai-embedding-token": "embedding"}
+    shared = serving is not None and bool(ai_slots.keys() & secrets.keys())
+    if shared:
+        if not ai_slots.keys() <= secrets.keys() or {"openai-key", "openai-proxy"} & secrets.keys():
+            raise ValueError("incomplete or mixed AI secret references")
+        if stage == "api":
+            del bindings["OPENAI_API_KEY"], bindings["OPENAI_PROXY_URL"]
+            bindings["HHC_AI_LINE_TOKEN"] = "ai-line-token"
+        if stage in ("api","embedding"):
+            bindings["HHC_AI_EMBEDDING_TOKEN"] = "ai-embedding-token"
     if booking and stage == 'api':
         bindings['OPERATIONS_BOOKING_TOKEN'] = 'operations-booking-token'
         for profile in booking:
@@ -102,8 +112,19 @@ def render(stage, image, secrets, serving=None):
     if stage == 'worker':
         bindings = {'LINE_DOWNLOAD_ACCESS_TOKEN': 'download-token'}
     keys += list(bindings.values())
+    if stage=="api" and serving and os.environ.get("AI_BASE_BINDINGS"):
+        # ACA's identity and secret catalog are app-wide. During transition the
+        # old revision must still start, even if the candidate fails to boot.
+        previous = json.loads(os.environ["AI_BASE_BINDINGS"])
+        cleanup = previous.get("cleanup") is True
+        retained = image == APPLICATION_BASE_IMAGE and "retained" in previous
+        if retained or (image == APPLICATION_BASE_IMAGE) == cleanup:
+            old = prior_pair({"image":previous["image"],"slots":previous["retained"]} if retained else previous, secrets)
+            secrets = secrets | old
+            keys += sorted(old)
+
     for key in keys:
-        vault_name = 'operations-harness-private-token' if key == 'operations-booking-token' else 'hhc-line-harness-' + key
+        vault_name = "hhc-ai-api-" + ai_slots[key] + "-token" if key in ai_slots else 'operations-harness-private-token' if key == 'operations-booking-token' else 'hhc-line-harness-' + key
         if not re.fullmatch(r'https://alive-vault\.vault\.azure\.net/secrets/' + re.escape(vault_name) + r'/[0-9a-f]{32}', secrets.get(key, '')):
             raise ValueError('expected exact versioned secret slot')
     identity = ROOT + 'Microsoft.ManagedIdentity/userAssignedIdentities/hhc-line-harness-' + stage
@@ -145,14 +166,19 @@ def render(stage, image, secrets, serving=None):
         if stage == 'embedding':
             values = {k: v for k, v in values.items() if k.startswith('EMBEDDING_') or k in
                 ['HARNESS_RUNTIME_GENERATION', 'LINE_CHANNEL_ID', 'AZURE_CLIENT_ID', 'AZURE_OPENAI_ENDPOINT']}
+        if shared and stage in ("api","embedding"):
+            del values["AZURE_OPENAI_ENDPOINT"]
+            values.update(HHC_AI_URL="https://hhc-ai-api.internal.gentleriver-81abd7bc.eastasia.azurecontainerapps.io",
+                          EMBEDDING_PROVIDER="openai", EMBEDDING_VERSION="shared-text-embedding-3-small-v1")
         env = [entry for entry in env if entry['name'] not in values]
         env += [{'name': name, 'value': value} for name, value in values.items()]
         env += [{'name': name, 'secretRef': key} for name, key in bindings.items()]
     env.append({'name': 'DATABASE_URL', 'secretRef': keys[0]})
     container = {'name': 'harness', 'image': image, 'env': env,
                  'resources': {'cpu': 0.25, 'memory': '0.5Gi'}}
-    config = {'registries': [{'server': 'alive.azurecr.io', 'identity': identity}],
-              'secrets': [{'name': key, 'keyVaultUrl': secrets[key], 'identity': identity} for key in keys]}
+    owners = {k: (f"/subscriptions/{SUBSCRIPTION}/resourceGroups/hhc-ai-api/providers/Microsoft.ManagedIdentity/userAssignedIdentities/hhc-ai-api-caller-{ai_slots[k]}" if k in ai_slots else identity) for k in keys}
+    config = {'registries':  [{'server': 'alive.azurecr.io', 'identity': identity}],
+              'secrets': [{'name': key, 'keyVaultUrl': secrets[key], 'identity': owners[key]} for key in keys]}
     template = {'containers': [container]}
     properties = {'workloadProfileName': 'Consumption', 'configuration': config, 'template': template}
     if stage == 'api':
@@ -186,8 +212,13 @@ def render(stage, image, secrets, serving=None):
             container['command'] = ['node', 'dist/src/embedding-worker.js']
     resource = {'type': 'Microsoft.App/' + ('containerApps' if stage == 'api' else 'jobs'),
                 'apiVersion': '2025-07-01', 'name': 'hhc-line-harness-' + stage,
-                'location': 'eastasia', 'identity': {'type': 'UserAssigned', 'userAssignedIdentities': {identity: {}}},
+                'location': 'eastasia', 'identity': {'type': 'UserAssigned', 'userAssignedIdentities': {owner:{} for owner in owners.values()}},
                 'properties': properties}
+    if stage=="embedding" and serving and image==APPLICATION_BASE_IMAGE and os.environ.get("AI_BASE_BINDINGS"):
+        # A separately approved maintenance step must suspend the incumbent
+        # schedule. Never race a cron tick while replacing caller identities.
+        config.pop("scheduleTriggerConfig")
+        config.update(triggerType="Manual",manualTriggerConfig={"parallelism":1,"replicaCompletionCount":1})
     return {'$schema': 'https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#',
             'contentVersion': '1.0.0.0', 'resources': [resource]}
 
@@ -280,11 +311,11 @@ def verify(actual, expected):
 # Source e0efc00d00b2d7c515750ad4326b954c8eec5069, attested by release 46952102180.
 BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
 
-# Source 411c06db7240a1a1f5716296b09d1769d990dd39, attested by release 49769672885 attempt 1.
 # Only the immutable pre-transfer API uses the former credentials.
 PRE_TRANSFER_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:f7d6418d257d327a047c50fe8149c7b59177da67c0254085ba74600c8966b17b'
 PRE_VEHICLE_LIFF_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:0b9f081fa48a08a8c64ff40718a386b7add2da2da61d853f858655ede2b51c09'
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:9a2075378e5c742b3585610658742d666b42fa65917246c05a90381d84b87a80'
+# Source e532ac3146758448adc0a14af39abbf07c99bca5, attested by release 49793226132 attempt 1.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:022d54859f5305a5e67dd2e2a264242d2d399929594a2d746646bfeebe607c43'
 
 # The deployed API already serves the scoped pilot. Both prior and candidate
 # writers must match the exact same reviewed identities and group policy.
@@ -326,6 +357,32 @@ def require_vehicle_scope(serving, application_only):
             raise ValueError('wrong helper group scope')
 
 
+def writer_bindings(current, image, secrets, base_image):
+    # Only the pinned incumbent digest may use the approved previous AI pair.
+    raw = os.environ.get("AI_BASE_BINDINGS")
+    if not raw or current == image:
+        return secrets
+    previous = json.loads(raw)
+    if current != APPLICATION_BASE_IMAGE or current != base_image:
+        raise ValueError("unexpected AI transition digest")
+    old = prior_pair(previous, secrets)
+    if previous.get("cleanup"):
+        return secrets
+    return {k:v for k,v in secrets.items() if k not in {"openai-key","openai-proxy","ai-line-token","ai-embedding-token"}} | old
+
+
+def prior_pair(previous, secrets):
+    direct, shared = {"openai-key","openai-proxy"}, {"ai-line-token","ai-embedding-token"}
+    slots = direct | shared
+    if (not isinstance(previous,dict) or set(previous) not in ({"image","slots"},{"image","slots","cleanup"},{"image","slots","retained"}) or
+            ("retained" in previous and previous["retained"] != {k:v for k,v in secrets.items() if k in slots}) or
+            type(previous.get("cleanup",False)) is not bool or previous["image"] != APPLICATION_BASE_IMAGE or not isinstance(previous["slots"],dict) or
+            set(previous["slots"]) not in (direct,shared) or
+            set(secrets) & slots != slots - set(previous["slots"])):
+        raise ValueError("invalid previous AI bindings")
+    return previous["slots"]
+
+
 def verify_failed_candidate(actual, revisions, image, secrets, serving):
     # Only the same workflow attempt's retained publish output and the pinned prior image
     # may participate. Check the effective traffic on each revision, not the latest alias.
@@ -353,9 +410,11 @@ def verify_failed_candidate(actual, revisions, image, secrets, serving):
             expected_image = image
         revision_actual = dict(actual, properties=dict(props, template=p['template']))
         # Secrets belong to the app, while the old healthy revision retains its old env.
-        expected = render('api', expected_image, secrets, serving)['resources'][0]
-        if name == ready and 'BOOKING_VEHICLE_CONFIG' in serving:
-            expected['properties']['configuration'] = render('api', image, secrets, serving)['resources'][0]['properties']['configuration']
+        expected = render('api', expected_image, writer_bindings(expected_image,image,secrets,APPLICATION_BASE_IMAGE), serving)['resources'][0]
+        if name == ready and ('BOOKING_VEHICLE_CONFIG' in serving or os.environ.get('AI_BASE_BINDINGS')):
+            candidate = render('api', image, secrets, serving)['resources'][0]
+            expected['properties']['configuration'] = candidate['properties']['configuration']
+            expected['identity'] = candidate['identity']
         verify(revision_actual, expected)
         checked.add(name)
     if checked != {ready, failed}:
@@ -374,7 +433,7 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
         containers = template['containers']
         if len(containers) != 1 or containers[0]['image'] not in allowed:
             raise ValueError('unverified writer image')
-        expected = render(stage, containers[0]['image'], secrets, serving)['resources'][0]
+        expected = render(stage, containers[0]['image'], writer_bindings(containers[0]['image'],image,secrets,base_image), serving)['resources'][0]
         verify_entrypoint(template, expected['properties']['template'])
         verify_writer_env(template, expected['properties']['template'], stage if execution else None)
         return containers[0]['image']
@@ -384,7 +443,9 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
         actual = az(*command, 'show', '-g', GROUP, '-n', name)
         props = actual['properties']
         current = check_template(stage, props['template'])
-        verify(actual, render(stage, current, secrets, serving)['resources'][0])
+        verify(actual, render(stage, current, writer_bindings(current,image,secrets,base_image), serving)['resources'][0])
+        if stage=="embedding" and current==base_image and os.environ.get("AI_BASE_BINDINGS") and props["configuration"].get("scheduleTriggerConfig"):
+            raise ValueError("incumbent schedule must be suspended")
         if stage == 'api':
             revisions = az(*command, 'revision','list','-g',GROUP,'-n',name,'--all')
             for revision in revisions:
@@ -410,7 +471,9 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
                     detail = az(*command,'execution','show','-g',GROUP,'-n',name,'--job-execution-name',execution['name'])
                     if detail['name'] != execution['name']:
                         raise ValueError('unexpected writer execution')
-                    check_template(stage, detail['properties']['template'], execution=True)
+                    running = check_template(stage, detail['properties']['template'], execution=True)
+                    if stage == "embedding" and os.environ.get("AI_BASE_BINDINGS") and running != image:
+                        raise ValueError("drain incumbent embedding executions before AI transition")
     return stranded
 
 def verify_schema_job(image, secrets, serving):
@@ -480,6 +543,8 @@ def check_writers_after_cutover(*args):
 def deploy(stage, image, secrets, serving=None, booking_online=False, application_only=False):
     if booking_online and application_only:
         raise ValueError('release modes are mutually exclusive')
+    if os.environ.get("AI_BASE_BINDINGS") and (not application_only or not serving or image==APPLICATION_BASE_IMAGE):
+        raise ValueError("AI transition requires pinned application release")
     require_vehicle_scope(serving, application_only)
     online = booking_online or application_only
     if az('account', 'show')['id'] != SUBSCRIPTION:
@@ -539,8 +604,12 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
         check_preview(preview, stage)
         if application_only and stage == 'migrate':
             check_schema_preview(preview, image)
+        if stage == "embedding" and os.environ.get("AI_BASE_BINDINGS"):
+            verify_serving_writers(image,secrets,serving,APPLICATION_BASE_IMAGE)
         az('deployment', 'group', 'create', '-g', GROUP, '-n', 'harness-closed-' + stage,
            '--mode', 'Incremental', '--template-file', str(path))
+        if stage == 'embedding' and os.environ.get('AI_BASE_BINDINGS'):
+            verify_serving_writers(image,secrets,serving,APPLICATION_BASE_IMAGE)
     actual = az(*command, 'show', '-g', GROUP, '-n', name)
     verify(actual, expected)
     if stage in ['worker', 'embedding']:

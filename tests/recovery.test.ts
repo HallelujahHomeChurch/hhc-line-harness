@@ -37,6 +37,10 @@ test(
     await assert.rejects(f.recovery.exportJournal());
     await f.recovery.quiesce();
     const journal = await f.recovery.exportJournal();
+    assert.equal(
+      "booking_only" in JSON.parse(journal.payload).groups[0],
+      false,
+    );
     await assert.rejects(
       f.recovery.restore({ ...journal, signature: "0".repeat(64) }, f.now, "2"),
     );
@@ -382,5 +386,101 @@ test(
         );
       });
     }
+  },
+);
+
+test(
+  "a signed journal restores unresolved embedding holds missing from an older backup",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t);
+    await f.pool.query(
+      "INSERT INTO embedding_versions(id,channel_id,provider,model,response_model,dimensions,chunker,state,created_at) VALUES('fixture','channel','openai','fixture','fixture',3,'fixture','active',now())",
+    );
+    await f.pool.query(
+      "INSERT INTO embedding_documents(source_id,version,source_revision,description_revision,runtime_generation,text_hash,state,available_at) VALUES($1,'fixture',1,1,1,$2,'processing','infinity')",
+      [f.s, "a".repeat(64)],
+    );
+    await f.recovery.quiesce();
+    const journal = await f.recovery.exportJournal();
+    await f.pool.query(
+      "DELETE FROM embedding_documents;DELETE FROM embedding_versions",
+    );
+    await f.recovery.restore(journal, f.now, "2");
+    assert.equal(
+      (
+        await f.pool.query(
+          "SELECT count(*) n FROM embedding_documents d JOIN embedding_versions v ON v.id=d.version WHERE source_id=$1 AND d.available_at='infinity' AND d.state='queued' AND v.state='building'",
+          [f.s],
+        )
+      ).rows[0].n,
+      "1",
+    );
+  },
+);
+
+test(
+  "restoring a pre-retirement backup cannot reactivate an index or reopen booking groups",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t);
+    await f.pool.query(
+      "INSERT INTO embedding_versions(id,channel_id,provider,model,response_model,dimensions,chunker,state,created_at) VALUES('retired','channel','openai','fixture','fixture',3,'fixture','retired',now());UPDATE groups SET booking_only=true",
+    );
+    await f.recovery.quiesce();
+    const journal = await f.recovery.exportJournal();
+    await f.pool.query(
+      "UPDATE embedding_versions SET state='active';UPDATE groups SET booking_only=false",
+    );
+    await f.recovery.restore(journal, f.now, "2");
+    assert.equal(
+      (await f.pool.query("SELECT state FROM embedding_versions")).rows[0]
+        .state,
+      "retired",
+    );
+    assert.equal(
+      (await f.pool.query("SELECT booking_only FROM groups")).rows[0]
+        .booking_only,
+      true,
+    );
+  },
+);
+
+test(
+  "signed journal carries configured booking restrictions to an unconfigured store",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t);
+    const restricted = new Store(f.pool, undefined, "channel", () => f.now, [
+      f.g,
+    ]);
+    const source = new Recovery(restricted, key);
+    await source.quiesce();
+    const journal = await source.exportJournal();
+    await f.recovery.restore(journal, f.now, "2");
+    assert.equal(
+      (await f.pool.query("SELECT booking_only FROM groups")).rows[0]
+        .booking_only,
+      true,
+    );
+  },
+);
+
+test(
+  "a missing paused booking group fences restore even without sources",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t);
+    const extra = await f.pool.query(
+      "INSERT INTO groups(channel_id,line_group_id,state,booking_only) VALUES('channel','Cpaused','paused',true) RETURNING id",
+    );
+    await f.recovery.quiesce();
+    const journal = await f.recovery.exportJournal();
+    await f.pool.query("DELETE FROM groups WHERE id=$1", [extra.rows[0].id]);
+    await assert.rejects(
+      f.recovery.restore(journal, f.now, "2"),
+      /journal_identities_missing_from_backup/,
+    );
+    await assert.rejects(f.recovery.admit("2", journal.signature));
   },
 );

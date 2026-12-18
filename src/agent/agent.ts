@@ -644,6 +644,7 @@ export class HarnessAgent {
                     groupId,
                     query,
                     filters,
+                    authorize,
                   );
                 } catch {
                   degraded = true;

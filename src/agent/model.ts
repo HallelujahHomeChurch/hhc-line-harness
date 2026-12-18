@@ -11,6 +11,7 @@ import {
 } from "@openai/agents";
 import {
   Budgets,
+  ProviderBudgetExhausted,
   type Provider,
   type Price,
   type TokenUsage,
@@ -20,7 +21,14 @@ export interface ProviderModel {
   name: string;
   price: Price;
 }
-export type ModelProviders = Record<Provider, ProviderModel>;
+export class UnbilledRejection extends Error {}
+export type ModelProviders = Record<Provider, ProviderModel> & {
+  shared?: (
+    request: ModelRequest,
+    requestId: string,
+    beforeAzure: () => Promise<void>,
+  ) => Promise<{ response: ModelResponse; provider: Provider }>;
+};
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
 // Only application-owned text and complete function calls cross provider boundaries.
 export function portable(input: AgentInputItem[]): AgentInputItem[] {
@@ -84,12 +92,15 @@ export function portable(input: AgentInputItem[]): AgentInputItem[] {
       throw new Error("unsupported_model_content");
     });
 }
-function usage(raw: Record<string, unknown> | undefined): TokenUsage {
+function usage(
+  raw: Record<string, unknown> | undefined,
+  shared = false,
+): TokenUsage {
   const details = raw?.input_tokens_details as
     Record<string, unknown> | undefined;
   const input = raw?.input_tokens,
     output = raw?.output_tokens,
-    cached = details?.cached_tokens,
+    cached = details?.cached_tokens ?? (shared ? 0 : undefined),
     written = details?.cache_write_tokens ?? 0;
   if (
     [input, output, cached, written].some(
@@ -99,8 +110,10 @@ function usage(raw: Record<string, unknown> | undefined): TokenUsage {
     throw new Error("model_usage_unknown");
   const retention = details?.cache_write_tokens_details as
     Record<string, unknown> | undefined;
-  const short = retention?.ttl_30m_tokens ?? (written === 0 ? 0 : undefined);
-  const long = retention?.ttl_12h_tokens ?? (written === 0 ? 0 : undefined);
+  const short =
+    retention?.ttl_30m_tokens ?? (shared || written === 0 ? 0 : undefined);
+  const long =
+    retention?.ttl_12h_tokens ?? (shared || written === 0 ? 0 : undefined);
   if (
     [short, long].some(
       (n) => typeof n !== "number" || !Number.isSafeInteger(n) || n < 0,
@@ -120,7 +133,6 @@ function retryable(e: unknown) {
   if (!(e instanceof Error)) return false;
   const status = "status" in e ? e.status : undefined;
   return (
-    e.message === "provider_budget_exhausted" ||
     e instanceof APIConnectionError ||
     status === 429 ||
     (typeof status === "number" && status >= 500 && status <= 599)
@@ -209,14 +221,18 @@ export class BudgetModel implements Model {
       ) as { output: AgentOutputItem[]; usage: TokenUsage };
       return { output: saved.output, usage: new Usage(saved.usage) };
     }
-    let provider = state.provider;
+    let provider: Provider = this.providers.shared ? "openai" : state.provider;
     for (;;) {
       let callId: string | undefined;
+      let sent = false;
+      let received = false;
+      let reserving = false;
       try {
         await this.authorize();
         const selected = this.providers[provider];
         const id = randomUUID();
         // UTF-8 bytes upper-bound text BPE tokens; allow additional serialized protocol overhead.
+        reserving = true;
         await this.budgets.reserve({
           id,
           runId: this.runId,
@@ -227,7 +243,9 @@ export class BudgetModel implements Model {
           maxOutputTokens: 2048,
           price: selected.price,
         });
+        reserving = false;
         callId = id;
+        await this.authorize();
         const remaining =
           state.deadline.getTime() - this.budgets.store.now().getTime();
         if (remaining <= 0) throw new Error("run_fenced");
@@ -235,9 +253,37 @@ export class BudgetModel implements Model {
           AbortSignal.timeout(remaining),
           ...(request.signal ? [request.signal] : []),
         ]);
-        const response = await selected.model.getResponse({ ...safe, signal });
-        const tokens = usage(response.rawUsage);
-        await this.budgets.settle(id, tokens);
+        signal.throwIfAborted();
+        sent = true;
+        const routed = await this.providers.shared?.(
+          { ...safe, signal },
+          id,
+          async () => {
+            await this.authorize();
+            const azure = this.providers.azure;
+            await this.budgets.continueAzure(this.runId, id, {
+              model: azure.name,
+              price: azure.price,
+            });
+            await this.authorize();
+          },
+        );
+        const response =
+          routed?.response ??
+          (await selected.model.getResponse({ ...safe, signal }));
+        received = true;
+        const tokens = usage(response.rawUsage, !!routed);
+        await this.budgets.settle(
+          id,
+          tokens,
+          routed
+            ? {
+                provider: routed.provider,
+                model: this.providers[routed.provider].name,
+                price: this.providers[routed.provider].price,
+              }
+            : undefined,
+        );
         const output = portable(response.output).map((o) =>
           o.type === "function_call"
             ? protocol.FunctionCallItem.parse(o)
@@ -262,8 +308,26 @@ export class BudgetModel implements Model {
         });
         return { output, usage: new Usage(tokens) };
       } catch (e) {
-        if (callId) await this.budgets.unknown(callId);
-        if (provider !== "openai" || !retryable(e)) throw e;
+        if (callId) {
+          if (
+            !sent ||
+            (this.providers.shared && e instanceof UnbilledRejection)
+          )
+            await this.budgets.settle(callId, {
+              inputTokens: 0,
+              outputTokens: 0,
+            });
+          else await this.budgets.unknown(callId);
+        }
+        if (
+          this.providers.shared ||
+          received ||
+          provider !== "openai" ||
+          !(sent
+            ? retryable(e)
+            : reserving && e instanceof ProviderBudgetExhausted)
+        )
+          throw e;
         await this.budgets.store.transaction(async (c) => {
           await this.budgets.guard(c, this.runId);
           await c.query("UPDATE model_runs SET provider='azure' WHERE id=$1", [

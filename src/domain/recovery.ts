@@ -33,6 +33,7 @@ const groupSchema = z
     acl_revision: positive.nullable(),
     binding_generation: positive.nullable(),
     sharing_enabled: z.boolean(),
+    booking_only: z.boolean().optional(),
   })
   .strict();
 const sourceSchema = z
@@ -109,6 +110,40 @@ const journalSchema = z
           .strict(),
       )
       .max(10000),
+    retiredIndexes: z
+      .array(
+        z
+          .object({
+            version: z.string().regex(/^[a-zA-Z0-9_.-]{1,100}$/),
+            channel_id: z.string().min(1),
+            provider: z.enum(["openai", "azure"]),
+            model: z.string().min(1).max(128),
+            response_model: z.string().min(1).max(128),
+            dimensions: z.number().int().min(1).max(2000),
+            chunker: z.string().min(1),
+          })
+          .strict(),
+      )
+      .max(10000)
+      .optional(),
+    embeddingHolds: z
+      .array(
+        z
+          .object({
+            source_id: id,
+            version: z.string().regex(/^[a-zA-Z0-9_.-]{1,100}$/),
+            text_hash: z.string().regex(/^[a-f0-9]{64}$/),
+            channel_id: z.string().min(1),
+            provider: z.enum(["openai", "azure"]),
+            model: z.string().min(1).max(128),
+            response_model: z.string().min(1).max(128),
+            dimensions: z.number().int().min(1).max(2000),
+            chunker: z.string().min(1),
+          })
+          .strict(),
+      )
+      .max(100000)
+      .optional(),
     months: z
       .array(
         z
@@ -152,9 +187,14 @@ export class Recovery {
         throw new Error("journal_requires_quiescence");
       const groups = (
         await c.query(
-          "SELECT id,state,revision,collection_id,acl_revision,binding_generation,sharing_enabled FROM groups ORDER BY id",
+          "SELECT id,state,revision,collection_id,acl_revision,binding_generation,sharing_enabled,(booking_only OR id=ANY($1::uuid[])) AS booking_only FROM groups ORDER BY id",
+          [[...this.store.bookingOnlyGroups]],
         )
-      ).rows;
+      ).rows.map(({ booking_only, ...group }) =>
+        // Older readers reject unknown keys. Keep their wire shape only
+        // when there is no additional restriction for them to lose.
+        booking_only ? { ...group, booking_only: true } : group,
+      );
       const sources = (
         await c.query(
           "SELECT id,group_id,revision,description_revision,asset_source_revision,expires_at,state FROM sources ORDER BY id",
@@ -168,6 +208,18 @@ export class Recovery {
       const tombstones = (
         await c.query(
           "SELECT source_key,revoked_at,expires_at FROM source_tombstones ORDER BY source_key",
+        )
+      ).rows;
+      const retiredIndexes = (
+        await c.query(
+          "SELECT id AS version,channel_id,provider,model,response_model,dimensions,chunker FROM embedding_versions WHERE state='retired' ORDER BY id",
+        )
+      ).rows;
+      const embeddingHolds = (
+        await c.query(
+          `SELECT d.source_id,d.version,d.text_hash,v.channel_id,v.provider,v.model,v.response_model,v.dimensions,v.chunker
+        FROM embedding_documents d JOIN embedding_versions v ON d.version=v.id
+        WHERE NOT isfinite(d.available_at) ORDER BY d.source_id,d.version`,
         )
       ).rows;
       const months = (
@@ -199,6 +251,8 @@ export class Recovery {
         publications,
         tombstones,
         months,
+        ...(retiredIndexes.length ? { retiredIndexes } : {}),
+        ...(embeddingHolds.length ? { embeddingHolds } : {}),
         audit,
         alerts,
       });
@@ -292,6 +346,11 @@ export class Recovery {
       const existingGroups = (
         await c.query("SELECT * FROM groups ORDER BY id FOR UPDATE")
       ).rows;
+      // A configured group absent from the backup could otherwise be
+      // created as active at startup, losing a signed pause or deletion.
+      const groupIDs = new Set(existingGroups.map((g) => g.id));
+      if (journal.groups.some((g) => !groupIDs.has(g.id)))
+        throw new Error("journal_identities_missing_from_backup");
       for (const g of existingGroups) {
         const current = groups.get(g.id);
         const state =
@@ -315,6 +374,10 @@ export class Recovery {
           ],
         );
       }
+      await c.query(
+        "UPDATE groups SET booking_only=true WHERE id=ANY($1::uuid[])",
+        [journal.groups.filter((g) => g.booking_only).map((g) => g.id)],
+      );
       const oldSources = (
         await c.query("SELECT * FROM sources ORDER BY group_id,id FOR UPDATE")
       ).rows;
@@ -451,7 +514,49 @@ export class Recovery {
       );
       await c.query("DELETE FROM model_steps");
       await c.query("DELETE FROM agent_tools");
-      await c.query("DELETE FROM embedding_documents");
+      // Preserve unresolved charge fences even when rebuilding all vectors.
+      await c.query("DELETE FROM source_vectors");
+      await c.query(
+        "DELETE FROM embedding_documents WHERE isfinite(available_at)",
+      );
+      for (const v of journal.retiredIndexes ?? []) {
+        await c.query(
+          "INSERT INTO embedding_versions(id,channel_id,provider,model,response_model,dimensions,chunker,state,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,'retired',$8) ON CONFLICT(id) DO UPDATE SET state='retired'",
+          [
+            v.version,
+            v.channel_id,
+            v.provider,
+            v.model,
+            v.response_model,
+            v.dimensions,
+            v.chunker,
+            this.store.now(),
+          ],
+        );
+      }
+      for (const hold of journal.embeddingHolds ?? []) {
+        // A backup may predate the call or even the index version. Restore
+        // only the charge hold. Restored versions cannot activate themselves.
+        await c.query(
+          "INSERT INTO embedding_versions(id,channel_id,provider,model,response_model,dimensions,chunker,state,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,'building',$8) ON CONFLICT DO NOTHING",
+          [
+            hold.version,
+            hold.channel_id,
+            hold.provider,
+            hold.model,
+            hold.response_model,
+            hold.dimensions,
+            hold.chunker,
+            this.store.now(),
+          ],
+        );
+        await c.query(
+          `INSERT INTO embedding_documents(source_id,version,source_revision,description_revision,runtime_generation,text_hash,state,available_at)
+        SELECT id,$2,revision,description_revision,$3,$4,'queued','infinity' FROM sources WHERE id=$1 AND state='ready'
+        ON CONFLICT(source_id,version) DO UPDATE SET state='queued',text_hash=EXCLUDED.text_hash,lease_until=NULL,available_at='infinity',fence=embedding_documents.fence+1`,
+          [hold.source_id, hold.version, newGeneration, hold.text_hash],
+        );
+      }
       await c.query(
         "UPDATE jobs SET state='cancelled',fence=fence+1,lease_until=NULL WHERE kind NOT IN ('cleanup','unpublish') AND state NOT IN ('completed','failed')",
       );

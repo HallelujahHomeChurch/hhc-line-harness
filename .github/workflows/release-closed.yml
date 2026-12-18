@@ -108,6 +108,7 @@ jobs:
       HELPER_VEHICLE_SHA256: ${{ inputs.helper_vehicle_sha256 }}
       VEHICLE_PILOT_SHA256: ${{ inputs.vehicle_pilot_sha256 }}
       BOOKING_EXPAND_034: ${{ inputs.booking_expand_034 }}
+      AI_BASE_BINDINGS: ${{ vars.AI_BASE_BINDINGS }}
       RUNTIME_SECRET_URIS: ${{ vars.RUNTIME_SECRET_URIS }}
       API_DATABASE_SECRET_URI: ${{ vars.API_DATABASE_SECRET_URI }}
       MIGRATE_DATABASE_SECRET_URI: ${{ vars.MIGRATE_DATABASE_SECRET_URI }}

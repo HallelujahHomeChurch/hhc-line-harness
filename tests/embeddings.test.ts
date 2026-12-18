@@ -33,10 +33,12 @@ async function fixture(
   let calls = 0;
   const provider = {
     ...config,
-    embed: async (inputs: string[], signal: AbortSignal) => {
+    embed: async (
+      ...[inputs, signal, admission]: Parameters<EmbeddingProvider["embed"]>
+    ) => {
       calls++;
       return embed
-        ? embed(inputs, signal)
+        ? embed(inputs, signal, admission)
         : {
             vectors: inputs.map((text) =>
               text.includes("敬拜") ? [1, 0, 0] : [0, 1, 0],
@@ -100,12 +102,18 @@ test(
       groupId: f.group,
       actorId: "U" + "2".repeat(32),
     });
-    assert.deepEqual(await f.index.search(run, f.group, "敬拜"), [source]);
+    assert.deepEqual(
+      await f.index.search(run, f.group, "敬拜", {}, async () => true),
+      [source],
+    );
     await f.pool.query(
       "UPDATE sources SET state='revoked',revision=revision+1 WHERE id=$1",
       [source],
     );
-    assert.deepEqual(await f.index.search(run, f.group, "敬拜"), []);
+    assert.deepEqual(
+      await f.index.search(run, f.group, "敬拜", {}, async () => true),
+      [],
+    );
     assert.equal(
       (
         await f.pool.query(
@@ -218,11 +226,23 @@ test(
       groupId: f.group,
       actorId: "U" + "2".repeat(32),
     });
-    const unfiltered = await f.index.search(run, f.group, "敬拜");
+    const unfiltered = await f.index.search(
+      run,
+      f.group,
+      "敬拜",
+      {},
+      async () => true,
+    );
     assert.equal(unfiltered.length, 20);
     assert.ok(!unfiltered.includes(target));
     assert.deepEqual(
-      await f.index.search(run, f.group, "敬拜", { kind: "file" }),
+      await f.index.search(
+        run,
+        f.group,
+        "敬拜",
+        { kind: "file" },
+        async () => true,
+      ),
       [target],
     );
   },
@@ -260,5 +280,225 @@ test(
     t.diagnostic(
       "synthetic pgvector engine top-5 30/30; no real model quality claim",
     );
+  },
+);
+
+test(
+  "a revoked source cannot be submitted again on quota continuation",
+  { skip: !databaseEnabled },
+  async (t) => {
+    let f: Awaited<ReturnType<typeof fixture>>,
+      id: string,
+      checked = false,
+      resumed = false;
+    f = await fixture(t, async (_inputs, _signal, admission) => {
+      const { invalidate } = await import("../src/domain/lifecycle.ts");
+      await f.store.transaction((c) =>
+        invalidate(c, id, f.store.now(), "revoked"),
+      );
+      checked = !!admission;
+      await admission!.beforeAzure();
+      resumed = true;
+      throw Error("unexpected_azure");
+    });
+    id = await f.add("fixture");
+    await f.index.prepare();
+    await f.index.processOne();
+    assert.ok(checked);
+    assert.equal(resumed, false);
+  },
+);
+test(
+  "a retired version cannot be submitted again on quota continuation",
+  { skip: !databaseEnabled },
+  async (t) => {
+    let f: Awaited<ReturnType<typeof fixture>>,
+      checked = false,
+      resumed = false;
+    f = await fixture(t, async (_inputs, _signal, admission) => {
+      await f.pool.query(
+        "UPDATE embedding_versions SET state='retired' WHERE id=$1",
+        [config.version],
+      );
+      checked = !!admission;
+      await admission!.beforeAzure();
+      resumed = true;
+      throw Error("unexpected_azure");
+    });
+    await f.add("fixture");
+    await f.index.prepare();
+    await f.index.processOne();
+    assert.ok(checked);
+    assert.equal(resumed, false);
+  },
+);
+test(
+  "a retirement while the budget transfer waits prevents the second request",
+  { skip: !databaseEnabled },
+  async (t) => {
+    let f: Awaited<ReturnType<typeof fixture>>,
+      checked = false,
+      resumed = false;
+    f = await fixture(t, async (_inputs, _signal, admission) => {
+      checked = !!admission;
+      await admission!.beforeAzure();
+      resumed = true;
+      throw Error("unexpected_azure");
+    });
+    await f.add("fixture");
+    await f.index.prepare();
+    const transfer = f.index.budgets.continueAzure.bind(f.index.budgets);
+    f.index.budgets.continueAzure = async (...args) => {
+      await transfer(...args);
+      await f.pool.query(
+        "UPDATE embedding_versions SET state='retired' WHERE id=$1",
+        [config.version],
+      );
+    };
+    await f.index.processOne();
+    assert.ok(checked);
+    assert.equal(resumed, false);
+  },
+);
+
+test(
+  "initial reservation cannot outlive source authorization",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t);
+    const source = await f.add("fixture");
+    await f.index.prepare();
+    const reserve = f.index.budgets.reserve.bind(f.index.budgets);
+    f.index.budgets.reserve = async (...args) => {
+      const result = await reserve(...args);
+      await f.pool.query(
+        "UPDATE sources SET state='revoked',revision=revision+1 WHERE id=$1",
+        [source],
+      );
+      return result;
+    };
+    await f.index.processOne();
+    assert.equal(f.calls(), 0);
+    assert.equal(
+      (await f.pool.query("SELECT state FROM model_calls")).rows[0].state,
+      "settled",
+    );
+  },
+);
+
+test(
+  "unknown usage and interrupted dispatch stay fenced after lease expiry",
+  { skip: !databaseEnabled },
+  async (t) => {
+    let pending = false;
+    const f = await fixture(t, async () => {
+      pending = (
+        await f.pool.query(
+          "SELECT available_at='infinity' AS held FROM embedding_documents",
+        )
+      ).rows[0].held;
+      throw Error("lost_response");
+    });
+    await f.add("fixture");
+    await f.index.prepare();
+    await f.index.processOne();
+    assert.equal(pending, true);
+    await f.pool.query(
+      "UPDATE embedding_documents SET available_at=available_at-interval '2 hours'",
+    );
+    assert.equal(await f.index.processOne(), false);
+    await f.pool.query(
+      "UPDATE embedding_documents SET state='processing',lease_until=now()-interval '1 hour'",
+    );
+    assert.equal(await f.index.processOne(), false);
+    await f.pool.query(
+      "UPDATE runtime_state SET generation=generation+1;UPDATE source_indexes SET runtime_generation=runtime_generation+1",
+    );
+    assert.equal(await f.index.processOne(), false);
+    assert.equal(f.calls(), 1);
+  },
+);
+
+for (const mode of ["database", "configuration", "during-reservation"])
+  test(
+    "booking-only group blocks embeddings via " + mode,
+    { skip: !databaseEnabled },
+    async (t) => {
+      const f = await fixture(t);
+      await f.add("fixture");
+      await f.index.prepare();
+      const restrict = () =>
+        f.pool.query("UPDATE groups SET booking_only=true WHERE id=$1", [
+          f.group,
+        ]);
+      if (mode === "configuration")
+        (f.store.bookingOnlyGroups as Set<string>).add(f.group);
+      else if (mode === "database") await restrict();
+      else {
+        const reserve = f.index.budgets.reserve.bind(f.index.budgets);
+        f.index.budgets.reserve = async (...args) => {
+          const result = await reserve(...args);
+          await restrict();
+          return result;
+        };
+      }
+      await f.index.processOne();
+      assert.equal(f.calls(), 0);
+    },
+  );
+test(
+  "editing a tail cannot replay an ambiguous batch",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t, async () => {
+      throw Error("lost");
+    });
+    await f.add("sample ".repeat(2000));
+    await f.index.prepare();
+    await f.index.processOne();
+    await f.pool.query(
+      "UPDATE source_indexes SET extracted_text=extracted_text||'new tail'",
+    );
+    assert.equal(await f.index.processOne(), false);
+    assert.equal(f.calls(), 1);
+  },
+);
+
+test(
+  "a dispatch hold committed while waiting for the document lock prevents a second claim",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const f = await fixture(t);
+    await f.add("test");
+    await f.index.prepare();
+    assert.equal(await f.index.processOne(), true);
+    await f.pool.query(
+      "UPDATE embedding_documents SET state='processing',lease_until=now()-interval '1 hour'",
+    );
+    const writer = await f.pool.connect();
+    try {
+      await writer.query("BEGIN");
+      await writer.query(
+        "UPDATE embedding_documents SET available_at='infinity'",
+      );
+      const pending = f.index.processOne();
+      let waiting = false;
+      for (let i = 0; i < 100 && !waiting; i++) {
+        waiting = (
+          await writer.query(
+            "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))) AS waiting",
+          )
+        ).rows[0].waiting;
+        if (!waiting) await new Promise((r) => setTimeout(r, 10));
+      }
+      await writer.query("COMMIT");
+      const claimed = await pending;
+      assert.ok(waiting);
+      assert.equal(claimed, false);
+      assert.equal(f.calls(), 1);
+    } finally {
+      await writer.query("ROLLBACK");
+      writer.release();
+    }
   },
 );

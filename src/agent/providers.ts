@@ -1,3 +1,9 @@
+import {
+  privateMode,
+  readBinding,
+  validateBinding,
+} from "../providers/private-ai.ts";
+import { randomUUID } from "node:crypto";
 import OpenAI from "openai";
 import { OpenAIResponsesModel, setTracingDisabled } from "@openai/agents";
 import {
@@ -6,7 +12,7 @@ import {
 } from "@azure/identity";
 import { z } from "zod";
 import type { Price } from "./budgets.ts";
-import type { ModelProviders } from "./model.ts";
+import { UnbilledRejection, type ModelProviders } from "./model.ts";
 import {
   createOpenAiTransport,
   readOpenAiProxyUrl,
@@ -21,7 +27,16 @@ const tariff = z
     cacheWriteLongMicrosPerMillion: z.number().int().positive().safe(),
   })
   .strict();
-export interface AgentConfig {
+interface SharedConfig {
+  shared: { origin: string; token: string };
+  openaiModel: string;
+  azureDeployment: string;
+  openaiPrice: Price;
+  azurePrice: Price;
+  openaiProxyUrl?: never;
+}
+export type AgentConfig = SharedConfig | DirectConfig;
+interface DirectConfig {
   openaiKey: string;
   openaiModel: string;
   openaiProxyUrl?: string;
@@ -43,6 +58,17 @@ export function loadAgentConfig(
     return v;
   };
   try {
+    if (privateMode(env)) {
+      const config: SharedConfig = {
+        shared: readBinding(env, "LINE"),
+        openaiModel: value("OPENAI_MODEL"),
+        azureDeployment: value("AZURE_OPENAI_DEPLOYMENT"),
+        openaiPrice: tariff.parse(JSON.parse(value("OPENAI_TARIFF_JSON"))),
+        azurePrice: tariff.parse(JSON.parse(value("AZURE_OPENAI_TARIFF_JSON"))),
+      };
+      validatePrivate(config);
+      return config;
+    }
     const config = {
       openaiKey: value("OPENAI_API_KEY"),
       openaiModel: value("OPENAI_MODEL"),
@@ -59,7 +85,7 @@ export function loadAgentConfig(
     throw new Error("invalid_agent_config");
   }
 }
-function validate(config: AgentConfig) {
+function validate(config: DirectConfig) {
   readOpenAiProxyUrl(config.openaiProxyUrl);
   const url = new URL(config.azureEndpoint);
   if (
@@ -86,6 +112,7 @@ export function createModelProviders(
   fetcher: typeof fetch = fetch,
   azureToken?: () => Promise<string>,
 ): ModelProviders & { close(): Promise<void> } {
+  if ("shared" in config) return sharedProviders(config, fetcher);
   validate(config);
   const token =
     azureToken ??
@@ -121,6 +148,124 @@ export function createModelProviders(
       model: new OpenAIResponsesModel(secondary, config.azureDeployment),
       name: config.azureDeployment,
       price: config.azurePrice,
+    },
+  };
+}
+
+function validatePrivate(c: SharedConfig) {
+  validateBinding(c.shared);
+  if (
+    ![c.openaiModel, c.azureDeployment].every((m) =>
+      /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(m),
+    )
+  )
+    throw Error("invalid_agent_config");
+}
+
+function sharedProviders(
+  c: SharedConfig,
+  fetcher: typeof fetch,
+): ModelProviders & { close(): Promise<void> } {
+  validatePrivate(c);
+  const endpoint = c.shared.origin + "/priv/v1/line";
+  // Per-call metadata stays local to the request, including concurrent group turns.
+  function model(
+    onResult: (provider: "openai" | "azure") => void,
+    requestId?: string,
+    onRejected?: () => void,
+    beforeAzure?: () => Promise<void>,
+  ) {
+    const client = new OpenAI({
+      baseURL: endpoint,
+      apiKey: "private-service",
+      timeout: 40000,
+      maxRetries: 0,
+      logLevel: "off",
+      fetch: async (input, init) => {
+        if (
+          String(input) !== endpoint + "/responses" ||
+          init?.method !== "POST" ||
+          typeof init.body !== "string"
+        )
+          throw Error("invalid_private_request");
+        const id = requestId ?? randomUUID();
+        const send = (resume = false) =>
+          fetcher(endpoint + "/responses", {
+            method: "POST",
+            redirect: "error",
+            signal: init.signal,
+            body: init.body,
+            headers: {
+              "content-type": "application/json",
+              authorization: "Bearer " + c.shared.token,
+              "x-request-id": id,
+              ...(resume ? { "x-ai-continue": "azure" } : {}),
+              "x-ai-expected-openai": c.openaiModel,
+              "x-ai-expected-azure": c.azureDeployment,
+            },
+          });
+        let response = await send();
+        let resumed = false;
+        if (
+          response.status === 409 &&
+          response.headers.get("x-ai-continue") === "azure" &&
+          response.headers.get("x-ai-outcome") === "unbilled" &&
+          beforeAzure
+        ) {
+          try {
+            await response.body?.cancel();
+            init.signal?.throwIfAborted();
+            await beforeAzure();
+            init.signal?.throwIfAborted();
+          } catch {
+            onRejected?.();
+            throw Error("continuation_rejected");
+          }
+          resumed = true;
+          response = await send(true);
+        }
+        if (!response.ok && response.headers.get("x-ai-outcome") === "unbilled")
+          onRejected?.();
+        if (response.ok) {
+          const selected = response.headers.get("x-ai-provider");
+          if (
+            selected !== (resumed ? "azure" : "openai") ||
+            response.headers.get("x-ai-model") !==
+              (selected === "azure" ? c.azureDeployment : c.openaiModel)
+          )
+            throw Error("unexpected_private_route");
+          onResult(selected);
+        }
+        return response;
+      },
+    });
+    return new OpenAIResponsesModel(client, c.openaiModel);
+  }
+  const adapter = model(() => {});
+  return {
+    close: async () => {},
+    openai: { model: adapter, name: c.openaiModel, price: c.openaiPrice },
+    azure: { model: adapter, name: c.azureDeployment, price: c.azurePrice },
+    shared: async (request, id, beforeAzure) => {
+      let unbilled = false;
+      let provider: "openai" | "azure" | undefined;
+      const response = await model(
+        (selected) => {
+          provider = selected;
+        },
+        id,
+        () => {
+          unbilled = true;
+        },
+        beforeAzure,
+      )
+        .getResponse(request)
+        .catch((err: unknown) => {
+          if (unbilled) throw new UnbilledRejection("private_request_rejected");
+          throw err;
+        });
+      if (!provider) throw Error("unknown_private_route");
+      return { response, provider };
     },
   };
 }
