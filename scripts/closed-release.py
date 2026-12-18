@@ -314,8 +314,8 @@ BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28d
 # Only the immutable pre-transfer API uses the former credentials.
 PRE_TRANSFER_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:f7d6418d257d327a047c50fe8149c7b59177da67c0254085ba74600c8966b17b'
 PRE_VEHICLE_LIFF_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:0b9f081fa48a08a8c64ff40718a386b7add2da2da61d853f858655ede2b51c09'
-# Source e532ac3146758448adc0a14af39abbf07c99bca5, attested by release 49793226132 attempt 1.
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:022d54859f5305a5e67dd2e2a264242d2d399929594a2d746646bfeebe607c43'
+# Source 42ce341fd5d422db1ef7ee2d0ce02bb5ba0e1e86, attested by release 50246825429 attempt 1.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:aacea30941d4195589c21dc07fafebe7181a87223edc3d43a84bd7105e37f332'
 
 # The deployed API already serves the scoped pilot. Both prior and candidate
 # writers must match the exact same reviewed identities and group policy.
