@@ -160,6 +160,10 @@ def render(stage, image, secrets, serving=None):
             tariff = json.dumps({'inputMicrosPerMillion': 1000000, 'outputMicrosPerMillion': 5000000,
                 'cachedInputMicrosPerMillion': 50000, 'cacheWriteMicrosPerMillion': 1250000,
                 'cacheWriteLongMicrosPerMillion': 2500000}, separators=(',', ':'))
+            if shared:
+                tariff = json.dumps({'inputMicrosPerMillion': 2000000, 'outputMicrosPerMillion': 7500000,
+                    'cachedInputMicrosPerMillion': 100000, 'cacheWriteMicrosPerMillion': 2500000,
+                    'cacheWriteLongMicrosPerMillion': 5000000}, separators=(',', ':'))
             values.update({'AGENT_ENABLED': 'true', 'OPENAI_MODEL': 'gpt-6.1-terra',
                 'AZURE_OPENAI_DEPLOYMENT': 'hhc-bulletin-ai',
                 'OPENAI_TARIFF_JSON': tariff, 'AZURE_OPENAI_TARIFF_JSON': tariff})
@@ -314,8 +318,8 @@ BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28d
 # Only the immutable pre-transfer API uses the former credentials.
 PRE_TRANSFER_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:f7d6418d257d327a047c50fe8149c7b59177da67c0254085ba74600c8966b17b'
 PRE_VEHICLE_LIFF_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:0b9f081fa48a08a8c64ff40718a386b7add2da2da61d853f858655ede2b51c09'
-# Source e532ac3146758448adc0a14af39abbf07c99bca5, attested by release 49793226132 attempt 1.
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:022d54859f5305a5e67dd2e2a264242d2d399929594a2d746646bfeebe607c43'
+# Source 42ce341fd5d422db1ef7ee2d0ce02bb5ba0e1e86, attested by release 50246825429 attempt 1.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:aacea30941d4195589c21dc07fafebe7181a87223edc3d43a84bd7105e37f332'
 
 # The deployed API already serves the scoped pilot. Both prior and candidate
 # writers must match the exact same reviewed identities and group policy.
@@ -421,7 +425,7 @@ def verify_failed_candidate(actual, revisions, image, secrets, serving):
         raise ValueError('incomplete failed candidate evidence')
 
 
-def verify_serving_writers(image, secrets, serving, base_image, recover=False):
+def verify_serving_writers(image, secrets, serving, base_image, recover=False, *, pause=False):
     if not serving:
         raise ValueError('missing serving admission settings')
     require_vehicle_scope(serving, base_image == APPLICATION_BASE_IMAGE and image != base_image)
@@ -438,6 +442,8 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False):
         verify_writer_env(template, expected['properties']['template'], stage if execution else None)
         return containers[0]['image']
     for stage in ['api','worker','embedding']:
+        if pause and stage == 'embedding':
+            pause_embedding(image, secrets, serving)
         name = 'hhc-line-harness-' + stage
         command = ['containerapp'] + ([] if stage == 'api' else ['job'])
         actual = az(*command, 'show', '-g', GROUP, '-n', name)
@@ -511,6 +517,67 @@ def check_schema_preview(preview, image):
 
 
 
+def check_pause_preview(preview):
+    check_preview(preview, "embedding")
+    target = resource_id("embedding").lower()
+    change = next(c for c in preview["changes"] if c["resourceId"].lower() == target)
+    before = json.loads(json.dumps(change.get("before")))
+    if change["changeType"] != "Modify" or not before or not change.get("after"):
+        raise ValueError("missing schedule transition evidence")
+    config = before["properties"]["configuration"]
+    if (before["properties"]["template"]["containers"][0]["image"] != APPLICATION_BASE_IMAGE
+            or config["triggerType"] != "Schedule" or config.get("manualTriggerConfig")
+            or config.pop("scheduleTriggerConfig") != {"cronExpression":"*/15 * * * *","parallelism":1,"replicaCompletionCount":1}):
+        raise ValueError("unexpected incumbent schedule")
+    config.update(triggerType="Manual", manualTriggerConfig={"parallelism":1,"replicaCompletionCount":1})
+    if before != change["after"]:
+        raise ValueError("preview exceeds trigger-only change")
+
+
+def pause_embedding(image, secrets, serving):
+    # Only the pinned application-only migration can start the transition.
+    name = "hhc-line-harness-embedding"
+    job = ("containerapp","job","show","-g",GROUP,"-n",name)
+    live = az(*job)
+    if live["id"].lower() != resource_id("embedding").lower():
+        raise ValueError("unexpected embedding job")
+    current = live["properties"]["template"]["containers"][0]["image"]
+    if current == image:
+        verify(live, render("embedding", image, secrets, serving)["resources"][0])
+        return  # already finished on a previous attempt
+    if current != APPLICATION_BASE_IMAGE:
+        raise ValueError("unapproved embedding job image")
+    old = writer_bindings(current, image, secrets, APPLICATION_BASE_IMAGE)
+    manifest = render("embedding", current, old, serving)
+    expected = manifest["resources"][0]
+    if live["properties"]["configuration"]["triggerType"] == "Schedule":
+        scheduled = json.loads(json.dumps(expected))
+        cfg = scheduled["properties"]["configuration"]
+        cfg.pop("manualTriggerConfig")
+        cfg.update(triggerType="Schedule",scheduleTriggerConfig={"cronExpression":"*/15 * * * *","parallelism":1,"replicaCompletionCount":1})
+        verify(live, scheduled)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pause.json"
+            path.write_text(json.dumps(manifest))
+            preview = az("deployment","group","what-if","-g",GROUP,"--template-file",str(path),
+                         "--result-format","FullResourcePayloads","--no-pretty-print")
+            check_pause_preview(preview)
+            verify(az(*job), scheduled)
+            az("deployment","group","create","-g",GROUP,"-n","harness-ai-pause",
+               "--mode","Incremental","--template-file",str(path))
+    paused = az(*job)
+    verify(paused, expected)
+    if paused["properties"]["configuration"].get("scheduleTriggerConfig"):
+        raise ValueError("embedding schedule still present")
+    for attempt in range(46):
+        runs = az("containerapp","job","execution","list","-g",GROUP,"-n",name)
+        if isinstance(runs,list) and all(x["properties"]["status"] in ("Succeeded","Stopped","Failed") for x in runs):
+            return
+        if attempt < 45:
+            time.sleep(15)
+    raise ValueError("embedding drain timed out")
+
+
 def await_api_drain(ready):
     # Readiness can precede retirement of the previous API. This is a wait,
     # never a substitute for the worker step's independent writer checks.
@@ -556,7 +623,13 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
         retry = os.environ.get('GITHUB_RUN_ATTEMPT', '')
         recover = application_only and stage in ('api','migrate') and retry.isdecimal() and int(retry) > 1
         check_writers = check_writers_after_cutover if application_only and stage == 'worker' else verify_serving_writers
-        stranded = check_writers(image, secrets, serving, APPLICATION_BASE_IMAGE if application_only else BOOKING_BASE_IMAGE, recover)
+        if application_only and stage == 'migrate' and os.environ.get("AI_BASE_BINDINGS"):
+            # Check every new reference before modifying the incumbent schedule.
+            for target in ("api","worker","embedding"):
+                render(target, image, secrets, serving)
+            stranded = verify_serving_writers(image, secrets, serving, APPLICATION_BASE_IMAGE, recover, pause=True)
+        else:
+            stranded = check_writers(image, secrets, serving, APPLICATION_BASE_IMAGE if application_only else BOOKING_BASE_IMAGE, recover)
         if stranded and stage == 'api':
             run = os.environ.get('GITHUB_RUN_ID','')
             if not re.fullmatch('[0-9]{1,16}', run) or not re.fullmatch('[0-9]{1,4}', retry):
