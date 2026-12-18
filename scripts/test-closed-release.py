@@ -350,7 +350,7 @@ class ReleaseTest(unittest.TestCase):
             writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True)
 
     def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
-        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:9a2075378e5c742b3585610658742d666b42fa65917246c05a90381d84b87a80')
+        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:022d54859f5305a5e67dd2e2a264242d2d399929594a2d746646bfeebe607c43')
         expected = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
         expected['id'] = release.resource_id('migrate')
         expected['properties']['template']['containers'][0]['command'].append('verify-applied')
@@ -362,6 +362,7 @@ class ReleaseTest(unittest.TestCase):
             lambda r: r['properties'].update(environmentId='other'),
             lambda r: r['identity'].update(type='SystemAssigned'),
             lambda r: r['properties']['template']['containers'][0].update(command=['other']),
+            lambda r: r['properties']['template']['containers'][0].update(image='alive.azurecr.io/hhc-line-harness@sha256:9a2075378e5c742b3585610658742d666b42fa65917246c05a90381d84b87a80'),
         ]:
             actual = json.loads(json.dumps(expected))
             alter(actual)
