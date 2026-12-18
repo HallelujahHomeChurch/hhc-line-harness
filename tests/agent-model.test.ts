@@ -10,7 +10,7 @@ import {
 import { database, databaseEnabled } from "./database.ts";
 import { ReplyTokenCipher } from "../src/reply/token.ts";
 import { Store } from "../src/persistence/store.ts";
-import { Budgets } from "../src/agent/budgets.ts";
+import { Budgets, taipeiMonth } from "../src/agent/budgets.ts";
 import { BudgetModel } from "../src/agent/model.ts";
 const request: ModelRequest = {
   input: "find file",
@@ -398,3 +398,40 @@ for (const phase of ["initial", "continuation"])
       assert.equal(sent, false);
     },
   );
+
+test(
+  "only legacy direct routing can continue after its local OpenAI monthly reservation is denied",
+  { skip: !databaseEnabled },
+  async (t) => {
+    let azureCalls = 0;
+    const unexpected = model(async () => {
+      throw new Error("unexpected_openai");
+    });
+    for (const shared of [false, true]) {
+      const f = await fixture(
+        t,
+        unexpected,
+        model(async () => {
+          azureCalls++;
+          return response();
+        }),
+      );
+      const m = f.make();
+      if (shared)
+        m.providers.shared = async () => {
+          throw new Error("unexpected_shared");
+        };
+      await f.pool.query(
+        "INSERT INTO model_months(provider,month,charged_micros,reserved_micros) VALUES('openai',$1,500000000,0)",
+        [taipeiMonth(f.store.now())],
+      );
+      if (shared)
+        await assert.rejects(
+          m.getResponse(request),
+          /provider_budget_exhausted/,
+        );
+      else await m.getResponse(request);
+      assert.equal(azureCalls, 1);
+    }
+  },
+);

@@ -11,6 +11,7 @@ import {
 } from "@openai/agents";
 import {
   Budgets,
+  ProviderBudgetExhausted,
   type Provider,
   type Price,
   type TokenUsage,
@@ -132,7 +133,6 @@ function retryable(e: unknown) {
   if (!(e instanceof Error)) return false;
   const status = "status" in e ? e.status : undefined;
   return (
-    e.message === "provider_budget_exhausted" ||
     e instanceof APIConnectionError ||
     status === 429 ||
     (typeof status === "number" && status >= 500 && status <= 599)
@@ -225,11 +225,13 @@ export class BudgetModel implements Model {
     for (;;) {
       let callId: string | undefined;
       let sent = false;
+      let reserving = false;
       try {
         await this.authorize();
         const selected = this.providers[provider];
         const id = randomUUID();
         // UTF-8 bytes upper-bound text BPE tokens; allow additional serialized protocol overhead.
+        reserving = true;
         await this.budgets.reserve({
           id,
           runId: this.runId,
@@ -240,6 +242,7 @@ export class BudgetModel implements Model {
           maxOutputTokens: 2048,
           price: selected.price,
         });
+        reserving = false;
         callId = id;
         await this.authorize();
         const remaining =
@@ -315,10 +318,11 @@ export class BudgetModel implements Model {
           else await this.budgets.unknown(callId);
         }
         if (
-          !sent ||
           this.providers.shared ||
           provider !== "openai" ||
-          !retryable(e)
+          !(sent
+            ? retryable(e)
+            : reserving && e instanceof ProviderBudgetExhausted)
         )
           throw e;
         await this.budgets.store.transaction(async (c) => {

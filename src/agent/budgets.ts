@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { PoolClient } from "pg";
 import type { Store } from "../persistence/store.ts";
+export class ProviderBudgetExhausted extends Error {}
 export type Provider = "openai" | "azure";
 export interface Price {
   inputMicrosPerMillion: number;
@@ -239,7 +240,7 @@ export class Budgets {
       const exposure =
         BigInt(row.charged_micros) + BigInt(row.reserved_micros) + reserve;
       if (input.provider === "openai" && exposure > 500_000_000n)
-        throw new Error("provider_budget_exhausted");
+        throw new ProviderBudgetExhausted("provider_budget_exhausted");
       await c.query(
         "UPDATE model_months SET reserved_micros=reserved_micros+$3 WHERE provider=$1 AND month=$2",
         [input.provider, month, reserve.toString()],
