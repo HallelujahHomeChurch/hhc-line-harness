@@ -446,6 +446,8 @@ export async function retirementBlockers(
     await client.query(
       "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
     );
+    // Never grant credit for rollback time elapsed after this snapshot.
+    const beforeSnapshot = store.now().getTime();
     const current = (
       await client.query(
         `SELECT 1 FROM legacy_handoffs h JOIN runtime_state r ON h.generation=r.generation
@@ -463,7 +465,7 @@ export async function retirementBlockers(
     const parsed = retirementEvidenceSchema.safeParse(input);
     const blockers: string[] = [];
     if (!parsed.success) blockers.push("missing_retirement_evidence");
-    else if (new Date(parsed.data.rollbackUntil) > now)
+    else if (Date.parse(parsed.data.rollbackUntil) > beforeSnapshot)
       blockers.push("rollback_window_open");
     if (!current) blockers.push("handoff_incomplete");
     let cleanupOutstanding = false;

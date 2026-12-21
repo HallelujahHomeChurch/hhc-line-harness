@@ -298,8 +298,8 @@ test(
       externalEffectsReconciled: proof,
       compatibleRollback: proof,
     });
-    const check = () =>
-      retirementBlockers(f.store, {
+    const check = (store = f.store, rollbackUntil = f.entry.publishedAt) =>
+      retirementBlockers(store, {
         featuresDecided: proof,
         consumersMigrated: proof,
         lifecycleOwnersAccepted: proof,
@@ -308,12 +308,25 @@ test(
         legacyCredentialsRejected: proof,
         legacySchedulersDisabled: proof,
         productionAccepted: proof,
-        rollbackUntil: f.entry.publishedAt,
+        rollbackUntil,
       });
     await f.pool.query("UPDATE runtime_state SET mode='restoring'");
     assert.deepEqual(await check(), ["handoff_incomplete"]);
     await f.pool.query("UPDATE runtime_state SET mode='open'");
     assert.deepEqual(await check(), []);
+    // Both deadlines pass while the snapshot is being read. Retirement
+    // requires the window to have closed before the snapshot AND no due work
+    // at the end of the read.
+    const clock = new Date(f.now);
+    const crossing = new Store(f.pool, undefined, "channel", () => {
+      const observed = new Date(clock);
+      clock.setTime(Date.parse(f.entry.expiresAt));
+      return observed;
+    });
+    assert.deepEqual(await check(crossing, f.entry.expiresAt), [
+      "rollback_window_open",
+      "cleanup_unconfirmed",
+    ]);
     f.now.setTime(Date.parse(f.entry.expiresAt));
     assert.deepEqual(await check(), ["cleanup_unconfirmed"]);
     assert.deepEqual(await f.handoff.pending(), []);
