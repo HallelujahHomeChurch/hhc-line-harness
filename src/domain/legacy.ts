@@ -440,39 +440,60 @@ export async function retirementBlockers(
   store: Store,
   input: unknown,
 ): Promise<string[]> {
-  const parsed = retirementEvidenceSchema.safeParse(input);
-  const blockers: string[] = [];
-  if (!parsed.success) blockers.push("missing_retirement_evidence");
-  else if (new Date(parsed.data.rollbackUntil) > store.now())
-    blockers.push("rollback_window_open");
-  const h = (
-    await store.pool.query(
-      "SELECT state,generation FROM legacy_handoffs WHERE channel_id=$1",
-      [store.channelId],
-    )
-  ).rows[0];
-  const runtime = (
-    await store.pool.query("SELECT generation FROM runtime_state")
-  ).rows[0];
-  if (!h || h.state !== "active" || h.generation !== runtime.generation)
-    blockers.push("handoff_incomplete");
-  const rows = (
-    await store.pool.query(
-      "SELECT manifest,cleanup_state,reconciliations FROM legacy_sources WHERE channel_id=$1",
-      [store.channelId],
-    )
-  ).rows;
-  if (rows.some((r) => r.cleanup_state === "pending"))
-    blockers.push("cleanup_unconfirmed");
-  if (
-    rows.some((r) =>
-      entrySchema
-        .parse(r.manifest)
-        .publications.some(
-          (p, i) => p.outcome === "unknown" && !r.reconciliations[i],
-        ),
-    )
-  )
-    blockers.push("publication_unknown");
-  return blockers;
+  // The CLI pool has one connection. Keep all reads on the same snapshot,
+  // even if recovery or an expiry sweep commits during this check.
+  return store.transaction(async (client) => {
+    await client.query(
+      "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+    );
+    const current = (
+      await client.query(
+        `SELECT 1 FROM legacy_handoffs h JOIN runtime_state r ON h.generation=r.generation
+         WHERE h.channel_id=$1 AND h.state='active' AND r.mode <> 'restoring'`,
+        [store.channelId],
+      )
+    ).rowCount;
+    const rows = (
+      await client.query(
+        "SELECT manifest,state,cleanup_state,cleanup_receipt,reconciliations FROM legacy_sources WHERE channel_id=$1",
+        [store.channelId],
+      )
+    ).rows;
+    const now = store.now();
+    const parsed = retirementEvidenceSchema.safeParse(input);
+    const blockers: string[] = [];
+    if (!parsed.success) blockers.push("missing_retirement_evidence");
+    else if (new Date(parsed.data.rollbackUntil) > now)
+      blockers.push("rollback_window_open");
+    if (!current) blockers.push("handoff_incomplete");
+    let cleanupOutstanding = false;
+    let unknown = false;
+    for (const row of rows) {
+      const entry = entrySchema.parse(row.manifest);
+      if (row.state === "active") {
+        // A sweep processes a bounded batch; an overdue row may still look active.
+        if (
+          new Date(entry.expiresAt) <= now ||
+          row.cleanup_state !== "not_required"
+        )
+          cleanupOutstanding = true;
+      } else if (
+        row.cleanup_state !== "completed" ||
+        !proof.safeParse(row.cleanup_receipt).success
+      ) {
+        cleanupOutstanding = true;
+      }
+      if (
+        entry.publications.some(
+          (p, i) =>
+            p.outcome === "unknown" &&
+            !resolutionSchema.safeParse(row.reconciliations[i]).success,
+        )
+      )
+        unknown = true;
+    }
+    if (cleanupOutstanding) blockers.push("cleanup_unconfirmed");
+    if (unknown) blockers.push("publication_unknown");
+    return blockers;
+  });
 }

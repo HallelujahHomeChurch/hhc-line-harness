@@ -70,3 +70,13 @@ Unknown publication outcomes stay unknown until `pnpm legacy reconcile SOURCE_ID
 `pnpm legacy retirement-check EVIDENCE_FILE` reports blockers and returns nonzero until handoff, unknown publications, pending cleanup, rollback deadline and all evidence fields pass. Required evidence: `featuresDecided`, `consumersMigrated`, `lifecycleOwnersAccepted`, `outboxDrained`, `restoreAccepted`, `legacyCredentialsRejected`, `legacySchedulersDisabled`, `productionAccepted`, plus `rollbackUntil` in UTC.
 
 This is a checklist validator, not authority to revoke credentials, disable jobs or archive repositories. A passing synthetic fixture is not actual retirement. Keep old code/resources and clean unmerged worktrees until real acceptance, explicit scope and bounded rollback are satisfied. Presenter releases remain Ray's responsibility.
+
+### Lifecycle acceptance before removing the relay
+
+Review of legacy source at `f3e39fe` found additional gates beyond the original inventory. Record each channel's owner, current route, accepted replacement or approved stop, verification evidence, rollback target and deadline. Never record raw webhook payloads, filenames or credentials.
+
+- Helper handoff still runs legacy quote and media lifecycle processing before forwarding the signed batch. Reconcile legacy unsends, departure events and outstanding external effects with the retained cleanup owner. Test a repeated mixed batch and verify denial before ordinary work, one publication or reply at most, and no revived item after restore.
+- Verify the disposition of main separately. The handoff branch can acknowledge an ignored event. An HTTP 200 alone cannot demonstrate feature parity.
+- Inventory `POST /api/line/webhook/booking-vehicle` and `POST /api/line/webhook/booking-venue` independently, including standby and test channels. Confirm each active channel's own signing, destination, group scope, LIFF binding and single reservation outcome before switching that path. Leave unused channels disabled.
+
+The read-only retirement check evaluates one database snapshot. A restoring runtime blocks handoff. An active source at or past its deadline blocks retirement even before the next bounded sweep. A terminal source needs completed cleanup with a valid receipt digest. Reconcile unknown publications using the original owner's evidence. The check never performs a sweep, acknowledges cleanup or changes admission. Re-run after lifecycle work and immediately before retirement while the old writers remain fenced.
