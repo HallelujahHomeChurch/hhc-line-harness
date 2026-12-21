@@ -112,6 +112,12 @@ def render(stage, image, secrets, serving=None):
     if stage == 'worker':
         bindings = {'LINE_DOWNLOAD_ACCESS_TOKEN': 'download-token'}
     keys += list(bindings.values())
+    if stage == "api" and serving and "RETAINED_AI_CATALOG" in os.environ:
+        # Keep the app-wide recovery references last, exactly as in release
+        # 50310821470. Neither serving revision receives direct credentials.
+        old = retained_catalog(secrets)
+        secrets = secrets | old
+        keys += sorted(old)
     if stage=="api" and serving and os.environ.get("AI_BASE_BINDINGS"):
         # ACA's identity and secret catalog are app-wide. During transition the
         # old revision must still start, even if the candidate fails to boot.
@@ -319,7 +325,9 @@ BOOKING_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28d
 PRE_TRANSFER_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:f7d6418d257d327a047c50fe8149c7b59177da67c0254085ba74600c8966b17b'
 PRE_VEHICLE_LIFF_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:0b9f081fa48a08a8c64ff40718a386b7add2da2da61d853f858655ede2b51c09'
 # Source 42ce341fd5d422db1ef7ee2d0ce02bb5ba0e1e86, attested by release 50246825429 attempt 1.
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:aacea30941d4195589c21dc07fafebe7181a87223edc3d43a84bd7105e37f332'
+DIRECT_AI_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:aacea30941d4195589c21dc07fafebe7181a87223edc3d43a84bd7105e37f332'
+# Source a488bf8ee1072334ac7a5d01a5e22f98a83ce7c2, Release Harness 50310821470.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:1266b939f63af0f510aef9890be47239507ebff84d6832c1b1f15435c8d861b5'
 
 # The deployed API already serves the scoped pilot. Both prior and candidate
 # writers must match the exact same reviewed identities and group policy.
@@ -359,6 +367,29 @@ def require_vehicle_scope(serving, application_only):
         scope = ':'.join(['helper-vehicle-v1',serving['LINE_CHANNEL_ID'],group,key])
         if hashlib.sha256(scope.encode()).hexdigest() != helper:
             raise ValueError('wrong helper group scope')
+
+
+def retained_catalog(secrets):
+    previous = json.loads(os.environ["RETAINED_AI_CATALOG"])
+    if (os.environ.get("AI_BASE_BINDINGS") or not isinstance(previous, dict)
+            or set(previous) != {"image", "slots"} or previous["image"] != DIRECT_AI_IMAGE
+            or not isinstance(previous["slots"], dict) or set(previous["slots"]) != {"openai-key", "openai-proxy"}
+            or not {"ai-line-token", "ai-embedding-token"} <= secrets.keys()
+            or {"openai-key", "openai-proxy"} & secrets.keys()):
+        raise ValueError("unverified recovery catalog")
+    return previous["slots"]
+
+
+def require_application_release(secrets, serving, image):
+    if (not serving or os.environ.get("APPLICATION_ONLY") != "true"
+            or os.environ.get("FILE_WRITES_LIVE") != "true" or os.environ.get("BOOKING_EXPAND_034") != "false"
+            or image in (DIRECT_AI_IMAGE, APPLICATION_BASE_IMAGE)
+            or not all(os.environ.get(key) for key in ("VEHICLE_PILOT_SHA256","HELPER_VEHICLE_SHA256","HELPER_VEHICLE_LIFF_ID"))):
+        raise ValueError("expected a scoped application-only release")
+    retained_catalog(secrets)
+    require_vehicle_scope(serving, True)
+    for stage in ("api", "worker", "embedding"):
+        render(stage, image, secrets, serving)
 
 
 def writer_bindings(current, image, secrets, base_image):
@@ -677,11 +708,11 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
         check_preview(preview, stage)
         if application_only and stage == 'migrate':
             check_schema_preview(preview, image)
-        if stage == "embedding" and os.environ.get("AI_BASE_BINDINGS"):
+        if stage == "embedding" and (os.environ.get("AI_BASE_BINDINGS") or "RETAINED_AI_CATALOG" in os.environ):
             verify_serving_writers(image,secrets,serving,APPLICATION_BASE_IMAGE)
         az('deployment', 'group', 'create', '-g', GROUP, '-n', 'harness-closed-' + stage,
            '--mode', 'Incremental', '--template-file', str(path))
-        if stage == 'embedding' and os.environ.get('AI_BASE_BINDINGS'):
+        if stage == "embedding" and (os.environ.get("AI_BASE_BINDINGS") or "RETAINED_AI_CATALOG" in os.environ):
             verify_serving_writers(image,secrets,serving,APPLICATION_BASE_IMAGE)
     actual = az(*command, 'show', '-g', GROUP, '-n', name)
     verify(actual, expected)
@@ -732,6 +763,7 @@ if __name__ == '__main__':
         if os.environ.get('SERVING') == 'true':
             secrets.update(json.loads(os.environ['RUNTIME_SECRET_URIS']))
             serving = read_identities()
+        require_application_release(secrets, serving, sys.argv[2])
         deploy(sys.argv[1], sys.argv[2], secrets, serving, os.environ.get('BOOKING_EXPAND_034') == 'true', os.environ.get('APPLICATION_ONLY') == 'true')
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         sys.exit('Closed release failed: ' + type(error).__name__)

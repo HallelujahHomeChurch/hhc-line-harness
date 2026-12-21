@@ -174,6 +174,24 @@ class ReleaseTest(unittest.TestCase):
                 with patch.dict(release.os.environ,HELPER_VEHICLE_LIFF_ID='123456-vehicle'):
                     self.assertNotIn('HELPER_VEHICLE_LIFF_ID',environment(release.PRE_VEHICLE_LIFF_IMAGE))
                     self.assertEqual(environment(IMAGE),dict(target,HELPER_VEHICLE_LIFF_ID='123456-vehicle'))
+                    direct_slots = {k:v for k,v in secrets.items() if k in ("openai-key","openai-proxy")}
+                    shared = {k:v for k,v in secrets.items() if k not in direct_slots}
+                    shared.update({"ai-"+k+"-token":"https://alive-vault.vault.azure.net/secrets/hhc-ai-api-"+k+"-token/"+"a"*32 for k in ["line","embedding"]})
+                    approved = dict(RETAINED_AI_CATALOG=json.dumps(dict(image=release.DIRECT_AI_IMAGE,slots=direct_slots)),
+                                    APPLICATION_ONLY="true",FILE_WRITES_LIVE="true",BOOKING_EXPAND_034="false")
+                    with patch.dict(release.os.environ,approved), patch.dict(secrets,shared,clear=True):
+                        release.require_application_release(secrets,private_scope,IMAGE)
+                        check(application=True,target=private_scope,previous=private_scope)
+                        for key in (*approved,"VEHICLE_PILOT_SHA256","HELPER_VEHICLE_SHA256","HELPER_VEHICLE_LIFF_ID"):
+                            with patch.dict(release.os.environ,{key:""}), self.assertRaises(ValueError):
+                                release.require_application_release(secrets,private_scope,IMAGE)
+                        for digest in (release.APPLICATION_BASE_IMAGE,release.DIRECT_AI_IMAGE):
+                            with self.assertRaises(ValueError):
+                                release.require_application_release(secrets,private_scope,digest)
+                        def drift(apps, revisions, executions):
+                            apps['api']['properties']['configuration']['secrets'][-1]['keyVaultUrl'] += '0'
+                        with self.assertRaises(ValueError):
+                            check(drift,application=True,target=private_scope,previous=private_scope)
                     check(application=True,target=private_scope,previous=private_scope)
                     with self.assertRaises(ValueError):
                         release.require_vehicle_scope(dict(private_scope,LINE_LIFF_ID='123456-vehicle'),True)
@@ -367,7 +385,7 @@ class ReleaseTest(unittest.TestCase):
             writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True)
 
     def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
-        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:aacea30941d4195589c21dc07fafebe7181a87223edc3d43a84bd7105e37f332')
+        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:1266b939f63af0f510aef9890be47239507ebff84d6832c1b1f15435c8d861b5')
         expected = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
         expected['id'] = release.resource_id('migrate')
         expected['properties']['template']['containers'][0]['command'].append('verify-applied')
@@ -459,6 +477,32 @@ class ReleaseTest(unittest.TestCase):
                     release.writer_bindings(release.BOOKING_BASE_IMAGE,IMAGE,new,base)
                 with self.assertRaises(ValueError):
                     release.writer_bindings(base,IMAGE,new|old,base)
+
+    def test_preserve_shared_runtime_and_rollback_catalog(self):
+        settings = dict(LINE_CHANNEL_ID="U"+"a"*32,LINE_BOT_ID="U"+"a"*32,LINE_LOGIN_CHANNEL_ID="123",HARNESS_RUNTIME_GENERATION="2")
+        common = SECRETS | {k:"https://alive-vault.vault.azure.net/secrets/hhc-line-harness-"+k+"/"+"b"*32 for k in ["api-line-token","reply-key","source-gate-token","account-token","gateway-token","audit-token"]}
+        direct = {k:"https://alive-vault.vault.azure.net/secrets/hhc-line-harness-"+k+"/"+"b"*32 for k in ["openai-key","openai-proxy"]}
+        private = {"ai-"+k+"-token":"https://alive-vault.vault.azure.net/secrets/hhc-ai-api-"+k+"-token/"+"a"*32 for k in ["line","embedding"]}
+        base = release.APPLICATION_BASE_IMAGE
+        settings["EMBEDDING_CLIENT_ID"] = "11111111-1111-4111-8111-111111111111"
+        previous = {"image":"alive.azurecr.io/hhc-line-harness@sha256:aacea30941d4195589c21dc07fafebe7181a87223edc3d43a84bd7105e37f332","slots":direct}
+        with patch.dict(release.os.environ, RETAINED_AI_CATALOG=json.dumps(previous)):
+            for digest in (base, IMAGE):
+                app = release.render("api",digest,common|private,settings)["resources"][0]
+                cfg = app["properties"]["configuration"]
+                self.assertEqual({s["name"]:s["keyVaultUrl"] for s in cfg["secrets"] if s["name"] in direct|private}, direct|private)
+                env = app["properties"]["template"]["containers"][0]["env"]
+                self.assertEqual({e.get("secretRef") for e in env} & set(direct|private), set(private))
+                job = release.render("embedding",digest,common|private,settings)["resources"][0]
+                self.assertEqual(job["properties"]["configuration"]["triggerType"],"Schedule")
+            with self.assertRaises(ValueError):
+                release.render("api",base,common|direct,settings)
+            for bad in (previous|{"image":base}, previous|{"cleanup":True}, previous|{"retained":private},
+                        previous|{"slots":private}, previous|{"slots":direct|{"openai-key":"invalid"}}, {}):
+                with patch.dict(release.os.environ, RETAINED_AI_CATALOG=json.dumps(bad)), self.assertRaises(ValueError):
+                    release.render("api",base,common|private,settings)
+            with patch.dict(release.os.environ,AI_BASE_BINDINGS=json.dumps(previous)), self.assertRaises(ValueError):
+                release.render("api",base,common|private,settings)
 
     def test_transition_keeps_exact_old_catalog_until_separate_cleanup(self):
         settings = dict(LINE_CHANNEL_ID="U"+"a"*32,LINE_BOT_ID="U"+"a"*32,LINE_LOGIN_CHANNEL_ID="123",HARNESS_RUNTIME_GENERATION="2")
