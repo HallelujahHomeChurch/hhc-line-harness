@@ -34,3 +34,6 @@ assert 'LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}'
 assert "HELPER_VEHICLE_SHA256: ${{ inputs.helper_vehicle_sha256 }}" in workflow
 
 assert "HELPER_VEHICLE_LIFF_ID: ${{ inputs.helper_vehicle_liff_id }}" in workflow
+
+assert 'RETAINED_AI_CATALOG: ${{ vars.AI_BASE_BINDINGS }}' in workflow
+assert 'AI_BASE_BINDINGS:' not in workflow
