@@ -204,6 +204,13 @@ test(
       rollbackUntil: new Date(f.now.getTime() + 86400000).toISOString(),
     });
     assert.ok(result.includes("rollback_window_open"));
+    assert.ok(!result.includes("publication_unknown"));
+    await f.pool.query("UPDATE legacy_sources SET reconciliations=$1", [
+      { 0: { outcome: "absent" } },
+    ]);
+    assert.ok(
+      (await retirementBlockers(f.store, {})).includes("publication_unknown"),
+    );
   },
 );
 
@@ -273,5 +280,62 @@ test(
       (await f.pool.query("SELECT mode FROM runtime_state")).rows[0].mode,
       "closed",
     );
+  },
+);
+
+test(
+  "retirement checks runtime and due cleanup before the sweep, without writes",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const { retirementBlockers } = await import("../src/domain/legacy.ts");
+    const f = await fixture(t);
+    f.entry.publications = [];
+    const digest = await f.handoff.import(f.manifest);
+    await f.handoff.freeze(digest, proof);
+    await f.handoff.activate(digest, {
+      consumerAcceptance: proof,
+      intentsCancelled: proof,
+      externalEffectsReconciled: proof,
+      compatibleRollback: proof,
+    });
+    const check = (store = f.store, rollbackUntil = f.entry.publishedAt) =>
+      retirementBlockers(store, {
+        featuresDecided: proof,
+        consumersMigrated: proof,
+        lifecycleOwnersAccepted: proof,
+        outboxDrained: proof,
+        restoreAccepted: proof,
+        legacyCredentialsRejected: proof,
+        legacySchedulersDisabled: proof,
+        productionAccepted: proof,
+        rollbackUntil,
+      });
+    await f.pool.query("UPDATE runtime_state SET mode='restoring'");
+    assert.deepEqual(await check(), ["handoff_incomplete"]);
+    await f.pool.query("UPDATE runtime_state SET mode='open'");
+    assert.deepEqual(await check(), []);
+    // Both deadlines pass while the snapshot is being read. Retirement
+    // requires the window to have closed before the snapshot AND no due work
+    // at the end of the read.
+    const clock = new Date(f.now);
+    const crossing = new Store(f.pool, undefined, "channel", () => {
+      const observed = new Date(clock);
+      clock.setTime(Date.parse(f.entry.expiresAt));
+      return observed;
+    });
+    assert.deepEqual(await check(crossing, f.entry.expiresAt), [
+      "rollback_window_open",
+      "cleanup_unconfirmed",
+    ]);
+    f.now.setTime(Date.parse(f.entry.expiresAt));
+    assert.deepEqual(await check(), ["cleanup_unconfirmed"]);
+    assert.deepEqual(await f.handoff.pending(), []);
+    await sweepExpired(f.store);
+    assert.deepEqual(await check(), ["cleanup_unconfirmed"]);
+    const [pending] = await f.handoff.pending();
+    await f.handoff.acknowledge(f.entry.id, pending.revision, proof);
+    assert.deepEqual(await check(), []);
+    await f.pool.query("UPDATE legacy_sources SET cleanup_receipt=NULL");
+    assert.deepEqual(await check(), ["cleanup_unconfirmed"]);
   },
 );
