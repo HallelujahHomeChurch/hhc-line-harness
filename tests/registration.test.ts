@@ -737,6 +737,7 @@ test(
     for (const mode of [
       "success",
       "changed",
+      "group_changed",
       "partial",
       "unknown",
       "reply_failed",
@@ -794,6 +795,8 @@ test(
         f.state.failSend = mode === "reply_failed";
         f.state.afterSend = async () => {
           changed = mode === "changed";
+          if (mode === "group_changed")
+            await f.pool.query("UPDATE groups SET revision=revision+1");
         };
         const confirmation = f.registration.confirm(
           f.intent,
@@ -806,7 +809,11 @@ test(
         else await assert.rejects(confirmation);
         assert.equal(
           calls,
-          mode === "changed" || mode === "reply_failed" ? 0 : 1,
+          mode === "changed" ||
+            mode === "group_changed" ||
+            mode === "reply_failed"
+            ? 0
+            : 1,
         );
         const g = (await f.pool.query("SELECT state,acl_revision FROM groups"))
           .rows[0];

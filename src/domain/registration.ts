@@ -691,6 +691,12 @@ ${sharing}
     await this.current(pending, lineId, groupId);
     let approved = pending;
     if (pending.add_reader) {
+      // An announcement may have been in flight when the group was paused.
+      await this.store.transaction(async (c) => {
+        const row = await this.locked(c, pending, fence);
+        if (row.state !== "announcing" || row.delivery_id !== deliveryId)
+          conflict();
+      });
       // The announced intent is the durable mutation key; an unknown result never replays Reply.
       const operation = digest(`${pending.id}:${pending.revision}:acl`);
       const readers = additions(pending);
