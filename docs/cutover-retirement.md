@@ -80,3 +80,22 @@ Review of legacy source at `f3e39fe` found additional gates beyond the original 
 - Inventory `POST /api/line/webhook/booking-vehicle` and `POST /api/line/webhook/booking-venue` independently, including standby and test channels. Confirm each active channel's own signing, destination, group scope, LIFF binding and single reservation outcome before switching that path. Leave unused channels disabled.
 
 The read-only retirement check evaluates one database snapshot. A restoring runtime blocks handoff. An active source at or past its deadline blocks retirement even before the next bounded sweep. A terminal source needs completed cleanup with a valid receipt digest. Reconcile unknown publications using the original owner's evidence. The check never performs a sweep, acknowledges cleanup or changes admission. Re-run after lifecycle work and immediately before retirement while the old writers remain fenced.
+
+### P2 channel evidence contract (read-only)
+
+Before using the new checker, add these fields to the existing retirement evidence file. The previous aggregate-only file intentionally fails closed. No import, activation or recovery format changes.
+
+- `manifestDigest` must match the imported manifest for the selected channel. `generation` must be the current runtime generation as a positive decimal string. Use the authorized handoff record. Recollect acceptance after recovery, even for an unchanged manifest.
+- `channels` must have exactly the four keys below. Supply a distinct lowercase SHA-256 digest of each channel's separate signed decision record. Include the channel, manifest, generation, owner, actual console subscription and destination, tested route, disposition, rollback deadline and evidence in that record. Keep records private. For unused channels require verified non-use and an approved stop, never a placeholder.
+- Missing, duplicate or malformed channel evidence returns `missing_retirement_evidence`. A different active manifest or generation returns `stale_retirement_evidence`. The checker validates shape and handoff scope only. Reviewers must verify signatures, contents, digest-to-channel mapping and current cloud evidence separately.
+
+| Channel | Source path to verify before any change | Required acceptance or blocker |
+| --- | --- | --- |
+| helper | Legacy suffix /helper versus direct Harness /api/line/webhook | Keep signed relay until unsend, quoted-message denial, group departure, expiry, outstanding Asset and publication cleanup are accounted for. Test duplicate delivery with one reply and restore with no revival. |
+| main | Legacy suffix /main | Handoff may ignore it. Require separate weekly paper, profile, binding and pending intent decisions. Never forward main as helper. |
+| booking-vehicle | Exact suffix /booking-vehicle | Verify dedicated relay and receiver independently from the helper vehicle group and LIFF. Confirm one Operations result and cancellation or approved stop. |
+| booking-venue | Exact suffix /booking-venue | Verify its own subscription, signing, group, LIFF and Operations scope or approved stop. Do not reuse vehicle evidence. |
+
+Before retiring workers, reconcile the attachment app scaler, scan queue, pending leases, failed deliveries, durable tombstones, original deadlines, Presenter identities, audit outbox and backup restore. A Manual job can still be started by release or scheduled assurance workflows. Inventory those triggers separately. Preserve shared Redis, database, storage and identities until ownership is confirmed.
+
+This step changes only local evidence validation. To withdraw it, revert the checker and its tests through review and retain all evidence. Never interpret a pass from an older checker as authorization. No traffic, credential or resource changes follow automatically.

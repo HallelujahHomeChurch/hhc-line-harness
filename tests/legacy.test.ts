@@ -7,6 +7,12 @@ import { LegacyHandoff } from "../src/domain/legacy.ts";
 import { Recovery } from "../src/domain/recovery.ts";
 import { sweepExpired } from "../src/domain/lifecycle.ts";
 const proof = "a".repeat(64);
+const channels = {
+  helper: proof,
+  main: "b".repeat(64),
+  "booking-vehicle": "c".repeat(64),
+  "booking-venue": "d".repeat(64),
+};
 async function fixture(t: Parameters<typeof database>[0]) {
   const pool = await database(t),
     now = new Date();
@@ -171,7 +177,7 @@ test(
   async (t) => {
     const { retirementBlockers } = await import("../src/domain/legacy.ts");
     const f = await fixture(t);
-    await f.handoff.import(f.manifest);
+    const digest = await f.handoff.import(f.manifest);
     await f.handoff.deny(f.entry.id);
     assert.deepEqual(await retirementBlockers(f.store, {}), [
       "missing_retirement_evidence",
@@ -201,6 +207,9 @@ test(
       legacyCredentialsRejected: proof,
       legacySchedulersDisabled: proof,
       productionAccepted: proof,
+      channels,
+      manifestDigest: digest,
+      generation: "1",
       rollbackUntil: new Date(f.now.getTime() + 86400000).toISOString(),
     });
     assert.ok(result.includes("rollback_window_open"));
@@ -298,7 +307,11 @@ test(
       externalEffectsReconciled: proof,
       compatibleRollback: proof,
     });
-    const check = (store = f.store, rollbackUntil = f.entry.publishedAt) =>
+    const check = (
+      store = f.store,
+      rollbackUntil = f.entry.publishedAt,
+      overrides = {},
+    ) =>
       retirementBlockers(store, {
         featuresDecided: proof,
         consumersMigrated: proof,
@@ -309,11 +322,41 @@ test(
         legacySchedulersDisabled: proof,
         productionAccepted: proof,
         rollbackUntil,
+        manifestDigest: digest,
+        generation: "1",
+        channels,
+        ...overrides,
       });
     await f.pool.query("UPDATE runtime_state SET mode='restoring'");
     assert.deepEqual(await check(), ["handoff_incomplete"]);
     await f.pool.query("UPDATE runtime_state SET mode='open'");
     assert.deepEqual(await check(), []);
+    for (const invalid of [
+      undefined,
+      { ...channels, main: channels.helper },
+      { ...channels, extra: proof },
+    ]) {
+      assert.deepEqual(
+        await check(undefined, undefined, { channels: invalid }),
+        ["missing_retirement_evidence"],
+      );
+    }
+    for (const key of Object.keys(channels)) {
+      assert.deepEqual(
+        await check(undefined, undefined, {
+          channels: { ...channels, [key]: undefined },
+        }),
+        ["missing_retirement_evidence"],
+      );
+    }
+    for (const overrides of [
+      { manifestDigest: "f".repeat(64) },
+      { generation: "2" },
+    ]) {
+      assert.deepEqual(await check(undefined, undefined, overrides), [
+        "stale_retirement_evidence",
+      ]);
+    }
     // Both deadlines pass while the snapshot is being read. Retirement
     // requires the window to have closed before the snapshot AND no due work
     // at the end of the read.
