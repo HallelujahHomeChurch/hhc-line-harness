@@ -148,7 +148,7 @@ LINE 只接受已確認 OpenAI 額度耗盡且未計費的續行通知。送 Azu
 
 ### 共用 AI 切換後的應用程式更新
 
-本次發布固定使用 Release Harness 50755424933 的映像作為現行基準。工作流程只允許 serving、application_only、file_writes_live 同時啟用，booking_expand_034 關閉，沿用該次審核的兩份車輛範圍摘要及小哈 LIFF。僅執行 verify-applied。再次核對 API 與各 Job 的映像、排程、工作身分與版本參照，舊版副本排空後才驗收。
+本次發布固定使用 Release Harness 51988705382 的映像作為現行基準。工作流程只允許 serving、application_only、file_writes_live 同時啟用，booking_expand_034 關閉，沿用該次審核的兩份車輛範圍摘要及小哈 LIFF。僅執行 verify-applied。再次核對 API 與各 Job 的映像、排程、工作身分與版本參照，舊版副本排空後才驗收。
 
 工作流程將現有 AI_BASE_BINDINGS 讀為 RETAINED_AI_CATALOG。原直接供應商映像僅用來辨識參照來源，不得作為執行基準。保留 API 目錄內的兩筆舊參照，容器只綁定共用服務，向量排程照常。此版不執行前節的切換、反向切換或清理，這些操作須另案審查。
 

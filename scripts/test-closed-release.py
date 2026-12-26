@@ -385,7 +385,7 @@ class ReleaseTest(unittest.TestCase):
             writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True)
 
     def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
-        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:8ed96fed994c48e4f4f9f71c51f07aec9efe6ecc7c46439836ec2349f92bd3c5')
+        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:affa07561cdeb9cfc764faf2f5b947c5c78b69ef7e118f3e26a0a98c88fefda0')
         expected = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
         expected['id'] = release.resource_id('migrate')
         expected['properties']['template']['containers'][0]['command'].append('verify-applied')
@@ -627,7 +627,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(config['eventTriggerConfig']['scale']['maxExecutions'], 1)
         self.assertEqual(config['eventTriggerConfig']['scale']['pollingInterval'], 5)
         baseline = release.render('worker', release.APPLICATION_BASE_IMAGE, secrets, settings)['resources'][0]
-        self.assertEqual(baseline['properties']['configuration']['eventTriggerConfig']['scale']['pollingInterval'], 10)
+        self.assertEqual(baseline['properties']['configuration']['eventTriggerConfig']['scale']['pollingInterval'], 5)
         rule = config['eventTriggerConfig']['scale']['rules'][0]
         self.assertEqual(rule['metadata']['queueName'], 'hhc-line-harness-wakes')
         self.assertTrue(rule['identity'].endswith('/hhc-line-harness-worker'))
