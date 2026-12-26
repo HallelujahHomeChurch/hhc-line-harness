@@ -44,3 +44,45 @@ test("oversized metadata and unsupported content never create usable files", asy
     await assert.rejects(client.download(source));
   }
 });
+
+test("only upload creation gets a four-second budget and keeps its idempotency key", async (t) => {
+  const { AssetOriginalClient } =
+    await import("../src/providers/asset-original.ts");
+  const wire = JSON.parse(
+    await readFile(
+      new URL("./fixtures/asset-wire.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  const timeouts: number[] = [];
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    timeouts.push(ms);
+    return new AbortController().signal;
+  });
+  const original = new AssetOriginalClient(
+    "https://asset.invalid",
+    "fixture",
+    ["https://blob.invalid"],
+    async (_, init) => {
+      if (init?.method === "GET") return Response.json(wire.lookup);
+      assert.equal(
+        new Headers(init?.headers).get("Idempotency-Key"),
+        source.id,
+      );
+      return Response.json(wire.created);
+    },
+  );
+  await original.create(
+    { ...source, asset_source_revision: "1", published_at: new Date(0) },
+    {
+      fileName: "fixture.pdf",
+      mime: "application/pdf",
+      size: 12,
+      path: "",
+      checksum: "",
+      dispose: async () => {},
+    },
+  );
+  await original.lookup(source.id);
+  assert.deepEqual(timeouts, [4000, 2000]);
+});
