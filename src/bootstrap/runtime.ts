@@ -97,6 +97,7 @@ export function createRuntime(
   );
   const registration = new Registration(store, {
     subject: (actor, type, id) => account.subject(actor, type, id),
+    addReaders: (...args) => asset.addReaders(...args),
     addReader: (collection, subject, expected, operation, actor) =>
       asset.addReader(collection, subject, expected, operation, actor),
     groupName: (group) => line.groupName(group),

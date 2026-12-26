@@ -75,7 +75,7 @@ test(
     assert.match(preview.text, /90/);
     assert.match(preview.text, /掃描/);
     assert.match(preview.text, /不分享至 Presenter/);
-    assert.doesNotMatch(preview.text, /新增 → LINE 群組資料夾/);
+    assert.doesNotMatch(preview.text, /＋ → LINE 群組資料夾/);
     await registration.confirm(
       intent,
       preview.token,
@@ -317,7 +317,7 @@ test(
     });
     p = await registration.preview(move, line, group);
     assert.match(p.text, /更換資料夾會停止原分享/);
-    assert.match(p.text, /新增 → LINE 群組資料夾/);
+    assert.match(p.text, /＋ → LINE 群組資料夾/);
     await registration.confirm(
       move,
       p.token,
@@ -727,5 +727,90 @@ test(
       group,
       await delivery(),
     );
+  },
+);
+
+test(
+  "group approval applies every new user in one ACL batch only after the announcement",
+  { skip: !databaseEnabled },
+  async (t) => {
+    for (const mode of [
+      "success",
+      "changed",
+      "partial",
+      "unknown",
+      "reply_failed",
+    ] as const)
+      await t.test(mode, async (t) => {
+        const f = await fixture(t);
+        const ids = [
+          "11111111-1111-4111-8111-111111111111",
+          "22222222-2222-4222-8222-222222222222",
+        ];
+        const audience = ["role:readers"];
+        let changed = false,
+          calls = 0;
+        f.registration.ports.subject = async (_, type, id) => ({
+          id,
+          type,
+          label: id === ids[0] ? "甲" : changed ? "丙" : "乙",
+        });
+        f.registration.ports.collection = async (id) => ({
+          id,
+          aclRevision: f.state.acl,
+          bindingGeneration: 4,
+          audience: [...audience],
+        });
+        f.registration.ports.addReaders = async (
+          folder,
+          users,
+          expected,
+          binding,
+          key,
+          actor,
+        ) => {
+          calls++;
+          assert.equal(f.state.sends, 1);
+          assert.equal(folder, "folder");
+          assert.deepEqual(users, ids);
+          assert.equal(expected, 1);
+          assert.equal(binding, 4);
+          assert.match(key, /^[0-9a-f]{64}$/);
+          assert.equal(actor, ids[0]);
+          if (mode === "unknown") throw Error("timeout");
+          f.state.acl += users.length;
+          for (const id of mode === "partial" ? users.slice(0, 1) : users)
+            audience.push(`user:${id}`);
+        };
+        await f.registration.configure(f.intent, line, {
+          sharing: true,
+          collectionId: "folder",
+          addReaders: ids.map((id) => ({ id, type: "user" })),
+        });
+        const preview = await f.registration.preview(f.intent, line, group);
+        assert.match(preview.text, /新增讀者：甲、乙/);
+        assert.equal(calls, 0);
+        f.state.failSend = mode === "reply_failed";
+        f.state.afterSend = async () => {
+          changed = mode === "changed";
+        };
+        const confirmation = f.registration.confirm(
+          f.intent,
+          preview.token,
+          line,
+          group,
+          await f.delivery(),
+        );
+        if (mode === "success") await confirmation;
+        else await assert.rejects(confirmation);
+        assert.equal(
+          calls,
+          mode === "changed" || mode === "reply_failed" ? 0 : 1,
+        );
+        const g = (await f.pool.query("SELECT state,acl_revision FROM groups"))
+          .rows[0];
+        assert.equal(g.state === "active", mode === "success");
+        if (mode === "success") assert.equal(g.acl_revision, "3");
+      });
   },
 );

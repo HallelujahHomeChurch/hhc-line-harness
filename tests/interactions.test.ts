@@ -95,6 +95,21 @@ test(
         message: undefined,
         postback,
       };
+      const other = {
+        ...next,
+        id: "other-" + id,
+        actorId: "U" + "b".repeat(32),
+      };
+      await store.ingest(other, (c, e, g) => interactions.record(c, e, g));
+      assert.equal(await interactions.processOne(), false);
+      assert.equal(
+        (
+          await pool.query("SELECT 1 FROM deliveries WHERE event_id=$1", [
+            other.id,
+          ])
+        ).rowCount,
+        0,
+      );
       await store.ingest(next, (c, e, g) => interactions.record(c, e, g));
       await interactions.processOne();
     }
@@ -102,6 +117,15 @@ test(
       (await pool.query("SELECT state FROM groups")).rows[0].state,
       "active",
     );
+    const stale = {
+      ...event,
+      id: "already-active",
+      type: "postback" as const,
+      message: undefined,
+      postback: "setup:preview:" + intent,
+    };
+    await store.ingest(stale, (c, e, g) => interactions.record(c, e, g));
+    assert.equal(await interactions.processOne(), false);
     assert.equal(sent.length, 3);
     await store.ingest(event, (c, e, g) => interactions.record(c, e, g));
     await interactions.processOne();

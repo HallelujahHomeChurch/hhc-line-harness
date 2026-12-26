@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { isAssetId } from "./asset-id.ts";
 import { createHash, randomBytes } from "node:crypto";
 import type { PoolClient } from "pg";
@@ -43,6 +44,14 @@ export interface RegistrationPorts {
     operation: string,
     actor: string,
   ) => Promise<void>;
+  addReaders?: (
+    collection: string,
+    userIds: string[],
+    expected: number,
+    bindingGeneration: number,
+    operation: string,
+    actor: string,
+  ) => Promise<void>;
   groupName?: (groupId: string) => Promise<string>;
   authority: (lineId: string) => Promise<AdminAuthority>;
   member: (
@@ -71,7 +80,7 @@ interface Intent {
   acl_revision: string | null;
   binding_generation: string | null;
   audience: string[] | null;
-  add_reader: ReaderSubject | null;
+  add_reader: ReaderSubject | ReaderSubject[] | null;
   state: string;
   expires_at: Date;
   confirmation_hash: string | null;
@@ -86,6 +95,50 @@ const uuid = (value: string) =>
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
     value,
   );
+export const maxUserReaders = 5;
+export const readerIds = z
+  .array(z.string().refine(uuid))
+  .min(2)
+  .max(maxUserReaders)
+  .refine((ids) => new Set(ids).size === ids.length);
+const reader = z.strictObject({
+  type: z.enum(["user", "role"]),
+  id: z.string().refine(uuid),
+});
+const user = reader.extend({ type: z.literal("user") });
+const label = z
+  .string()
+  .min(1)
+  .max(200)
+  .regex(/^[^\x00-\x1f]+$/);
+const persistedReaders = z.union([
+  reader.extend({ label }),
+  z.array(user.extend({ label })).refine(validBatch),
+]);
+function validBatch(users: { id: string }[]) {
+  return readerIds.safeParse(users.map((r) => r.id)).success;
+}
+const setupOptions = z
+  .strictObject({
+    sharing: z.boolean(),
+    collectionId: z.string().optional(),
+    addReader: reader.optional(),
+    addReaders: z.array(user).refine(validBatch).optional(),
+    maxUserReaders: z.literal(maxUserReaders).optional(),
+  })
+  .refine(
+    (c) =>
+      !(c.addReader && c.addReaders) &&
+      (c.sharing || !(c.addReader || c.addReaders)),
+  );
+export const setupRequest = setupOptions.safeExtend({
+  expectedRevision: z.number().int().positive(),
+});
+export type SetupRequest = z.infer<typeof setupRequest>;
+function additions(intent: Intent) {
+  const r = intent.add_reader;
+  return Array.isArray(r) ? r : r ? [r] : [];
+}
 function conflict(): never {
   throw new Error("setup_expired_or_changed");
 }
@@ -217,6 +270,10 @@ export class Registration {
     if (
       !row ||
       row.line_actor_id !== lineId ||
+      (row.add_reader !== null &&
+        (!row.sharing_enabled ||
+          row.booking_only ||
+          !persistedReaders.safeParse(row.add_reader).success)) ||
       row.expires_at <= this.store.now()
     )
       conflict();
@@ -252,20 +309,22 @@ export class Registration {
       conflict();
     if (intent.booking_only && (intent.sharing_enabled || intent.add_reader))
       conflict();
-    if (intent.add_reader) {
-      if (!this.ports.subject) conflict();
-      const subject = await this.ports.subject(
-        a.actorUserId,
-        intent.add_reader.type,
-        intent.add_reader.id,
-      );
-      if (
-        subject.id !== intent.add_reader.id ||
-        subject.type !== intent.add_reader.type ||
-        subject.label !== intent.add_reader.label
-      )
-        conflict();
-    }
+    await Promise.all(
+      additions(intent).map(async (reader) => {
+        if (!this.ports.subject) conflict();
+        const subject = await this.ports.subject(
+          a.actorUserId,
+          reader.type,
+          reader.id,
+        );
+        if (
+          subject.id !== reader.id ||
+          subject.type !== reader.type ||
+          subject.label !== reader.label
+        )
+          conflict();
+      }),
+    );
     if (intent.sharing_enabled) {
       const collection = await this.approval(intent.collection_id!);
       if (
@@ -351,11 +410,7 @@ export class Registration {
   async configure(
     id: string,
     lineId: string,
-    config: {
-      sharing: boolean;
-      collectionId?: string;
-      addReader?: { type: "user" | "role"; id: string };
-    },
+    config: Omit<SetupRequest, "expectedRevision">,
     websiteActorId?: string,
     expectedRevision?: number,
   ): Promise<void> {
@@ -367,9 +422,11 @@ export class Registration {
       conflict();
     if (
       !["bootstrap", "draft", "preview"].includes(intent.state) ||
-      (intent.booking_only &&
-        (config.sharing || config.collectionId || config.addReader)) ||
-      typeof config.sharing !== "boolean" ||
+      !setupOptions.safeParse(config).success ||
+      (Array.isArray(intent.add_reader) &&
+        !config.addReaders &&
+        config.maxUserReaders !== maxUserReaders) ||
+      (intent.booking_only && (config.sharing || config.collectionId)) ||
       config.sharing !== Boolean(config.collectionId)
     )
       conflict();
@@ -379,27 +436,32 @@ export class Registration {
     const collection = config.sharing
       ? await this.approval(config.collectionId!)
       : undefined;
-    let reader: ReaderSubject | null = null;
-    if (config.addReader) {
-      const r = config.addReader;
+    const requested =
+      config.addReaders ?? (config.addReader ? [config.addReader] : []);
+    let reader: Intent["add_reader"] = null;
+    if (requested.length) {
+      const subject = this.ports.subject;
       if (
+        !subject ||
         !collection ||
-        !this.ports.subject ||
-        !this.ports.addReader ||
-        !["user", "role"].includes(r.type) ||
-        !uuid(r.id) ||
-        collection.audience.includes(`${r.type}:${r.id}`)
+        !(config.addReaders ? this.ports.addReaders : this.ports.addReader) ||
+        collection.audience.length + requested.length > 128 ||
+        requested.some((r) => collection.audience.includes(`${r.type}:${r.id}`))
       )
         conflict();
-      reader = await this.ports.subject(a.actorUserId, r.type, r.id);
-      if (
-        reader.id !== r.id ||
-        reader.type !== r.type ||
-        !reader.label ||
-        reader.label.length > 200 ||
-        /[\x00-\x1f]/.test(reader.label)
-      )
-        conflict();
+      const resolved = await Promise.all(
+        requested.map(async (r) => {
+          const result = await subject(a.actorUserId, r.type, r.id);
+          if (
+            result.id !== r.id ||
+            result.type !== r.type ||
+            !label.safeParse(result.label).success
+          )
+            conflict();
+          return { ...r, label: result.label };
+        }),
+      );
+      reader = config.addReaders ? resolved : resolved[0]!;
     }
     await this.notice(
       {
@@ -498,9 +560,12 @@ export class Registration {
       intent.sharing_enabled && intent.collection_id
         ? (approved ?? (await this.approval(intent.collection_id)))
         : null;
+    const added = additions(intent)
+      .map((r) => r.label)
+      .join("、");
     const sharing = folder
       ? `資料夾：${folder.name ?? folder.id}。
-• Presenter 讀者：${audience.join("、") || "尚無讀者"}。${intent.add_reader ? `新增讀者：${intent.add_reader.label}。` : ""}權限隨角色異動。新讀者也能看分享中的舊檔。
+• Presenter 讀者：${audience.join("、") || "尚無讀者"}。${added ? `新增讀者：${added}。` : ""}權限隨角色異動。新讀者也能看分享中的舊檔。
 • 更換資料夾會停止原分享，不搬檔。重啟或切回可能恢復分享未到期且未撤銷的舊檔。`
       : "只收錄，不分享至 Presenter。生效後停止本群原有分享。";
     const text = `確認「${intent.group_name ?? "本群組"}」
@@ -512,7 +577,7 @@ ${sharing}
     // Never truncate readers or disclosures to make room for navigation help.
     if (text.length > 4500) throw Error("audience_too_large");
     const help =
-      "\n• 讀者請在 Presenter 檔案首頁選「新增 → LINE 群組資料夾」加入。";
+      "\n• 讀者登入 Presenter，在「多媒體 → 本機多媒體」首頁選「＋ → LINE 群組資料夾」，選取後按「加入並同步」。";
     return folder && text.length + help.length <= 4500 ? text + help : text;
   }
   async preview(
@@ -621,22 +686,37 @@ ${sharing}
     await this.current(pending, lineId, groupId);
     let approved = pending;
     if (pending.add_reader) {
-      if (!this.ports.addReader) conflict();
       // The announced intent is the durable mutation key; an unknown result never replays Reply.
-      await this.ports.addReader(
-        pending.collection_id!,
-        pending.add_reader,
-        Number(pending.acl_revision),
-        digest(`${pending.id}:${pending.revision}:acl`),
-        pending.account_actor_id!,
-      );
+      const operation = digest(`${pending.id}:${pending.revision}:acl`);
+      const readers = additions(pending);
+      if (Array.isArray(pending.add_reader)) {
+        if (!this.ports.addReaders) conflict();
+        await this.ports.addReaders(
+          pending.collection_id!,
+          readers.map((r) => r.id),
+          Number(pending.acl_revision),
+          Number(pending.binding_generation),
+          operation,
+          pending.account_actor_id!,
+        );
+      } else {
+        if (!this.ports.addReader) conflict();
+        await this.ports.addReader(
+          pending.collection_id!,
+          pending.add_reader,
+          Number(pending.acl_revision),
+          operation,
+          pending.account_actor_id!,
+        );
+      }
       const collection = await this.approval(pending.collection_id!);
       const audience = [
         ...pending.audience!,
-        `${pending.add_reader.type}:${pending.add_reader.id}`,
+        ...readers.map((r) => `${r.type}:${r.id}`),
       ].sort();
       if (
-        collection.aclRevision !== Number(pending.acl_revision) + 1 ||
+        collection.aclRevision !==
+          Number(pending.acl_revision) + readers.length ||
         String(collection.bindingGeneration) !== pending.binding_generation ||
         JSON.stringify(collection.audience) !== JSON.stringify(audience)
       )

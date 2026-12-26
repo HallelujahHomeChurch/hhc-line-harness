@@ -625,3 +625,42 @@ test("vehicle card cannot redirect to another official account or embed borrower
     /invalid_reply/,
   );
 });
+
+test("Asset user ACL batch uses one fenced operation without forwarding reader labels", async () => {
+  const { AssetClient } = await import("../src/providers/asset.ts");
+  const ids = [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222",
+  ];
+  let revision = 9,
+    calls = 0;
+  const client = new AssetClient(
+    "https://asset.invalid",
+    "token",
+    async (url, init) => {
+      calls++;
+      assert.equal(
+        String(url),
+        "https://asset.invalid/priv/assets/collections/folder/acl/batch",
+      );
+      assert.equal(new Headers(init?.headers).get("X-HHC-Actor-ID"), ids[0]);
+      assert.equal(
+        new Headers(init?.headers).get("Idempotency-Key"),
+        "a".repeat(64),
+      );
+      assert.deepEqual(JSON.parse(String(init?.body)), {
+        userIds: ids,
+        expectedAclRevision: 7,
+        bindingGeneration: 3,
+      });
+      return Response.json({ aclRevision: revision });
+    },
+  );
+  const apply = (users: string[]) =>
+    client.addReaders("folder", users, 7, 3, "a".repeat(64), ids[0]!);
+  await apply(ids);
+  revision = 8;
+  await assert.rejects(apply(ids));
+  await assert.rejects(apply([ids[0]!, ids[0]!]));
+  assert.equal(calls, 2);
+});

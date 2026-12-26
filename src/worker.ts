@@ -1,7 +1,7 @@
 import pg from "pg";
 import { loadWorkerConfig } from "./bootstrap/config.ts";
-import { createWorkers } from "./bootstrap/worker-runtime.ts";
-import { WakeQueue, decodeWake } from "./providers/queue.ts";
+import { createWorkers, runWorkerBatch } from "./bootstrap/worker-runtime.ts";
+import { WakeQueue } from "./providers/queue.ts";
 async function main() {
   const config = loadWorkerConfig(process.env);
   const pool = new pg.Pool({
@@ -24,14 +24,7 @@ async function main() {
     const worker = createWorkers(pool, config);
     await worker.initialize();
     const queue = new WakeQueue(config.queueUrl, config.identityClientId);
-    const deadline = Date.now() + 10 * 60_000;
-    for (let i = 0; i < 100 && !stopped && Date.now() < deadline; i++) {
-      const message = await queue.receive();
-      if (!message) break;
-      decodeWake(message.messageText);
-      await worker.processOne();
-      await queue.acknowledge(message.messageId, message.popReceipt);
-    }
+    await runWorkerBatch(queue, worker.processOne, () => stopped);
   } finally {
     await pool.end();
   }
