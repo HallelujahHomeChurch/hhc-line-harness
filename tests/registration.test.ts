@@ -788,7 +788,8 @@ test(
           addReaders: ids.map((id) => ({ id, type: "user" })),
         });
         const preview = await f.registration.preview(f.intent, line, group);
-        assert.match(preview.text, /新增讀者：甲、乙/);
+        assert.match(preview.text, /新增讀者：使用者：甲、使用者：乙/);
+        assert.match(preview.text, /多媒體 → 文件 → 首頁/);
         assert.equal(calls, 0);
         f.state.failSend = mode === "reply_failed";
         f.state.afterSend = async () => {

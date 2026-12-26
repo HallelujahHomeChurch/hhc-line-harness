@@ -560,12 +560,17 @@ export class Registration {
       intent.sharing_enabled && intent.collection_id
         ? (approved ?? (await this.approval(intent.collection_id)))
         : null;
-    const added = additions(intent)
-      .map((r) => r.label)
-      .join("、");
+    const added = additions(intent).map(
+      (r) => `${r.type === "role" ? "角色" : "使用者"}：${r.label}`,
+    );
+    const names = [...audience, ...added];
+    const duplicate =
+      added.length && new Set(names).size < names.length
+        ? "有同名讀者，請先回後台核對帳號。"
+        : "";
     const sharing = folder
       ? `資料夾：${folder.name ?? folder.id}。
-• Presenter 讀者：${audience.join("、") || "尚無讀者"}。${added ? `新增讀者：${added}。` : ""}權限隨角色異動。新讀者也能看分享中的舊檔。
+• Presenter 讀者：${audience.join("、") || "尚無讀者"}。${added.length ? `新增讀者：${added.join("、")}。${duplicate}` : ""}權限隨角色異動。新讀者也能看分享中的舊檔。
 • 更換資料夾會停止原分享，不搬檔。重啟或切回可能恢復分享未到期且未撤銷的舊檔。`
       : "只收錄，不分享至 Presenter。生效後停止本群原有分享。";
     const text = `確認「${intent.group_name ?? "本群組"}」
@@ -577,7 +582,7 @@ ${sharing}
     // Never truncate readers or disclosures to make room for navigation help.
     if (text.length > 4500) throw Error("audience_too_large");
     const help =
-      "\n• 讀者登入 Presenter，在「多媒體 → 本機多媒體」首頁選「＋ → LINE 群組資料夾」，選取後按「加入並同步」。";
+      "\n• 讀者登入 Presenter，在「多媒體 → 文件 → 首頁」選「＋ → LINE 群組資料夾」，選取後按「加入並同步」。";
     return folder && text.length + help.length <= 4500 ? text + help : text;
   }
   async preview(

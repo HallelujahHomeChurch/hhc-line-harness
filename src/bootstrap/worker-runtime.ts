@@ -60,8 +60,8 @@ export function createWorkers(
     processOne: async () =>
       (await cleanup.processOne()) ||
       (await unpublish.processOne()) ||
-      (await publication.processOne()) ||
       (await original.processOne()) ||
+      (await publication.processOne()) ||
       (await indexer.processOne()),
   };
 }
@@ -80,6 +80,7 @@ export async function runWorkerBatch(
   let worked = false;
   for (let i = 0; i < 100 && !stopped() && Date.now() < deadline; i++) {
     const message = await queue.receive();
+    if (stopped() || Date.now() >= deadline) break;
     // A committed download can create publish/index jobs before their wakes arrive.
     // PostgreSQL still fences each claim; never start on an empty queue.
     if (!message && !worked) break;

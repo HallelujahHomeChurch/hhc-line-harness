@@ -26,7 +26,7 @@ pnpm audit --prod
 
 `HARNESS_ENABLED=true` 才組裝完整 runtime；還需要 [.env.example](.env.example) 列出的獨立服務設定與 Asset version-2 policy。資料庫仍預設 `closed`，必須通過外部部署與還原 gates 才能另行開啟。本次工作沒有設定正式 credential、開啟 DB 或切換 webhook。
 
-`pnpm worker` 使用獨立 `LINE_DOWNLOAD_ACCESS_TOKEN`、Asset workload credential 與 queue managed identity，不需要 Account、Reply encryption 或 API Reply credential。收到有效喚醒後，若佇列訊息尚未送達，會繼續領取已就緒的工作，優先發布已保存的附件。每次執行最多 100 輪、最長 10 分鐘，PG lease 決定實際工作。API 常駐負責來源 callback、互動、wake dispatcher 與到期掃描。Queue/scaler、最小副本與權限設定需另行部署驗收。
+`pnpm worker` 使用獨立 `LINE_DOWNLOAD_ACCESS_TOKEN`、Asset workload credential 與 queue managed identity，不需要 Account、Reply encryption 或 API Reply credential。收到有效喚醒後，若佇列訊息尚未送達，會繼續領取已就緒的工作，優先保存有下載期限的附件，再接續發布。每次執行最多 100 輪、最長 10 分鐘，PG lease 決定實際工作。API 常駐負責來源 callback、互動、wake dispatcher 與到期掃描。Queue/scaler、最小副本與權限設定需另行部署驗收。
 
 `pnpm check:asset` 只查指定 `ASSET_API_ORIGIN`／`ASSET_WORKLOAD_AUDIENCE`／`AZURE_CLIENT_ID` 的新 pair policy；`source_ready` 僅證明該契約相容，不表示整體 production readiness。此檢查需在綁定該 managed identity 的環境執行。API／worker 各以自己的指定身分取得目前有效的 Asset token，由 SDK 快取並更新；正式設定不使用固定 token，也不回退到開發者登入。所有外部 client 使用明確目的地；測試以替身取代 LINE、Asset 與 queue。
 

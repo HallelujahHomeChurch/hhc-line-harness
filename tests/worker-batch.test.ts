@@ -59,3 +59,18 @@ test("workers stop draining at the existing batch limit", async () => {
   );
   assert.equal(count, 100);
 });
+
+test("a stop during receive never claims or acknowledges another job", async () => {
+  let stopped = false;
+  await runWorkerBatch(
+    {
+      receive: async () => {
+        stopped = true;
+        return message;
+      },
+      acknowledge: async () => assert.fail(),
+    },
+    async () => assert.fail(),
+    () => stopped,
+  );
+});
