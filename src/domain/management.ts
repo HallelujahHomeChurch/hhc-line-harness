@@ -6,6 +6,8 @@ import { createHash, randomBytes } from "node:crypto";
 import type { Store, InteractionFence } from "../persistence/store.ts";
 import {
   CollectionUnavailableError,
+  maxUserReaders,
+  type SetupRequest,
   type AdminAuthority,
   type Registration,
 } from "./registration.ts";
@@ -551,20 +553,17 @@ export class Management {
         actor,
         intent.audience ?? [],
       ),
-      addReader: intent.add_reader,
+      maxUserReaders: intent.booking_only ? undefined : maxUserReaders,
+      addReaders: Array.isArray(intent.add_reader)
+        ? intent.add_reader
+        : undefined,
+      addReader: Array.isArray(intent.add_reader)
+        ? undefined
+        : intent.add_reader,
       groupId: intent.group_id,
     };
   }
-  async configure(
-    actor: string,
-    id: string,
-    config: {
-      sharing: boolean;
-      collectionId?: string;
-      addReader?: { type: "user" | "role"; id: string };
-      expectedRevision: number;
-    },
-  ) {
+  async configure(actor: string, id: string, config: SetupRequest) {
     if (
       !Number.isSafeInteger(config.expectedRevision) ||
       config.expectedRevision <= 0
@@ -579,12 +578,13 @@ export class Management {
         [id],
       )
     ).rows[0];
+    const { expectedRevision, ...options } = config;
     await this.registration.configure(
       id,
       row.line_actor_id,
-      config,
+      options,
       actor,
-      config.expectedRevision,
+      expectedRevision,
     );
     return this.setup(actor, id);
   }
