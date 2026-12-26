@@ -126,6 +126,10 @@ test("LINE MIME aliases resolve before validating the extension and kind", async
     wmv: "video/x-ms-asf",
     m4v: "video/x-m4v",
     mkv: "video/matroska",
+    pptx: "application/zip",
+    lpdeck: "application/json",
+    ogv: "application/ogg",
+    svg: "application/xml",
   })) {
     const file = await downloadAs(
       alias.toUpperCase() + "; charset=binary",
@@ -152,6 +156,10 @@ test("LINE MIME aliases resolve before validating the extension and kind", async
 test("LINE rejects conflicting or unsupported declarations and excessive lengths", async () => {
   for (const [kind, name, mime] of [
     ["file", "file.pptx", "application/pdf"],
+    ["file", "file.pptx", "application/json"],
+    ["file", "file.zip", "application/zip"],
+    ["file", "file.xml", "application/xml"],
+    ["file", "file.mp4", "application/zip"],
     ["file", "file.mkv", "video/mp4"],
     ["file", "file.mkv", "text/html"],
     ["file", "file.exe", "video/mp4"],

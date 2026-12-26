@@ -90,8 +90,15 @@ export class DownloadClient {
         .toLowerCase() ?? "";
     const suffix = extname(source.file_name ?? "").toLowerCase();
     const inferred = mimeByExtension.get(suffix.slice(1));
+    // A file may carry its container type. Asset still validates the actual bytes.
+    const container =
+      declared === "application/octet-stream" ||
+      (suffix === ".pptx" && declared === "application/zip") ||
+      (suffix === ".lpdeck" && declared === "application/json") ||
+      (suffix === ".ogv" && declared === "application/ogg") ||
+      (suffix === ".svg" && ["application/xml", "text/xml"].includes(declared));
     const mime =
-      source.kind === "file" && declared === "application/octet-stream"
+      source.kind === "file" && container
         ? (inferred ?? "")
         : (mimeAliases.get(declared) ?? declared);
     const extension = mediaExtensions[mime];
