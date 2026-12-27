@@ -425,6 +425,17 @@ export class LegacyHandoff {
 
 export const retirementEvidenceSchema = z
   .object({
+    manifestDigest: proof,
+    generation: z.string().regex(/^[1-9][0-9]{0,18}$/),
+    channels: z
+      .object({
+        helper: proof,
+        main: proof,
+        "booking-vehicle": proof,
+        "booking-venue": proof,
+      })
+      .strict()
+      .refine((channels) => new Set(Object.values(channels)).size === 4),
     featuresDecided: proof,
     consumersMigrated: proof,
     lifecycleOwnersAccepted: proof,
@@ -450,11 +461,11 @@ export async function retirementBlockers(
     const beforeSnapshot = store.now().getTime();
     const current = (
       await client.query(
-        `SELECT 1 FROM legacy_handoffs h JOIN runtime_state r ON h.generation=r.generation
+        `SELECT h.manifest_digest,h.generation::text FROM legacy_handoffs h JOIN runtime_state r ON h.generation=r.generation
          WHERE h.channel_id=$1 AND h.state='active' AND r.mode <> 'restoring'`,
         [store.channelId],
       )
-    ).rowCount;
+    ).rows[0];
     const rows = (
       await client.query(
         "SELECT manifest,state,cleanup_state,cleanup_receipt,reconciliations FROM legacy_sources WHERE channel_id=$1",
@@ -465,8 +476,16 @@ export async function retirementBlockers(
     const parsed = retirementEvidenceSchema.safeParse(input);
     const blockers: string[] = [];
     if (!parsed.success) blockers.push("missing_retirement_evidence");
-    else if (Date.parse(parsed.data.rollbackUntil) > beforeSnapshot)
-      blockers.push("rollback_window_open");
+    else {
+      if (
+        current &&
+        (parsed.data.manifestDigest !== current.manifest_digest ||
+          parsed.data.generation !== current.generation)
+      )
+        blockers.push("stale_retirement_evidence");
+      if (Date.parse(parsed.data.rollbackUntil) > beforeSnapshot)
+        blockers.push("rollback_window_open");
+    }
     if (!current) blockers.push("handoff_incomplete");
     let cleanupOutstanding = false;
     let unknown = false;
