@@ -4,7 +4,10 @@ import { isAssetId } from "../domain/asset-id.ts";
 import { inspectLineUploadPolicy } from "./asset-policy.ts";
 import { ServiceClient, DependencyError } from "./http.ts";
 import { object } from "../domain/events.ts";
-import { CollectionUnavailableError } from "../domain/registration.ts";
+import {
+  CollectionUnavailableError,
+  readerIds,
+} from "../domain/registration.ts";
 import type {
   CollectionApproval,
   ReaderSubject,
@@ -116,6 +119,35 @@ export class AssetClient {
       },
       { idempotencyKey: operation, actorUserId: actor },
     );
+  }
+  async addReaders(
+    collection: string,
+    userIds: string[],
+    expected: number,
+    bindingGeneration: number,
+    operation: string,
+    actor: string,
+  ) {
+    if (
+      !isAssetId(collection) ||
+      !readerIds.safeParse(userIds).success ||
+      !Number.isSafeInteger(expected) ||
+      expected < 1 ||
+      !Number.isSafeInteger(expected + userIds.length) ||
+      !Number.isSafeInteger(bindingGeneration) ||
+      bindingGeneration < 1 ||
+      !/^[0-9a-f]{64}$/.test(operation) ||
+      !/^[0-9a-f-]{36}$/.test(actor)
+    )
+      throw Error("invalid_management_request");
+    const response = await this.http.json(
+      `/priv/assets/collections/${collection}/acl/batch`,
+      "POST",
+      { userIds, expectedAclRevision: expected, bindingGeneration },
+      { idempotencyKey: operation, actorUserId: actor },
+    );
+    if (response.aclRevision !== expected + userIds.length)
+      throw Error("dependency_unavailable");
   }
   async revokeReader(
     collection: string,

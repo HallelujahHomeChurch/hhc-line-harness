@@ -116,7 +116,7 @@ export class AssetOriginalClient {
           publishedAt: source.published_at.toISOString(),
         },
       },
-      { idempotencyKey: source.id },
+      { idempotencyKey: source.id, timeoutMs: 4000 },
     );
     return { asset: this.record(r.asset), target: r.uploadTarget };
   }

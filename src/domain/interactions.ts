@@ -187,6 +187,20 @@ export class Interactions {
       )
     ) {
       const [, action, intent, token] = event.postback!.split(":");
+      // Setup cards are visible to the whole group, but only the initiator can act.
+      // Ignore foreign and completed cards before reserving a public reply.
+      if (
+        !group ||
+        event.scope !== "group" ||
+        !intent ||
+        !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(intent)
+      )
+        return;
+      const owner = await c.query(
+        "SELECT 1 FROM setup_intents WHERE id=$1 AND group_id=$2 AND line_actor_id=$3 AND state IN ('bootstrap','draft','preview')",
+        [intent, group.id, event.actorId],
+      );
+      if (!owner.rowCount) return;
       kind = action;
       payload = { intent, token };
     } else if (
@@ -1046,16 +1060,18 @@ export class Interactions {
           row.delivery_id,
           row.kind.startsWith("booking-")
             ? bookingFailure
-            : [
-                  "search",
-                  "search-get",
-                  "search-list",
-                  "conversation-reset",
-                  "source-preview",
-                  "source-confirm",
-                ].includes(row.kind)
-              ? "目前無法完成。請確認仍為原群組成員，或稍後重新查詢；資料異動請重新預覽。"
-              : "目前無法完成。請確認登入、綁定與管理員資格，再回原群組重新預覽。",
+            : row.kind === "preview" || row.kind === "confirm"
+              ? "無法完成群組設定。請由發起設定的管理員先查看後台狀態，若仍待確認，請回原群組 @小哈 設定。"
+              : [
+                    "search",
+                    "search-get",
+                    "search-list",
+                    "conversation-reset",
+                    "source-preview",
+                    "source-confirm",
+                  ].includes(row.kind)
+                ? "目前無法完成。請確認仍為原群組成員，或稍後重新查詢；資料異動請重新預覽。"
+                : "目前無法完成。請確認登入、綁定與管理員資格，再回原群組重新預覽。",
         );
         await this.deliveries.deliver(row.delivery_id, this.ports.send);
       }

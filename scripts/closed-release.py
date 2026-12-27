@@ -211,7 +211,7 @@ def render(stage, image, secrets, serving=None):
             config.pop('manualTriggerConfig')
             config.update({'triggerType': 'Event', 'replicaTimeout': 660,
                 'eventTriggerConfig': {'parallelism': 1, 'replicaCompletionCount': 1,
-                    'scale': {'pollingInterval': 10, 'minExecutions': 0, 'maxExecutions': 1,
+                    'scale': {'pollingInterval': 5, 'minExecutions': 0, 'maxExecutions': 1,
                         'rules': [{'name': 'harness-wakes', 'type': 'azure-queue', 'identity': identity,
                             'metadata': {'accountName': 'alivestoragebb99ee6e', 'queueName': 'hhc-line-harness-wakes', 'queueLength': '1'}}]}}})
             container['command'] = ['node', 'dist/src/worker.js']
@@ -326,8 +326,8 @@ PRE_TRANSFER_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:f7d6418d257d327a0
 PRE_VEHICLE_LIFF_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:0b9f081fa48a08a8c64ff40718a386b7add2da2da61d853f858655ede2b51c09'
 # Source 42ce341fd5d422db1ef7ee2d0ce02bb5ba0e1e86, attested by release 50246825429 attempt 1.
 DIRECT_AI_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:aacea30941d4195589c21dc07fafebe7181a87223edc3d43a84bd7105e37f332'
-# Source a488bf8ee1072334ac7a5d01a5e22f98a83ce7c2, Release Harness 50310821470.
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:1266b939f63af0f510aef9890be47239507ebff84d6832c1b1f15435c8d861b5'
+# Source 2759bc01511118b8a4dd18842ae856d03912522f, Release Harness 51994114733.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:a794fcf897b7f3cf8190d9dc2a10f6395827fa1d86c772d63e2d63f1e44d3110'
 
 # The deployed API already serves the scoped pilot. Both prior and candidate
 # writers must match the exact same reviewed identities and group policy.

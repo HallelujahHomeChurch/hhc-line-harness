@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import { timingSafeEqual } from "node:crypto";
 import type { Management, SetupStage } from "../domain/management.ts";
+import { setupRequest } from "../domain/registration.ts";
 import { object } from "../domain/events.ts";
 export function managementRoutes(
   app: FastifyInstance,
@@ -167,40 +168,12 @@ export function managementRoutes(
               ? await management.setup(actor, request.params.id)
               : await management.searchGroups(actor, {});
           if (method === "PUT") {
-            if (
-              Object.keys(body).some(
-                (k) =>
-                  ![
-                    "sharing",
-                    "collectionId",
-                    "expectedRevision",
-                    "addReader",
-                  ].includes(k),
-              ) ||
-              typeof body.sharing !== "boolean" ||
-              typeof body.expectedRevision !== "number" ||
-              (body.collectionId !== undefined &&
-                typeof body.collectionId !== "string")
-            )
-              throw Error("invalid_management_request");
-            if (body.addReader !== undefined) {
-              const r = object(body.addReader);
-              if (
-                Object.keys(r).some((k) => !["type", "id"].includes(k)) ||
-                !["user", "role"].includes(String(r.type)) ||
-                typeof r.id !== "string"
-              )
-                throw Error("invalid_management_request");
-            }
+            const config = setupRequest.safeParse(body);
+            if (!config.success) throw Error("invalid_management_request");
             return await management.configure(
               actor,
               request.params.id!,
-              body as {
-                sharing: boolean;
-                collectionId?: string;
-                addReader?: { type: "user" | "role"; id: string };
-                expectedRevision: number;
-              },
+              config.data,
             );
           }
           if (url.endsWith("/preview")) {

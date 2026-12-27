@@ -1288,3 +1288,101 @@ test(
     }
   },
 );
+
+test(
+  "setup accepts only distinct users in a bounded batch and protects drafts from older clients",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const { registration, management, pool } = await fixture(t);
+    const id = await registration.begin(group, line);
+    const { default: Fastify } = await import("fastify");
+    const { managementRoutes } =
+      await import("../src/bootstrap/management-routes.ts");
+    const app = Fastify();
+    app.removeContentTypeParser("application/json");
+    app.addContentTypeParser(
+      "application/json",
+      { parseAs: "buffer" },
+      (_, body, done) => done(null, body),
+    );
+    const credential = "a".repeat(64);
+    managementRoutes(app, management, credential);
+    t.after(() => app.close());
+    const request = (payload?: object) =>
+      app.inject({
+        method: payload ? "PUT" : "GET",
+        url: `/api/line/harness/admin/setups/${id}`,
+        headers: {
+          "x-hhc-harness-gateway-token": credential,
+          "x-hhc-principal-type": "user",
+          "x-hhc-auth-provider": "account-api",
+          "x-hhc-user-id": actor,
+        },
+        payload,
+      });
+    const users = Array.from({ length: 6 }, (_, i) => ({
+      type: "user",
+      id: `22222222-2222-4222-8222-22222222222${i}`,
+    }));
+    registration.ports.collection = async (id) => ({
+      id,
+      aclRevision: 1,
+      bindingGeneration: 1,
+      audience: [`user:${users[5]!.id}`],
+    });
+    registration.ports.subject = async (_, type, id) => ({
+      type,
+      id,
+      label: `Reader ${id.slice(-1)}`,
+    });
+    registration.ports.addReaders = async () =>
+      assert.fail("draft must not apply ACLs");
+    const config = {
+      sharing: true,
+      collectionId: "folder",
+      expectedRevision: 1,
+    };
+    const addReaders = users.slice(0, 5);
+    assert.equal((await request()).json().maxUserReaders, 5);
+    for (const invalid of [
+      { addReaders: [] },
+      { addReaders: users.slice(0, 1) },
+      { addReaders: users },
+      { addReaders: [users[0], users[0]] },
+      { addReaders: [users[0], null] },
+      { addReaders: [users[0], { ...users[1], type: "role" }] },
+      { addReaders: [users[0], { ...users[1], label: "forged" }] },
+      { addReaders, addReader: users[1] },
+      { addReaders, sharing: false },
+    ])
+      assert.equal((await request({ ...config, ...invalid })).statusCode, 400);
+    assert.equal(
+      (await request({ ...config, addReaders: users.slice(4) })).statusCode,
+      409,
+    );
+    assert.equal((await request({ ...config, addReaders })).statusCode, 200);
+    const draft = (await request()).json();
+    assert.deepEqual(
+      draft.addReaders,
+      addReaders.map((u, i) => ({ ...u, label: `Reader ${i}` })),
+    );
+    assert.equal(draft.addReader, undefined);
+    assert.equal(draft.revision, 2);
+    const update = { ...config, expectedRevision: 2 };
+    assert.equal((await request(update)).statusCode, 409);
+    assert.equal(
+      (await request({ ...update, addReader: users[0] })).statusCode,
+      409,
+    );
+    assert.deepEqual((await request()).json(), draft);
+    const cleared = await request({ ...update, maxUserReaders: 5 });
+    assert.equal(cleared.statusCode, 200);
+    assert.equal(cleared.json().addReaders, undefined);
+    await pool.query("UPDATE groups SET booking_only=true");
+    assert.equal(
+      (await request({ ...config, expectedRevision: 3, addReaders }))
+        .statusCode,
+      409,
+    );
+  },
+);

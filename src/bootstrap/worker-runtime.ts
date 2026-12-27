@@ -1,3 +1,4 @@
+import { decodeWake } from "../providers/queue.ts";
 import { IndexWorker } from "../worker/indexer.ts";
 import type { Pool } from "pg";
 import type { WorkerConfig } from "./config.ts";
@@ -63,4 +64,29 @@ export function createWorkers(
       (await publication.processOne()) ||
       (await indexer.processOne()),
   };
+}
+
+export async function runWorkerBatch(
+  queue: {
+    receive: () => Promise<
+      { messageId: string; messageText: string; popReceipt: string } | undefined
+    >;
+    acknowledge: (id: string, receipt: string) => Promise<void>;
+  },
+  processOne: () => Promise<boolean>,
+  stopped: () => boolean,
+) {
+  const deadline = Date.now() + 10 * 60_000;
+  let worked = false;
+  for (let i = 0; i < 100 && !stopped() && Date.now() < deadline; i++) {
+    const message = await queue.receive();
+    if (stopped() || Date.now() >= deadline) break;
+    // A committed download can create publish/index jobs before their wakes arrive.
+    // PostgreSQL still fences each claim; never start on an empty queue.
+    if (!message && !worked) break;
+    if (message) decodeWake(message.messageText);
+    worked = await processOne();
+    if (message) await queue.acknowledge(message.messageId, message.popReceipt);
+    else if (!worked) break;
+  }
 }
