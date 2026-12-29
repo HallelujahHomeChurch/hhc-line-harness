@@ -326,8 +326,8 @@ PRE_TRANSFER_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:f7d6418d257d327a0
 PRE_VEHICLE_LIFF_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:0b9f081fa48a08a8c64ff40718a386b7add2da2da61d853f858655ede2b51c09'
 # Source 42ce341fd5d422db1ef7ee2d0ce02bb5ba0e1e86, attested by release 50246825429 attempt 1.
 DIRECT_AI_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:aacea30941d4195589c21dc07fafebe7181a87223edc3d43a84bd7105e37f332'
-# Source 2759bc01511118b8a4dd18842ae856d03912522f, Release Harness 51994114733.
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:a794fcf897b7f3cf8190d9dc2a10f6395827fa1d86c772d63e2d63f1e44d3110'
+# Source d954238c8bd766c32c047162b6a35f66f14ab06b, Release Harness 52027766357.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:b79f26c4cc114f8342105d6fdd8f9216f62a920e148450307ba3beca46a4aca2'
 
 # The deployed API already serves the scoped pilot. Both prior and candidate
 # writers must match the exact same reviewed identities and group policy.
