@@ -46,3 +46,4 @@ assert 'artifact-ids: ${{ needs.verify.outputs.image_artifact_id }}' in workflow
 assert 'digest-mismatch: error' in workflow
 assert 'python3 scripts/release-image.py load verified-image "$TESTED_COMMIT" "$ARCHIVE_SHA"' in workflow
 assert "module.fingerprint(sys.argv[1], os.environ['TESTED_COMMIT'])" in workflow
+assert "module.verify_registry_config(refs[0], expected['config_id'])" in workflow
