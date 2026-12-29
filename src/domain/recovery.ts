@@ -262,15 +262,19 @@ export class Recovery {
       return { payload, signature: this.sign(payload) };
     });
   }
+  async fenceRestoreAdmission() {
+    // Restore takes precedence over routine maintenance even if intake is already closed.
+    await this.store.pool.query(
+      "UPDATE runtime_state SET mode='closed' WHERE mode IN ('open','closed')",
+    );
+  }
   async restore(
     envelope: SignedJournal,
     minimumAsOf: Date,
     newGeneration: string,
   ) {
     // Restore is an operator action: invalid evidence must never leave intake open.
-    await this.store.pool.query(
-      "UPDATE runtime_state SET mode='closed' WHERE mode='open'",
-    );
+    await this.fenceRestoreAdmission();
     if (
       typeof envelope.payload !== "string" ||
       Buffer.byteLength(envelope.payload) > 64 * 1024 * 1024 ||

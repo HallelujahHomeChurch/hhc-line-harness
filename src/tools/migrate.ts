@@ -6,7 +6,11 @@ async function main() {
   if (
     mode.length &&
     (mode.length !== 1 ||
-      !["booking-expand-034", "verify-applied"].includes(mode[0] ?? ""))
+      ![
+        "booking-expand-034",
+        "maintenance-expand-035",
+        "verify-applied",
+      ].includes(mode[0] ?? ""))
   )
     throw new Error("invalid_migration_mode");
   const online = mode.length === 1;
@@ -20,7 +24,9 @@ async function main() {
     await migrate(
       pool,
       undefined,
-      mode[0] === "verify-applied" ? "verify-applied" : online,
+      mode[0] === "verify-applied" || mode[0] === "maintenance-expand-035"
+        ? mode[0]
+        : online,
     );
   } finally {
     await pool.end();

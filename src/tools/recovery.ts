@@ -39,6 +39,7 @@ async function main() {
       args.length === 4 &&
       args[3] === "reviewed-current-journal"
     ) {
+      await recovery.fenceRestoreAdmission();
       const info = await stat(args[0]!);
       if (!info.isFile() || info.size > 128 * 1024 * 1024)
         throw new Error("journal_limit");

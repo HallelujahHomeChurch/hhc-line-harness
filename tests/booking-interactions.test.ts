@@ -1,4 +1,5 @@
 import { Management } from "../src/domain/management.ts";
+import { Maintenance } from "../src/domain/maintenance.ts";
 import { createServer } from "../src/bootstrap/server.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -248,6 +249,13 @@ test(
       postback: "search:list:" + randomUUID(),
     });
     assert.equal(sent.length, 0);
+    const maintenance = new Maintenance(store),
+      session = randomUUID();
+    await maintenance.begin("1", "0", session, "a".repeat(64));
+    await assert.rejects(dispatch(), /intake_closed/);
+    assert.equal(sent.length, 0);
+    assert.equal(writes, 0);
+    await maintenance.resume("1", "1", session, null, "b".repeat(64));
     const channelSecret = "synthetic-channel-secret",
       botId = "U" + "b".repeat(32);
     const server = createServer({
@@ -287,6 +295,14 @@ test(
     assert.equal(response.statusCode, 200);
     await interactions.processOne();
     const van = confirmation();
+    const draftSession = randomUUID();
+    await maintenance.begin("1", "2", draftSession, "c".repeat(64));
+    await assert.rejects(
+      dispatch({ type: "postback", postback: van }),
+      /intake_closed/,
+    );
+    assert.equal(writes, 0);
+    await maintenance.resume("1", "3", draftSession, null, "d".repeat(64));
     assert.doesNotMatch(sent.at(-1)!.text, /探訪/);
     await dispatch({ type: "postback", postback: van, actorId: other });
     assert.equal(writes, 0);

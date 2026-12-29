@@ -31,6 +31,8 @@ const bookingBaseline =
   "186c525f9eaec5720104428963b810f80445f1c0174d962d1a9930afdce28605";
 const bookingExpanded =
   "5f92e725a17472ee120e95259143060789c04107072690d25dd368308b39021d";
+const maintenanceExpanded =
+  "982ff1e79f9670698ed8c30deb312d9e243cae6c6e33c4998a57b65fadb9ad9b";
 function fingerprint(rows: ReadonlyMap<string, string>) {
   const hash = createHash("sha256");
   for (const [name, checksum] of rows)
@@ -41,10 +43,11 @@ function fingerprint(rows: ReadonlyMap<string, string>) {
 export async function migrate(
   pool: Pool,
   directory = resolve("migrations"),
-  mode: boolean | "verify-applied" = false,
+  mode: boolean | "verify-applied" | "maintenance-expand-035" = false,
 ) {
   const bookingOnline = mode === true;
   const verifyOnly = mode === "verify-applied";
+  const maintenanceOnline = mode === "maintenance-expand-035";
   const files = (await readdir(directory))
     .filter((name) => /^\d{3}_[a-z0-9_]+\.sql$/.test(name))
     .sort();
@@ -59,20 +62,25 @@ export async function migrate(
       };
     }),
   );
+  const packaged = fingerprint(
+    new Map(scripts.map(({ name, checksum }) => [name, checksum])),
+  );
   if (
-    (bookingOnline || verifyOnly) &&
-    fingerprint(
-      new Map(scripts.map(({ name, checksum }) => [name, checksum])),
-    ) !== bookingExpanded
+    (bookingOnline &&
+      packaged !== bookingExpanded &&
+      packaged !== maintenanceExpanded) ||
+    ((maintenanceOnline || verifyOnly) && packaged !== maintenanceExpanded)
   )
     throw new Error("unreviewed_online_schema");
+  // The historical expansion may only apply its originally reviewed 001–034 prefix.
+  const selected = bookingOnline ? scripts.slice(0, 34) : scripts;
   const client = await pool.connect();
   let discard = false;
   try {
     await client.query(
       verifyOnly
         ? "BEGIN READ ONLY; SET LOCAL transaction_timeout='750ms'; SET LOCAL lock_timeout='50ms'; SET LOCAL statement_timeout='500ms'"
-        : bookingOnline
+        : bookingOnline || maintenanceOnline
           ? "BEGIN; SET LOCAL transaction_timeout='750ms'; SET LOCAL lock_timeout='50ms'; SET LOCAL statement_timeout='500ms'"
           : "BEGIN",
     );
@@ -91,7 +99,7 @@ export async function migrate(
       ).rows.map((row) => [row.name, row.checksum]),
     );
     if (verifyOnly) {
-      if (fingerprint(applied) !== bookingExpanded)
+      if (fingerprint(applied) !== maintenanceExpanded)
         throw new Error("applied_schema_mismatch");
       await client.query("COMMIT");
       return;
@@ -107,7 +115,16 @@ export async function migrate(
           "LOCK TABLE groups, sources IN ACCESS EXCLUSIVE MODE NOWAIT",
         );
     }
-    for (const { name, sql, checksum } of scripts) {
+    if (maintenanceOnline) {
+      const ledger = fingerprint(applied);
+      if (ledger !== maintenanceExpanded && ledger !== bookingExpanded)
+        throw new Error("unreviewed_online_baseline");
+      if (ledger === bookingExpanded)
+        await client.query(
+          "LOCK TABLE runtime_state IN ACCESS EXCLUSIVE MODE NOWAIT",
+        );
+    }
+    for (const { name, sql, checksum } of selected) {
       if (applied.has(name)) {
         if (applied.get(name) !== checksum)
           throw new Error("migration_checksum_mismatch");

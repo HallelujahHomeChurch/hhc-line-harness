@@ -1,6 +1,7 @@
 import { isAssetId } from "./asset-id.ts";
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { requireMaintenanceSession } from "./maintenance.ts";
 import type { PoolClient } from "pg";
 import type { Store } from "../persistence/store.ts";
 import type { LineEvent } from "./events.ts";
@@ -199,7 +200,11 @@ export class LegacyHandoff {
   constructor(store: Store) {
     this.store = store;
   }
-  async import(input: unknown) {
+  async import(
+    input: unknown,
+    sessionId?: string,
+    maintenanceRevision?: string,
+  ) {
     const manifest = manifestSchema.parse(input);
     if (
       manifest.channelId !== this.store.channelId ||
@@ -215,14 +220,23 @@ export class LegacyHandoff {
       const runtime = (await c.query("SELECT * FROM runtime_state FOR UPDATE"))
         .rows[0];
       if (runtime.mode !== "closed") throw new Error("handoff_requires_closed");
+      requireMaintenanceSession(
+        runtime,
+        this.store.channelId,
+        sessionId,
+        maintenanceRevision,
+      );
       const existing = (
         await c.query(
-          "SELECT manifest_digest FROM legacy_handoffs WHERE channel_id=$1",
+          "SELECT manifest_digest,generation FROM legacy_handoffs WHERE channel_id=$1",
           [manifest.channelId],
         )
       ).rows[0];
       if (existing) {
-        if (existing.manifest_digest !== digest)
+        if (
+          existing.manifest_digest !== digest ||
+          (sessionId && existing.generation !== runtime.generation)
+        )
           throw new Error("immutable_legacy_manifest");
         return digest;
       }
@@ -258,7 +272,13 @@ export class LegacyHandoff {
       return digest;
     });
   }
-  private async guard(c: PoolClient, digest: string, state: string) {
+  private async guard(
+    c: PoolClient,
+    digest: string,
+    states: string[],
+    sessionId?: string,
+    maintenanceRevision?: string,
+  ) {
     proof.parse(digest);
     const runtime = (await c.query("SELECT * FROM runtime_state FOR UPDATE"))
       .rows[0];
@@ -271,25 +291,68 @@ export class LegacyHandoff {
     if (
       runtime.mode !== "closed" ||
       h?.manifest_digest !== digest ||
-      h.state !== state ||
+      !states.includes(h.state) ||
       h.generation !== runtime.generation
     )
       throw new Error("handoff_fenced");
+    requireMaintenanceSession(
+      runtime,
+      this.store.channelId,
+      sessionId,
+      maintenanceRevision,
+    );
+    return h;
   }
-  async freeze(digest: string, writerStoppedEvidence: string) {
+  async freeze(
+    digest: string,
+    writerStoppedEvidence: string,
+    sessionId?: string,
+    maintenanceRevision?: string,
+  ) {
     proof.parse(writerStoppedEvidence);
     await this.store.transaction(async (c) => {
-      await this.guard(c, digest, "prepared");
+      const h = await this.guard(
+        c,
+        digest,
+        sessionId ? ["prepared", "frozen"] : ["prepared"],
+        sessionId,
+        maintenanceRevision,
+      );
+      if (h.state === "frozen") {
+        if (h.evidence.writerStopped !== writerStoppedEvidence)
+          throw Error("handoff_fenced");
+        return;
+      }
       await c.query(
         "UPDATE legacy_handoffs SET state='frozen',evidence=$2 WHERE channel_id=$1",
         [this.store.channelId, { writerStopped: writerStoppedEvidence }],
       );
     });
   }
-  async activate(digest: string, input: unknown) {
+  async activate(
+    digest: string,
+    input: unknown,
+    sessionId?: string,
+    maintenanceRevision?: string,
+  ) {
     const evidence = activationSchema.parse(input);
     await this.store.transaction(async (c) => {
-      await this.guard(c, digest, "frozen");
+      const h = await this.guard(
+        c,
+        digest,
+        sessionId ? ["frozen", "active"] : ["frozen"],
+        sessionId,
+        maintenanceRevision,
+      );
+      if (h.state === "active") {
+        if (
+          Object.entries(evidence).some(
+            ([key, value]) => h.evidence[key] !== value,
+          )
+        )
+          throw Error("handoff_fenced");
+        return;
+      }
       const rows = (
         await c.query(
           "SELECT manifest,reconciliations FROM legacy_sources WHERE channel_id=$1",
