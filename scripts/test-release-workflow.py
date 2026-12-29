@@ -47,3 +47,6 @@ assert 'digest-mismatch: error' in workflow
 assert 'python3 scripts/release-image.py load verified-image "$TESTED_COMMIT" "$ARCHIVE_SHA"' in workflow
 assert "module.fingerprint(sys.argv[1], os.environ['TESTED_COMMIT'])" in workflow
 assert "module.verify_registry_config(refs[0], expected['config_id'])" in workflow
+assert 'subject-path: verified-image/image.json' in ci
+assert 'gh attestation verify verified-image/image.json' in workflow
+assert '--source-ref "$TESTED_REF" --source-digest "$TESTED_COMMIT"' in workflow

@@ -41,6 +41,10 @@ jobs:
     if: needs.classify.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     outputs:
       image_artifact_id: ${{ steps.image-artifact.outputs.artifact-id }}
       image_archive_sha: ${{ steps.image-pack.outputs.archive_sha }}
@@ -118,6 +122,11 @@ jobs:
         run: python3 scripts/release-image.py pack verified-image "$GITHUB_SHA"
       - name: Verify image handoff locally
         run: python3 scripts/release-image.py load verified-image "$GITHUB_SHA" '${{ steps.image-pack.outputs.archive_sha }}'
+      - name: Attest verified image manifest
+        if: github.repository_id == '1456180919' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.repository_id)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: verified-image/image.json
       - id: image-artifact
         if: github.repository_id == '1456180919' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.id == github.repository_id)
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
