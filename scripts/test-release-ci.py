@@ -17,7 +17,7 @@ class ReleaseAdmission(TestCase):
                      'base': {'ref': 'main', 'repo': {'full_name': REPO}}}]
         self.run = {'id': 101, 'path': '.github/workflows/ci.yml', 'conclusion': 'success', 'head_sha': HEAD,
                     'head_repository': {'full_name': REPO}, 'event': 'pull_request', 'head_branch': 'feature'}
-        self.jobs = [{'name': name, 'conclusion': 'success', 'run_attempt': 2} for name in resolver.REQUIRED_JOBS]
+        self.jobs = [{'name': name, 'conclusion': 'success', 'run_attempt': 2} for name in sorted(resolver.REQUIRED_JOBS)]
         self.artifacts = [{'name': f'{resolver.ARTIFACT_PREFIX}-{TESTED}-2', 'expired': False, 'id': 201}]
         self.snapshot = {'tree': {'sha': TREE}, 'parents': [{'sha': PARENT}, {'sha': HEAD}]}
 
@@ -60,10 +60,26 @@ class ReleaseAdmission(TestCase):
         self.snapshot['parents'][0]['sha'] = HEAD
         with self.assertRaises(ValueError): self.resolve()
 
-    def test_job_must_have_succeeded(self):
-        for conclusion in ['failure', 'skipped']:
-            self.jobs[0]['conclusion'] = conclusion
-            with self.assertRaises(ValueError): self.resolve()
+    def test_each_required_job_must_have_succeeded_once(self):
+        original = list(self.jobs)
+        for job in original:
+            with self.subTest(job=job['name']):
+                for conclusion in ['failure', 'skipped']:
+                    job['conclusion'] = conclusion
+                    with self.assertRaises(ValueError): self.resolve()
+                job['conclusion'] = 'success'
+                self.jobs = [candidate for candidate in original if candidate is not job]
+                with self.assertRaises(ValueError): self.resolve()
+                self.jobs = original + [dict(job)]
+                with self.assertRaises(ValueError): self.resolve()
+                self.jobs = original
+        self.assertEqual(self.resolve(), (101, TESTED, 201, 'refs/pull/60/merge'))
+
+    def test_successful_jobs_from_previous_attempts_are_admitted(self):
+        for job in self.jobs:
+            if job['name'] != resolver.ARTIFACT_JOB:
+                job['run_attempt'] = 1
+        self.assertEqual(self.resolve(), (101, TESTED, 201, 'refs/pull/60/merge'))
 
     def test_attempt_bound_artifact(self):
         self.artifacts[0]['name'] = f'{resolver.ARTIFACT_PREFIX}-{TESTED}-1'
