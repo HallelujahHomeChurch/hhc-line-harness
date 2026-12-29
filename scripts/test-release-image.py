@@ -15,7 +15,7 @@ class ImageTest(unittest.TestCase):
             path = Path(directory)
             (path/'image.tar').write_bytes(b'synthetic image archive')
             digest = hashlib.sha256((path/'image.tar').read_bytes()).hexdigest()
-            data = {'source': 'a'*40, 'ref': 'line-harness:'+'a'*40, 'fingerprint': 'b'*64}
+            data = {'source': 'a'*40, 'ref': 'line-harness:'+'a'*40, 'fingerprint': 'b'*64, 'archive_sha': digest}
             (path/'image.json').write_text(json.dumps(data))
             self.assertEqual(image_release.validate(path, 'a'*40, digest), data)
             with self.assertRaises(ValueError): image_release.validate(path, 'c'*40, digest)
@@ -23,6 +23,10 @@ class ImageTest(unittest.TestCase):
             (path/'extra').write_text('unexpected')
             with self.assertRaises(ValueError): image_release.validate(path, 'a'*40, digest)
             (path/'extra').unlink()
+            data['archive_sha'] = 'c'*64
+            (path/'image.json').write_text(json.dumps(data))
+            with self.assertRaises(ValueError): image_release.validate(path, 'a'*40, digest)
+            data['archive_sha'] = digest
             data['ref'] = 'asset-api:latest'
             (path/'image.json').write_text(json.dumps(data))
             with self.assertRaises(ValueError): image_release.validate(path, 'a'*40, digest)

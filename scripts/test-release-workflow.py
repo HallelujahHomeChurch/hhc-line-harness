@@ -37,3 +37,12 @@ assert "HELPER_VEHICLE_LIFF_ID: ${{ inputs.helper_vehicle_liff_id }}" in workflo
 
 assert 'RETAINED_AI_CATALOG: ${{ vars.AI_BASE_BINDINGS }}' in workflow
 assert 'AI_BASE_BINDINGS:' not in workflow
+
+# CD only admits the exact scanned artifact from a complete PR CI run.
+assert 'uses: ./.github/workflows/ci.yml' not in workflow
+assert 'run: python3 scripts/resolve-release-ci.py' in workflow
+assert 'run-id: ${{ needs.verify.outputs.run_id }}' in workflow
+assert 'artifact-ids: ${{ needs.verify.outputs.image_artifact_id }}' in workflow
+assert 'digest-mismatch: error' in workflow
+assert 'python3 scripts/release-image.py load verified-image "$TESTED_COMMIT" "$ARCHIVE_SHA"' in workflow
+assert "module.fingerprint(sys.argv[1], os.environ['TESTED_COMMIT'])" in workflow

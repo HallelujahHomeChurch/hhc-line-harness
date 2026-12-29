@@ -30,7 +30,9 @@ def validate(directory, source, expected_archive):
     if (directory/'image.json').stat().st_size > 4096 or sha(directory/'image.tar') != expected_archive:
         raise ValueError('artifact integrity mismatch')
     data = json.loads((directory/'image.json').read_text())
-    if set(data) != {'source', 'ref', 'fingerprint'} or data['source'] != source or data['ref'] != 'line-harness:'+source or not re.fullmatch('[0-9a-f]{64}', data['fingerprint']):
+    if (set(data) != {'source', 'ref', 'fingerprint', 'archive_sha'} or data['source'] != source
+            or data['ref'] != 'line-harness:'+source or data['archive_sha'] != expected_archive
+            or not re.fullmatch('[0-9a-f]{64}', data['fingerprint'])):
         raise ValueError('artifact provenance mismatch')
     return data
 
@@ -45,9 +47,11 @@ if __name__ == '__main__':
             directory.mkdir()
             identity = fingerprint(ref, source)
             subprocess.run(['docker', 'save', '--output', str(directory/'image.tar'), ref], check=True)
-            (directory/'image.json').write_text(json.dumps({'source': source, 'ref': ref, 'fingerprint': identity}))
+            archive_sha = sha(directory/'image.tar')
+            (directory/'image.json').write_text(json.dumps({'source': source, 'ref': ref,
+                                                           'fingerprint': identity, 'archive_sha': archive_sha}))
             with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
-                out.write('archive_sha='+sha(directory/'image.tar')+'\n')
+                out.write('archive_sha='+archive_sha+'\n')
         elif mode == 'load' and len(sys.argv) == 5:
             data = validate(directory, source, sys.argv[4])
             subprocess.run(['docker', 'load', '--input', str(directory/'image.tar')], check=True)

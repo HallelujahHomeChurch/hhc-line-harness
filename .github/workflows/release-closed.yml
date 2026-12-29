@@ -41,7 +41,26 @@ concurrency:
 jobs:
   verify:
     if: github.repository_id == '1456180919' && github.ref == 'refs/heads/main'
-    uses: ./.github/workflows/ci.yml
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      run_id: ${{ steps.ci.outputs.run_id }}
+      tested_commit: ${{ steps.ci.outputs.tested_commit }}
+      image_artifact_id: ${{ steps.ci.outputs.image_artifact_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Admit successful CI for merged source
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/resolve-release-ci.py
   publish:
     needs: verify
     if: github.repository_id == '1456180919' && github.ref == 'refs/heads/main'
@@ -49,6 +68,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
       id-token: write
     outputs:
       image: ${{ steps.publish.outputs.image }}
@@ -58,24 +78,32 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.verify.outputs.run_id }}
           artifact-ids: ${{ needs.verify.outputs.image_artifact_id }}
           path: verified-image
           merge-multiple: true
-      - env:
-          ARCHIVE_SHA: ${{ needs.verify.outputs.image_archive_sha }}
-        run: python3 scripts/release-image.py load verified-image "$GITHUB_SHA" "$ARCHIVE_SHA"
+          digest-mismatch: error
+      - name: Load admitted image
+        env:
+          TESTED_COMMIT: ${{ needs.verify.outputs.tested_commit }}
+        run: |
+          ARCHIVE_SHA="$(jq -er .archive_sha verified-image/image.json)"
+          python3 scripts/release-image.py load verified-image "$TESTED_COMMIT" "$ARCHIVE_SHA"
       - uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
         with:
           client-id: ${{ vars.AZURE_PUBLISH_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       - id: publish
+        env:
+          TESTED_COMMIT: ${{ needs.verify.outputs.tested_commit }}
         shell: bash
         run: |
           set -euo pipefail
           image="alive.azurecr.io/hhc-line-harness:main-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           az acr login --name alive --only-show-errors
-          docker tag "line-harness:$GITHUB_SHA" "$image"
+          docker tag "line-harness:$TESTED_COMMIT" "$image"
           docker push "$image"
           docker pull "$image"
           python3 - "$image" <<'PY'
@@ -84,7 +112,7 @@ jobs:
           spec = importlib.util.spec_from_file_location('release_image', 'scripts/release-image.py')
           module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
           expected = json.loads(Path('verified-image/image.json').read_text())
-          assert module.fingerprint(sys.argv[1], os.environ['GITHUB_SHA']) == expected['fingerprint']
+          assert module.fingerprint(sys.argv[1], os.environ['TESTED_COMMIT']) == expected['fingerprint']
           refs = json.loads(subprocess.check_output(['docker','image','inspect',sys.argv[1]]))[0]['RepoDigests']
           refs = [ref for ref in refs if ref.startswith('alive.azurecr.io/hhc-line-harness@sha256:')]
           assert len(refs) == 1
