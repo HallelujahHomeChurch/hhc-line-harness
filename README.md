@@ -24,7 +24,7 @@ pnpm audit --prod
 
 PR CI 完整測試、建置及掃描映像後，保留該次不可變映像封存七天。
 正式發布核對已合併 main 的原始碼樹、完整 CI 成功紀錄及 GitHub 簽署的映像證明（精確來源 ref 與 commit），再晉升同一映像，
-原有應用程式、Migration、Worker 與群組 admission 驗收順序不變。
+原有應用程式、Migration、Worker 與群組 admission 驗收順序不變。部署收據另保存 main 與 CI 來源、run、artifact ID 和實際映像摘要，供後續回復查核。
 若合併來源未經完整 CI 或封存過期，先獨立在 main 執行 CI，再發布相同提交。
 
 ## 程序與設定
