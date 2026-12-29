@@ -37,3 +37,32 @@ assert "HELPER_VEHICLE_LIFF_ID: ${{ inputs.helper_vehicle_liff_id }}" in workflo
 
 assert 'RETAINED_AI_CATALOG: ${{ vars.AI_BASE_BINDINGS }}' in workflow
 assert 'AI_BASE_BINDINGS:' not in workflow
+
+# CD only admits the exact scanned artifact from a complete PR CI run.
+assert 'uses: ./.github/workflows/ci.yml' not in workflow
+assert 'run: python3 scripts/resolve-release-ci.py' in workflow
+assert 'run-id: ${{ needs.verify.outputs.run_id }}' in workflow
+assert 'artifact-ids: ${{ needs.verify.outputs.image_artifact_id }}' in workflow
+assert 'digest-mismatch: error' in workflow
+assert 'python3 scripts/release-image.py load verified-image "$TESTED_COMMIT" "$ARCHIVE_SHA"' in workflow
+assert "module.fingerprint(sys.argv[1], os.environ['TESTED_COMMIT'])" in workflow
+assert "module.verify_registry_config(refs[0], expected['config_id'])" in workflow
+assert 'subject-path: verified-image/image.json' in ci
+assert 'gh attestation verify verified-image/image.json' in workflow
+assert '--source-ref "$TESTED_REF" --source-digest "$TESTED_COMMIT"' in workflow
+promotion = re.search(r'      - name: Retain exact CI promotion provenance\n(.*?)(?=\n      - |\Z)', workflow, re.S).group(1)
+assert 'TESTED_COMMIT: ${{ needs.verify.outputs.tested_commit }}' in promotion
+assert 'CI_RUN_ID: ${{ needs.verify.outputs.run_id }}' in promotion
+assert 'CI_ARTIFACT_ID: ${{ needs.verify.outputs.image_artifact_id }}' in promotion
+assert 'IMAGE_CONFIG_ID: ${{ needs.publish.outputs.config_id }}' in promotion
+with tempfile.TemporaryDirectory() as directory:
+    import os, json
+    env = dict(os.environ, GITHUB_SHA='a'*40, TESTED_COMMIT='b'*40, TESTED_REF='refs/pull/60/merge',
+               CI_RUN_ID='101', CI_ARTIFACT_ID='201', IMAGE='alive.azurecr.io/hhc-line-harness@sha256:'+'c'*64,
+               IMAGE_CONFIG_ID='sha256:'+'d'*64)
+    body = '\n'.join(line[10:] for line in promotion.split('        run: |\n', 1)[1].splitlines())
+    subprocess.run(['bash','-e','-c',body],env=env,cwd=directory,check=True)
+    receipt = json.loads((Path(directory)/'promotion-receipt.json').read_text())
+    assert receipt['sourceSha'] == 'a'*40 and receipt['testedCommit'] == 'b'*40
+    assert receipt['ciRunId'] == '101' and receipt['ciArtifactId'] == '201'
+    assert receipt['configDigest'] == env['IMAGE_CONFIG_ID']
