@@ -4,6 +4,8 @@ Status: local implementation and disposable fixtures only. Nothing in this docum
 
 ## Recovery invariants
 
+Routine same-generation maintenance uses the separate [maintenance admission session](cutover-retirement.md#routine-same-generation-maintenance-operator-only) rather than this backup-restore protocol. An explicit recovery quiesce or restore invalidates that session, and routine resume cannot admit a recovering generation. Use the reviewed compatible recovery executable and leave a failed recovery closed.
+
 The database backup alone is insufficient to reopen service. A current signed policy journal must survive outside that backup, with an independently recorded minimum coverage timestamp and generation. Its HMAC key must be stored separately. Missing, stale, mismatched or unverifiable evidence leaves intake and reads closed. Production journal storage, custody, freshness monitoring and an owner remain deployment prerequisites; the local CLI does not provision these.
 
 Journal version 2 additionally carries immutable legacy lifecycle identities and reconciliation state; version 1 is rejected. The journal contains IDs/revisions, immutable expiry, denial/tombstone metadata, exact publication identities, model costs/reservations and Audit/alert facts. It contains no message bodies, filenames, Reply tokens or provider conversations. It is still sensitive metadata. Limit: 64 MiB, 100,000 rows per source/group/publication/tombstone/Audit list, 240 provider-month rows. Exceeding a bound fails export; there is no partial journal.

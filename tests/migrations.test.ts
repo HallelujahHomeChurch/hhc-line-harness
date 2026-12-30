@@ -106,7 +106,7 @@ test(
   async (t) => {
     const pool = await database(t);
     await migrate(pool, undefined, "verify-applied");
-    await pool.query("DELETE FROM schema_migrations WHERE name LIKE '034_%'");
+    await pool.query("DELETE FROM schema_migrations WHERE name LIKE '035_%'");
     await assert.rejects(
       migrate(pool, undefined, "verify-applied"),
       /applied_schema_mismatch/,
@@ -114,7 +114,77 @@ test(
     assert.equal(
       (await pool.query("SELECT count(*) FROM schema_migrations")).rows[0]
         .count,
-      "33",
+      "34",
+    );
+  },
+);
+
+test(
+  "maintenance expansion accepts only the exact 034 ledger and verifies 035 without opening intake",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const pool = await database(t);
+    const directory = await mkdtemp(join(tmpdir(), "harness-034-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    await cp("migrations", directory, { recursive: true });
+    await rm(join(directory, "035_maintenance_admission.sql"));
+    await pool.query("DELETE FROM schema_migrations WHERE name LIKE '035_%'");
+    await pool.query(
+      "DROP TRIGGER invalidate_maintenance_on_close ON runtime_state; DROP FUNCTION invalidate_maintenance_on_close(); ALTER TABLE runtime_state DROP CONSTRAINT maintenance_session_closed,DROP COLUMN maintenance_revision,DROP COLUMN maintenance_id,DROP COLUMN maintenance_channel,DROP COLUMN maintenance_generation,DROP COLUMN maintenance_evidence,DROP COLUMN maintenance_receipt",
+    );
+    await migrate(pool, directory);
+    await pool.query("UPDATE runtime_state SET mode='open'");
+    const before = (
+      await pool.query("SELECT generation,mode,ingest_floor FROM runtime_state")
+    ).rows;
+    const locked = await pool.connect();
+    try {
+      await locked.query(
+        "BEGIN; LOCK TABLE runtime_state IN ROW EXCLUSIVE MODE",
+      );
+      await assert.rejects(
+        migrate(pool, undefined, "maintenance-expand-035"),
+        (e: { code?: string }) => e.code === "55P03",
+      );
+    } finally {
+      await locked.query("ROLLBACK");
+      locked.release();
+    }
+    assert.equal(
+      (await pool.query("SELECT count(*) FROM schema_migrations")).rows[0]
+        .count,
+      "34",
+    );
+    await assert.rejects(
+      migrate(pool, undefined, "verify-applied"),
+      /applied_schema_mismatch/,
+    );
+    await migrate(pool, undefined, "maintenance-expand-035");
+    await migrate(pool, undefined, "maintenance-expand-035");
+    await migrate(pool, undefined, "verify-applied");
+    assert.deepEqual(
+      (
+        await pool.query(
+          "SELECT generation,mode,ingest_floor FROM runtime_state",
+        )
+      ).rows,
+      before,
+    );
+    assert.equal(
+      (await pool.query("SELECT count(*) FROM schema_migrations")).rows[0]
+        .count,
+      "35",
+    );
+    await assert.rejects(
+      migrate(pool, undefined, true),
+      /unreviewed_online_baseline/,
+    );
+    await pool.query(
+      "UPDATE schema_migrations SET checksum='bad' WHERE name LIKE '034_%'",
+    );
+    await assert.rejects(
+      migrate(pool, undefined, "maintenance-expand-035"),
+      /unreviewed_online_baseline/,
     );
   },
 );

@@ -1,6 +1,7 @@
 import pg from "pg";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { Store } from "../persistence/store.ts";
+import { Maintenance } from "../domain/maintenance.ts";
 import {
   LegacyHandoff,
   retirementBlockers,
@@ -25,12 +26,40 @@ async function main() {
   try {
     const store = new Store(pool, undefined, process.env.LINE_CHANNEL_ID),
       handoff = new LegacyHandoff(store);
-    if (
+    const maintenance = new Maintenance(store);
+    if (command === "maintenance-status" && args.length === 0)
+      process.stdout.write(JSON.stringify(await maintenance.status()) + "\n");
+    else if (
+      command === "maintenance-begin" &&
+      args.length === 5 &&
+      args[4] === "reviewed-maintenance-window"
+    ) {
+      const receipt = await maintenance.begin(
+        args[0]!,
+        args[1]!,
+        args[2]!,
+        args[3]!,
+      );
+      process.stdout.write(JSON.stringify(receipt) + "\n");
+    } else if (
+      command === "maintenance-resume" &&
+      args.length === 6 &&
+      args[5] === "reviewed-writers-fenced-and-policy"
+    ) {
+      const receipt = await maintenance.resume(
+        args[0]!,
+        args[1]!,
+        args[2]!,
+        args[3] === "none" ? null : args[3]!,
+        args[4]!,
+      );
+      process.stdout.write(JSON.stringify(receipt) + "\n");
+    } else if (
       command === "import" &&
-      args.length === 2 &&
+      [2, 4].includes(args.length) &&
       args[1] === "reviewed-lifecycle-manifest"
     )
-      await handoff.import(await input(args[0]!));
+      await handoff.import(await input(args[0]!), args[2], args[3]);
     else if (command === "status" && args.length === 1)
       await writeFile(
         args[0]!,
@@ -39,16 +68,16 @@ async function main() {
       );
     else if (
       command === "freeze" &&
-      args.length === 3 &&
+      [3, 5].includes(args.length) &&
       args[2] === "all-legacy-writers-fenced"
     )
-      await handoff.freeze(args[0]!, args[1]!);
+      await handoff.freeze(args[0]!, args[1]!, args[3], args[4]);
     else if (
       command === "activate" &&
-      args.length === 3 &&
+      [3, 5].includes(args.length) &&
       args[2] === "reviewed-consumer-and-owner-evidence"
     )
-      await handoff.activate(args[0]!, await input(args[1]!));
+      await handoff.activate(args[0]!, await input(args[1]!), args[3], args[4]);
     else if (command === "reconcile" && args.length === 3)
       await handoff.reconcile(args[0]!, Number(args[1]), await input(args[2]!));
     else if (

@@ -212,6 +212,13 @@ try {
       "8",
       table,
     );
+  // Apply only the independently approved additive maintenance schema to the 034 baseline.
+  await migrate(pool, undefined, "maintenance-expand-035");
+  const afterMaintenance = (
+    await pool.query("SELECT * FROM schema_migrations ORDER BY name")
+  ).rows;
+  assert.equal(afterMaintenance.length, 35);
+  assert.deepEqual(afterMaintenance.slice(0, 34), before);
   const deployedHelper = await endpoint(deployed);
   const servingFiles = await endpoint(current);
   await Promise.all([
@@ -224,7 +231,7 @@ try {
   await deployedHelper("after-check"); // Candidate event replayed by the rollback image.
   assert.deepEqual(
     (await pool.query("SELECT * FROM schema_migrations ORDER BY name")).rows,
-    before,
+    afterMaintenance,
   );
   assert.equal(
     (await pool.query("SELECT mode FROM runtime_state")).rows[0].mode,
@@ -445,7 +452,14 @@ try {
     actions.map(() => ({ state: "delivered", error_code: null })),
   );
   await pool.query("DELETE FROM schema_migrations WHERE name LIKE '034_%'");
-  await assert.rejects(expand(), /unreviewed_online_baseline/);
+  await assert.rejects(
+    expand(),
+    /migration_history_mismatch|unreviewed_online_baseline/,
+  );
+  await assert.rejects(
+    migrate(pool, undefined, "maintenance-expand-035"),
+    /migration_history_mismatch|unreviewed_online_baseline/,
+  );
   console.log(
     "Old/new signed webhook, transaction rollback, contention, replay and restored old consumer verified.",
   );
