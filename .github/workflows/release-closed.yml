@@ -68,6 +68,16 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Check dispatch scope before promotion
+        shell: bash
+        env:
+          FLAGS: ${{ inputs.serving && inputs.application_only && inputs.file_writes_live && !inputs.booking_expand_034 }}
+          PILOT: ${{ inputs.vehicle_pilot_sha256 }}
+          HELPER: ${{ inputs.helper_vehicle_sha256 }}
+          LIFF: ${{ inputs.helper_vehicle_liff_id }}
+        run: |
+          [[ "$FLAGS" == true && "$PILOT" =~ ^[a-f0-9]{64}$ && "$HELPER" =~ ^[a-f0-9]{64}$ ]] || exit 1
+          [[ "$LIFF" =~ ^[1-9][0-9]{0,19}-[A-Za-z0-9]{4,32}$ ]] || exit 1
       - name: Admit successful CI for merged source
         id: ci
         env:
@@ -117,6 +127,10 @@ jobs:
           client-id: ${{ vars.AZURE_PUBLISH_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Reject stale source before registry writes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
       - id: publish
         env:
           PREVIOUS_DIGEST: ${{ needs.verify.outputs.previous_digest }}

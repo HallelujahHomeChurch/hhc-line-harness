@@ -82,7 +82,7 @@ class ReleaseTest(unittest.TestCase):
         serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1','EMBEDDING_CLIENT_ID':'11111111-1111-4111-8111-111111111111'}
         # Last fully deployed helper, source e0efc00, Release Harness run 46952102180.
         old = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
-        def check(mutation=None, application=False, target=None, previous=None, strict=False):
+        def check(mutation=None, application=False, target=None, previous=None, strict=False, after=False):
             old_image = release.APPLICATION_BASE_IMAGE if application else old
             apps = {s:release.render(s,old_image,secrets,previous or serving)['resources'][0] for s in ['api','worker','embedding']}
             api = apps['api']['properties']
@@ -107,8 +107,16 @@ class ReleaseTest(unittest.TestCase):
                 if 'execution' in args: return executions[args[args.index('-n')+1].split('-')[-1]]
                 raise AssertionError('unexpected write')
             with patch.object(release,'az',fake):
-                release.verify_serving_writers(IMAGE,secrets,target or serving, release.APPLICATION_BASE_IMAGE if application else release.BOOKING_BASE_IMAGE, incumbent_only=strict)
+                release.verify_serving_writers(IMAGE,secrets,target or serving, release.APPLICATION_BASE_IMAGE if application else release.BOOKING_BASE_IMAGE, incumbent_only=strict, candidate_api=after)
         check(application=True, strict=True)
+        with self.assertRaises(ValueError): check(application=True, after=True)
+        def cutover(a,r,e):
+            a['api']['properties']['template']['containers'][0]['image'] = IMAGE
+        check(cutover, application=True, after=True)
+        def partial(a,r,e):
+            cutover(a,r,e)
+            r[0]['properties']['trafficWeight'] = 95
+        with self.assertRaises(ValueError): check(partial, application=True, after=True)
         for mutate in [
             lambda a,r,e: a['api']['properties']['template']['containers'][0].update(image=IMAGE),
             lambda a,r,e: a['worker']['properties']['template']['containers'][0].update(image=IMAGE),
@@ -351,7 +359,7 @@ class ReleaseTest(unittest.TestCase):
         actual = resource(IMAGE)
         actual['properties'].update(latestReadyRevisionName='ready',latestRevisionName='failed')
         def revision(name,image,traffic):
-            return {'name':name,'properties':{'trafficWeight':traffic,'active':True,'healthState':'Healthy' if traffic else 'Unhealthy','replicas':1,
+            return {'name':name,'properties':{'trafficWeight':traffic,'active':bool(traffic),'healthState':'Healthy' if traffic else 'Unhealthy','replicas':int(bool(traffic)),
                 'provisioningState':'Provisioned' if traffic else 'Failed','template':resource(image)['properties']['template']}}
         revisions = [revision('ready',release.APPLICATION_BASE_IMAGE,100),revision('failed',IMAGE,0)]
         release.verify_failed_candidate(actual, revisions, IMAGE, secrets, serving)
@@ -360,12 +368,14 @@ class ReleaseTest(unittest.TestCase):
             lambda r: r[0]['properties'].update(healthState='Unhealthy'),
             lambda r: r[1]['properties'].update(provisioningState='Provisioning'),
             lambda r: r[1]['properties'].update(trafficWeight=1),
+            lambda r: r[1]['properties'].update(active=True),
+            lambda r: r[1]['properties'].update(replicas=1),
             lambda r: r[1]['properties']['template']['containers'][0].update(image=release.APPLICATION_BASE_IMAGE),
             lambda r: r[0]['properties']['template']['containers'][0]['env'].pop(),
             lambda r: r[0]['properties']['template']['containers'][0].update(command=['extra']),
             lambda r: r[1]['properties']['template']['containers'][0].update(args=['extra']),
             lambda r: r[0]['properties']['template'].update(initContainers=[{'name':'extra'}]),
-            lambda r: r.append(revision('unexpected',IMAGE,0)),
+            lambda r: r.append(dict(name='unexpected',properties=dict(trafficWeight=0,active=True,replicas=1))),
             lambda r: r.pop(0)
         ]:
             wrong=copy.deepcopy(revisions)
@@ -474,6 +484,10 @@ class ReleaseTest(unittest.TestCase):
             fail_verify = False
             ignore_override = True
             with self.assertRaises(ValueError): run('expand-035')
+            with patch.object(release,'az',side_effect=OSError('lost response')), self.assertRaises(OSError):
+                release.run_migration(new, expand=True)
+            unknown = json.loads((Path(directory)/'expand-receipt.json').read_text())
+            self.assertEqual((unknown['execution'],unknown['status']), (None,'Unconfirmed'))
             with self.assertRaises(ValueError):
                 release.deploy('api',IMAGE,SECRETS,serving,application_only=True,operation='expand-035')
 
@@ -603,7 +617,7 @@ class ReleaseTest(unittest.TestCase):
                 env = candidate["properties"]["template"]["containers"][0]["env"]
                 self.assertEqual({e.get("secretRef") for e in env} & set(old|new),set(new))
                 candidate["properties"].update(latestRevisionName="failed",latestReadyRevisionName="ready")
-                revisions = [dict(name=name,properties=dict(trafficWeight=weight,active=True,replicas=1,healthState="Healthy",provisioningState="Failed" if not weight else "Provisioned",template=app(img,pair)["properties"]["template"])) for name,weight,img,pair in [("ready",100,base,old),("failed",0,IMAGE,new)]]
+                revisions = [dict(name=name,properties=dict(trafficWeight=weight,active=bool(weight),replicas=int(bool(weight)),healthState="Healthy",provisioningState="Failed" if not weight else "Provisioned",template=app(img,pair)["properties"]["template"])) for name,weight,img,pair in [("ready",100,base,old),("failed",0,IMAGE,new)]]
                 release.verify_failed_candidate(candidate,revisions,IMAGE,common|new,settings)
                 with patch.dict(release.os.environ, AI_BASE_BINDINGS=json.dumps({"image":base,"slots":new,"retained":old})):
                     previous = release.writer_bindings(base,IMAGE,common|old,base)

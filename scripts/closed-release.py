@@ -440,6 +440,8 @@ def verify_failed_candidate(actual, revisions, image, secrets, serving):
                 raise ValueError('previous serving revision not healthy')
             expected_image = APPLICATION_BASE_IMAGE
         else:
+            if p['active'] is not False or p['replicas'] != 0:
+                raise ValueError('failed candidate must be inactive and drained')
             if p.get('provisioningState') != 'Failed' and p.get('runningState') not in ('Failed', 'ActivationFailed'):
                 raise ValueError('candidate has not reached a terminal failure')
             expected_image = image
@@ -456,7 +458,7 @@ def verify_failed_candidate(actual, revisions, image, secrets, serving):
         raise ValueError('incomplete failed candidate evidence')
 
 
-def verify_serving_writers(image, secrets, serving, base_image, recover=False, *, pause=False, incumbent_only=False):
+def verify_serving_writers(image, secrets, serving, base_image, recover=False, *, pause=False, incumbent_only=False, candidate_api=False):
     if not serving:
         raise ValueError('missing serving admission settings')
     require_vehicle_scope(serving, base_image == APPLICATION_BASE_IMAGE and image != base_image)
@@ -468,6 +470,8 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False, *
         containers = template['containers']
         if len(containers) != 1 or containers[0]['image'] not in allowed:
             raise ValueError('unverified writer image')
+        if candidate_api and stage == 'api' and containers[0]['image'] != image:
+            raise ValueError('expected promoted API')
         expected = render(stage, containers[0]['image'], writer_bindings(containers[0]['image'],image,secrets,base_image), serving)['resources'][0]
         verify_entrypoint(template, expected['properties']['template'])
         verify_writer_env(template, expected['properties']['template'], stage if execution else None)
@@ -497,9 +501,9 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False, *
             if props['runningStatus'] != 'Running':
                 raise ValueError('serving revision not ready')
             active = [r for r in revisions if r['properties']['active']]
-            if incumbent_only and any(r['properties']['trafficWeight'] != (100 if r['properties']['active'] else 0) or
+            if (incumbent_only or candidate_api) and any(r['properties']['trafficWeight'] != (100 if r['properties']['active'] else 0) or
                                        (not r['properties']['active'] and r['properties']['replicas']) for r in revisions):
-                raise ValueError('expected exclusive incumbent traffic')
+                raise ValueError('expected exclusive revision traffic')
             if (len(active) != 1 or active[0]['name'] != props['latestReadyRevisionName'] or
                     active[0]['properties']['healthState'] != 'Healthy' or active[0]['properties']['replicas'] < 1):
                 raise ValueError('single healthy serving revision required')
@@ -634,12 +638,12 @@ def await_api_drain(ready):
     raise ValueError('previous API did not drain')
 
 
-def check_writers_after_cutover(*args):
+def check_writers_after_cutover(*args, **kwargs):
     # Azure revision and replica inventory can settle at different times.
     # Retry the full read-only gate, never an individual write or a stale snapshot.
     for attempt in range(4):
         try:
-            return verify_serving_writers(*args)
+            return verify_serving_writers(*args, **kwargs)
         except ReplicaMismatch:
             if attempt == 3:
                 raise
@@ -653,17 +657,20 @@ def run_migration(expected, expand=False):
     command = container['command']
     receipt = Path(os.environ['GITHUB_WORKSPACE']) / ('expand-receipt.json' if expand else 'verify-receipt.json')
     start = ['containerapp','job','start','-g',GROUP,'-n',name]
+    execution = None
+    def record(status):
+        receipt.write_text(json.dumps({'job':name,'execution':execution, 'image':container['image'], 'command':command, 'status':status}))
     if expand:
         # ACA replaces the execution template in full, including the database secretRef.
         command = ['node', 'dist/src/tools/migrate.js', 'maintenance-expand-035']
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'execution.yaml'
             path.write_text(json.dumps(dict(template, containers=[dict(container,command=command)])))
+            record('Unconfirmed')
             execution = az(*start,'--yaml',str(path))['name']
     else:
+        record('Unconfirmed')
         execution = az(*start)['name']
-    def record(status):
-        receipt.write_text(json.dumps({'execution':execution, 'image':container['image'], 'command':command, 'status':status}))
     record('Unconfirmed')
     for _ in range(72):
         result = az('containerapp','job','execution','show','-g',GROUP,'-n',name,'--job-execution-name',execution)
@@ -713,7 +720,8 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
                 render(target, image, secrets, serving)
             stranded = verify_serving_writers(image, secrets, serving, APPLICATION_BASE_IMAGE, recover, pause=True)
         else:
-            stranded = check_writers(image, secrets, serving, APPLICATION_BASE_IMAGE if application_only else BOOKING_BASE_IMAGE, recover)
+            stranded = check_writers(image, secrets, serving, APPLICATION_BASE_IMAGE if application_only else BOOKING_BASE_IMAGE, recover,
+                                       candidate_api=application_only and stage in ('worker','embedding'))
         if stranded and stage == 'api':
             run = os.environ.get('GITHUB_RUN_ID','')
             if not re.fullmatch('[0-9]{1,16}', run) or not re.fullmatch('[0-9]{1,4}', retry):
@@ -774,11 +782,11 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
                                   'whatIf':'image-only', 'deployed':False}))
                 return
         if stage == "embedding" and (os.environ.get("AI_BASE_BINDINGS") or "RETAINED_AI_CATALOG" in os.environ):
-            verify_serving_writers(image,secrets,serving,APPLICATION_BASE_IMAGE)
+            verify_serving_writers(image,secrets,serving,APPLICATION_BASE_IMAGE,candidate_api=True)
         az('deployment', 'group', 'create', '-g', GROUP, '-n', 'harness-closed-' + stage,
            '--mode', 'Incremental', '--template-file', str(path))
         if stage == "embedding" and (os.environ.get("AI_BASE_BINDINGS") or "RETAINED_AI_CATALOG" in os.environ):
-            verify_serving_writers(image,secrets,serving,APPLICATION_BASE_IMAGE)
+            verify_serving_writers(image,secrets,serving,APPLICATION_BASE_IMAGE,candidate_api=True)
     actual = az(*command, 'show', '-g', GROUP, '-n', name)
     verify(actual, expected)
     if stage in ['worker', 'embedding']:
