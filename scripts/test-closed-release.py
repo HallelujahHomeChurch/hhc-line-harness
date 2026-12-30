@@ -82,12 +82,12 @@ class ReleaseTest(unittest.TestCase):
         serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1','EMBEDDING_CLIENT_ID':'11111111-1111-4111-8111-111111111111'}
         # Last fully deployed helper, source e0efc00, Release Harness run 46952102180.
         old = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
-        def check(mutation=None, application=False, target=None, previous=None):
+        def check(mutation=None, application=False, target=None, previous=None, strict=False):
             old_image = release.APPLICATION_BASE_IMAGE if application else old
             apps = {s:release.render(s,old_image,secrets,previous or serving)['resources'][0] for s in ['api','worker','embedding']}
             api = apps['api']['properties']
             api.update({'latestRevisionName':'ready','latestReadyRevisionName':'ready','runningStatus':'Running'})
-            revisions = [{'name':'ready','properties':{'active':True,'replicas':1,'healthState':'Healthy','template':api['template']}}]
+            revisions = [{'name':'ready','properties':{'active':True,'trafficWeight':100,'replicas':1,'healthState':'Healthy','template':api['template']}}]
             executions = {s:[{'properties':{'status':'Running','template':apps[s]['properties']['template']}}] for s in ['worker','embedding']}
             if mutation: mutation(apps,revisions,executions)
             for index,rev in enumerate(revisions):
@@ -107,7 +107,15 @@ class ReleaseTest(unittest.TestCase):
                 if 'execution' in args: return executions[args[args.index('-n')+1].split('-')[-1]]
                 raise AssertionError('unexpected write')
             with patch.object(release,'az',fake):
-                release.verify_serving_writers(IMAGE,secrets,target or serving, release.APPLICATION_BASE_IMAGE if application else release.BOOKING_BASE_IMAGE)
+                release.verify_serving_writers(IMAGE,secrets,target or serving, release.APPLICATION_BASE_IMAGE if application else release.BOOKING_BASE_IMAGE, incumbent_only=strict)
+        check(application=True, strict=True)
+        for mutate in [
+            lambda a,r,e: a['api']['properties']['template']['containers'][0].update(image=IMAGE),
+            lambda a,r,e: a['worker']['properties']['template']['containers'][0].update(image=IMAGE),
+            lambda a,r,e: r[0]['properties'].update(trafficWeight=90),
+            lambda a,r,e: r.append({'properties':dict(r[0]['properties'],active=False,trafficWeight=0)}),
+        ]:
+            with self.assertRaises(ValueError): check(mutate, application=True, strict=True)
         check()
         check(application=True)
         for slot in ['booking-vehicle-access-token','booking-vehicle-channel-secret']:
@@ -321,17 +329,16 @@ class ReleaseTest(unittest.TestCase):
             calls.append(args)
             if args == ('account','show'): return {'id':release.SUBSCRIPTION}
             if 'list' in args: return []
-            if 'what-if' in args:
-                manifest = json.loads(Path(args[args.index('--template-file')+1]).read_text())
-                command = manifest['resources'][0]['properties']['template']['containers'][0]['command']
-                self.assertEqual(command, ['node','dist/src/tools/migrate.js','verify-applied'])
-                raise ValueError('checked preview')
+            if 'show' in args:
+                incumbent = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
+                incumbent['properties']['template']['containers'][0]['command'].append('verify-applied')
+                return incumbent
             raise AssertionError(args)
         with patch.object(release,'az',fake_az), patch.object(release,'verify_schema_job') as schema_job, patch.object(release,'verify_serving_writers') as writers:
-            with self.assertRaisesRegex(ValueError,'checked preview'):
+            with self.assertRaisesRegex(ValueError,'runtime configuration'):
                 release.deploy('migrate', IMAGE, SECRETS, serving, application_only=True)
             schema_job.assert_called_once_with(IMAGE, SECRETS, serving)
-            writers.assert_called_once_with(IMAGE, SECRETS, serving, release.APPLICATION_BASE_IMAGE, False)
+            writers.assert_called_once_with(IMAGE, SECRETS, serving, release.APPLICATION_BASE_IMAGE, False, incumbent_only=True)
         self.assertFalse(any('create' in args or 'start' in args for args in calls))
 
     def test_failed_candidate_requires_old_revision_serving_all_traffic(self):
@@ -382,7 +389,7 @@ class ReleaseTest(unittest.TestCase):
         with patch.dict(release.os.environ,{'GITHUB_RUN_ID':'123456','GITHUB_RUN_ATTEMPT':'2'}), patch.object(release,'az',fake), patch.object(release,'verify_serving_writers',return_value=True) as writers:
             with self.assertRaisesRegex(ValueError,'scoped preview observed'):
                 release.deploy('api', IMAGE, secrets, serving, application_only=True)
-            writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True)
+            writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True, incumbent_only=True)
 
     def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
         self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:768a20c4e849fb6025202592973048283a2e9781e70f637b834a125932decd03')
@@ -423,29 +430,48 @@ class ReleaseTest(unittest.TestCase):
             if 'what-if' in args:
                 return {'status':'Succeeded','changes':[{'resourceId':old['id'],'changeType':'Modify','before':old,'after':new}]}
             if 'create' in args: return {}
-            if 'start' in args: return {'name':'run'}
+            if 'start' in args:
+                if '--yaml' in args:
+                    override = json.loads(Path(args[-1]).read_text())
+                    wanted = copy.deepcopy(new['properties']['template'])
+                    wanted['containers'][0]['command'][-1] = 'maintenance-expand-035'
+                    self.assertEqual(override, wanted)
+                    return {'name':'expand'}
+                return {'name':'verify'}
             if 'execution' in args:
                 current = copy.deepcopy(new)
-                current['name'] = 'run'
+                current['name'] = args[-1]
                 current['properties']['status'] = 'Succeeded'
                 start = [x for x in calls if 'start' in x][-1]
-                if '--command' in start and not ignore_override:
-                    current['properties']['template']['containers'][0]['command'][-1] = start[-1]
+                if '--yaml' in start and not ignore_override:
+                    current['properties']['template']['containers'][0]['command'][-1] = 'maintenance-expand-035'
+                if fail_verify and args[-1] == 'verify':
+                    current['properties']['status'] = 'Failed'
                 return current
-            if 'show' in args: return new if any('create' in x for x in calls) else old
+            if 'show' in args: return new if installed or any('create' in x for x in calls) else old
             raise AssertionError(args)
-        with patch.object(release,'az',fake), patch.object(release,'verify_serving_writers'):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch.object(release,'az',fake), patch.object(release,'verify_serving_writers'), patch.dict(release.os.environ,{'GITHUB_WORKSPACE':directory}):
             def run(mode):
                 calls.clear()
                 release.deploy('migrate',IMAGE,SECRETS,serving,application_only=True,operation=mode)
                 return [x for x in calls if 'start' in x]
-            ignore_override = False
+            installed = fail_verify = ignore_override = False
             self.assertEqual(run('promote-preview'), [])
             self.assertFalse(any('create' in x for x in calls))
             expand, verify = run('expand-035')
-            self.assertEqual(expand[-4:], ('--command','node','dist/src/tools/migrate.js','maintenance-expand-035'))
-            self.assertNotIn('--command',verify)
+            self.assertIn('--yaml',expand)
+            self.assertNotIn('--yaml',verify)
+            installed = True
             self.assertEqual(run('application'),[verify])
+            self.assertFalse(any('create' in x for x in calls))
+            installed = False
+            fail_verify = True
+            with self.assertRaises(ValueError): run('expand-035')
+            for run_id, status in [('expand','Succeeded'), ('verify','Failed')]:
+                receipt = json.loads((Path(directory)/(run_id+'-receipt.json')).read_text())
+                self.assertEqual((receipt['execution'],receipt['status']), (run_id,status))
+            fail_verify = False
             ignore_override = True
             with self.assertRaises(ValueError): run('expand-035')
             with self.assertRaises(ValueError):

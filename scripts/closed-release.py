@@ -479,7 +479,8 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False, *
         command = ['containerapp'] + ([] if stage == 'api' else ['job'])
         actual = az(*command, 'show', '-g', GROUP, '-n', name)
         props = actual['properties']
-        current = check_template(stage, props['template'])
+        failed_retry = stage == 'api' and recover and props['latestRevisionName'] != props['latestReadyRevisionName']
+        current = image if failed_retry else check_template(stage, props['template'])
         verify(actual, render(stage, current, writer_bindings(current,image,secrets,base_image), serving)['resources'][0])
         if stage=="embedding" and current==base_image and os.environ.get("AI_BASE_BINDINGS") and props["configuration"].get("scheduleTriggerConfig"):
             raise ValueError("incumbent schedule must be suspended")
@@ -650,11 +651,20 @@ def run_migration(expected, expand=False):
     template = expected['properties']['template']
     container = template['containers'][0]
     command = container['command']
-    override = []
+    receipt = Path(os.environ['GITHUB_WORKSPACE']) / ('expand-receipt.json' if expand else 'verify-receipt.json')
+    start = ['containerapp','job','start','-g',GROUP,'-n',name]
     if expand:
+        # ACA replaces the execution template in full, including the database secretRef.
         command = ['node', 'dist/src/tools/migrate.js', 'maintenance-expand-035']
-        override = ['--container-name', container['name'], '--command', *command]
-    execution = az('containerapp','job','start','-g',GROUP,'-n',name,*override)['name']
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'execution.yaml'
+            path.write_text(json.dumps(dict(template, containers=[dict(container,command=command)])))
+            execution = az(*start,'--yaml',str(path))['name']
+    else:
+        execution = az(*start)['name']
+    def record(status):
+        receipt.write_text(json.dumps({'execution':execution, 'image':container['image'], 'command':command, 'status':status}))
+    record('Unconfirmed')
     for _ in range(72):
         result = az('containerapp','job','execution','show','-g',GROUP,'-n',name,'--job-execution-name',execution)
         status = result['properties']['status']
@@ -664,8 +674,10 @@ def run_migration(expected, expand=False):
             verify_writer_env(actual, template, 'migrate')
             if result['name'] != execution or actual['containers'][0]['image'] != container['image']:
                 raise ValueError('unexpected migration execution')
+            record(status)
             return execution
         if status in ['Failed', 'Stopped']:
+            record(status)
             raise ValueError('migration did not succeed')
         time.sleep(5)
     raise ValueError('migration timed out; reconcile execution before retry')
@@ -692,8 +704,9 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
         retry = os.environ.get('GITHUB_RUN_ATTEMPT', '')
         recover = application_only and stage in ('api','migrate') and retry.isdecimal() and int(retry) > 1
         check_writers = check_writers_after_cutover if application_only and stage == 'worker' else verify_serving_writers
-        if operation != 'application':
-            stranded = verify_serving_writers(image, secrets, serving, APPLICATION_BASE_IMAGE, incumbent_only=True)
+        if operation != 'application' or (application_only and stage in ('migrate','api') and not os.environ.get('AI_BASE_BINDINGS')):
+            stranded = verify_serving_writers(image, secrets, serving, APPLICATION_BASE_IMAGE,
+                                               recover and operation == 'application', incumbent_only=True)
         elif application_only and stage == 'migrate' and os.environ.get("AI_BASE_BINDINGS"):
             # Check every new reference before modifying the incumbent schedule.
             for target in ("api","worker","embedding"):
@@ -738,9 +751,14 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
         if {x['name']: x.get('value') for x in container['env']}.get('HARNESS_ENABLED') != 'false':
             raise ValueError('closed bootstrap cannot replace an admitted runtime')
     if stage == 'migrate':
-        executions = az(*command, 'execution', 'list', '-g', GROUP, '-n', name) if existing else []
+        executions = az(*command, 'execution', 'list', '-g', GROUP, '-n', name) if existing or application_only else []
         if any(x['properties']['status'] not in ['Succeeded', 'Failed', 'Stopped'] for x in executions):
             raise ValueError('migration execution still active')
+        if application_only and operation == 'application':
+            # The preceding expansion already installed the verifier. Never repair drift here.
+            verify(az(*command, 'show', '-g', GROUP, '-n', name), expected)
+            print(json.dumps({'image':image,'migrationExecution':run_migration(expected),'status':'Succeeded'}))
+            return
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / 'runtime.json'
         path.write_text(json.dumps(manifest))
@@ -748,6 +766,8 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
         check_preview(preview, stage)
         if application_only:
             current = check_image_preview(preview, image, stage, expected['properties']['template'].get('revisionSuffix'))
+            if stage != 'migrate' and not stranded and current != APPLICATION_BASE_IMAGE:
+                raise ValueError('expected unchanged incumbent before replacement')
             if operation == 'promote-preview':
                 print(json.dumps({'stage':stage, 'before':current, 'after':image,
                                   'rollback':image if stage == 'migrate' else APPLICATION_BASE_IMAGE,
