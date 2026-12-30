@@ -130,6 +130,44 @@ async function finish(f: Awaited<ReturnType<typeof fixture>>) {
   await f.interactions.processOne();
 }
 test(
+  "unseparated Chinese calls are explicit without promoting ordinary mentions",
+  { skip: !databaseEnabled },
+  async (t) => {
+    const modes: (string | undefined)[] = [];
+    const f = await fixture(t, async (...args) => {
+      modes.push(args[8]?.mode);
+      return answer(...args);
+    });
+    for (const text of [
+      "不是小哈幫我查一下",
+      "小哈你好像說過",
+      "小哈幫我查過了",
+      "小哈的回覆",
+      "「小哈你好」",
+    ]) {
+      await f.ask(text, actor, false);
+      await finish(f);
+    }
+    assert.deepEqual(modes, []);
+    for (const text of [
+      "小哈你好",
+      "小哈幫我查一下",
+      " 小哈您好！",
+      "小哈請幫我找一下聚會時間",
+      "小哈，早安",
+    ]) {
+      await f.ask(text, actor, false);
+      await finish(f);
+    }
+    await f.ask("小哈你好像說過", actor, false);
+    await finish(f);
+    await f.ask("小哈你好，@阿明 你呢？", actor, false, undefined, true);
+    await finish(f);
+    assert.deepEqual(modes, [...Array(5).fill("explicit"), "implicit"]);
+    assert.equal(f.sent.length, 6);
+  },
+);
+test(
   "same speaker second question without mention uses a delivered public answer",
   { skip: !databaseEnabled },
   async (t) => {
