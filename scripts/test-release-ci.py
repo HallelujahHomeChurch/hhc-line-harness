@@ -12,6 +12,25 @@ COMMIT, HEAD, PARENT, TESTED, TREE = (letter * 40 for letter in 'abcde')
 
 
 class ReleaseAdmission(TestCase):
+    def test_release_chain(self):
+        run = dict(self.run, path='.github/workflows/release-closed.yml',head_sha=COMMIT,
+                   head_branch='main', event='workflow_dispatch', run_attempt=1)
+        digest = 'a'*64
+        artifact = {'name':'closed-release-receipt-'+COMMIT+'-promote-preview-201-'+digest+'-1','expired':False}
+        def previous(operation='expand-035', previous='555'):
+            with patch.object(resolver,'api',side_effect=[run,{'total_count':1,'artifacts':[artifact]}]):
+                return resolver.previous_digest(REPO,COMMIT,201,operation,previous)
+        self.assertEqual(previous('promote-preview',''),'')
+        self.assertEqual(previous(),digest)
+        with self.assertRaises(ValueError): previous('application')
+        with self.assertRaises(ValueError): previous(previous='1/2')
+        artifact['name'] = 'closed-release-receipt-'+COMMIT+'-expand-035-201-'+digest+'-1'
+        self.assertEqual(previous('application'),digest)
+        for field, bad in [('conclusion','failure'),('head_sha',HEAD),('run_attempt',2),('event','pull_request'),('head_branch','other'),('path','ci.yml')]:
+            with patch.dict(run,{field:bad}), self.assertRaises(ValueError): previous('application')
+        artifact['expired'] = True
+        with self.assertRaises(ValueError): previous('application')
+
     def setUp(self):
         self.prs = [{'merged_at': 'now', 'merge_commit_sha': COMMIT, 'number': 60, 'head': {'sha': HEAD},
                      'base': {'ref': 'main', 'repo': {'full_name': REPO}}}]

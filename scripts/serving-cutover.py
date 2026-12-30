@@ -60,6 +60,8 @@ def dispatchers_retired(image):
         props = revision['properties']
         replicas = az('replica', 'list', '-g', GROUP, '-n', APP, '--revision', revision['name'])
         count = replica_count(revision, replicas)
+        if props['trafficWeight'] != (100 if revision['name'] == ready else 0):
+            return False
         if revision['name'] == ready:
             containers = props['template']['containers']
             if (len(containers) != 1 or containers[0]['image'] != image or

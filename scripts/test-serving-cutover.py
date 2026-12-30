@@ -102,12 +102,12 @@ class CutoverTest(unittest.TestCase):
 
     def test_draining_inactive_replica_blocks_receipt(self):
         image = 'candidate'
-        def check(old_replicas, new_replicas):
+        def check(old_replicas, new_replicas, weights=(0,100)):
             def az(*args):
                 if args[0] == 'show':
                     return {'properties':{'runningStatus':'Running','latestRevisionName':'new','latestReadyRevisionName':'new'}}
                 if args[0] == 'revision':
-                    return [{'name': name, 'properties': {'active': name=='new', 'replicas':len(new_replicas if name=='new' else old_replicas), 'healthState':'Healthy', 'template':{'containers':[{'image':image}]}}} for name in ['old','new']]
+                    return [{'name': name, 'properties': {'active': name=='new', 'trafficWeight':weights[name=='new'], 'replicas':len(new_replicas if name=='new' else old_replicas), 'healthState':'Healthy', 'template':{'containers':[{'image':image}]}}} for name in ['old','new']]
                 if args[0] == 'replica':
                     return new_replicas if args[-1] == 'new' else old_replicas
                 raise AssertionError(args)
@@ -115,6 +115,8 @@ class CutoverTest(unittest.TestCase):
                 return cutover.dispatchers_retired(image)
         self.assertFalse(check([{}], [{}]))
         self.assertFalse(check([], []))
+        self.assertFalse(check([], [{}], (0,99)))
+        self.assertFalse(check([], [{}], (1,100)))
         self.assertTrue(check([], [{}]))
 
 

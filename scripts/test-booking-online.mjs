@@ -34,6 +34,13 @@ assert.equal(
   }).trim(),
   "42ce341fd5d422db1ef7ee2d0ce02bb5ba0e1e86",
 );
+const live = resolve(process.argv[6]);
+assert.equal(
+  execFileSync("git", ["-C", live, "rev-parse", "HEAD"], {
+    encoding: "utf8",
+  }).trim(),
+  "02182e5faa2385971011cc2ad3b3f19047fce2e0",
+);
 const url = new URL(process.env.TEST_DATABASE_URL);
 assert.ok(
   ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) &&
@@ -212,6 +219,11 @@ try {
       "8",
       table,
     );
+  const incumbent = await endpoint(live);
+  const { migrate: verifyIncumbent } = await import(
+    resolve(live, "dist/src/persistence/migrate.js")
+  );
+  await verifyIncumbent(pool, resolve(live, "migrations"), "verify-applied");
   // Apply only the independently approved additive maintenance schema to the 034 baseline.
   await migrate(pool, undefined, "maintenance-expand-035");
   const afterMaintenance = (
@@ -219,6 +231,10 @@ try {
   ).rows;
   assert.equal(afterMaintenance.length, 35);
   assert.deepEqual(afterMaintenance.slice(0, 34), before);
+  await assert.rejects(
+    verifyIncumbent(pool, resolve(live, "migrations"), "verify-applied"),
+    /applied_schema_mismatch/,
+  );
   const deployedHelper = await endpoint(deployed);
   const servingFiles = await endpoint(current);
   await Promise.all([
@@ -226,7 +242,10 @@ try {
     deployedHelper("during-check"),
     servingFiles("serving-files"),
     next("after-check"),
+    incumbent("live-035"),
   ]);
+  await incumbent("after-check");
+  await next("live-035");
   await servingFiles("after-check");
   await deployedHelper("after-check"); // Candidate event replayed by the rollback image.
   assert.deepEqual(
@@ -240,7 +259,7 @@ try {
   for (const table of ["event_receipts", "sources", "jobs", "job_wakes"])
     assert.equal(
       (await pool.query("SELECT count(*) FROM " + table)).rows[0].count,
-      "11",
+      "12",
       table,
     );
   const { Store } = await import("../dist/src/persistence/store.js");
@@ -344,10 +363,10 @@ try {
   );
   // Both active writers must be able to drain either action during an application update.
   const { AuditDispatcher: ServingDispatcher } = await import(
-    resolve(current, "dist/src/audit/outbox.js")
+    resolve(live, "dist/src/audit/outbox.js")
   );
   const { Recovery: ServingRecovery } = await import(
-    resolve(current, "dist/src/domain/recovery.js")
+    resolve(live, "dist/src/domain/recovery.js")
   );
   const servingRecovery = new ServingRecovery(store, "a".repeat(64));
   const servingJournal = await servingRecovery.exportJournal();

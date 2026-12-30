@@ -66,3 +66,21 @@ with tempfile.TemporaryDirectory() as directory:
     assert receipt['sourceSha'] == 'a'*40 and receipt['testedCommit'] == 'b'*40
     assert receipt['ciRunId'] == '101' and receipt['ciArtifactId'] == '201'
     assert receipt['configDigest'] == env['IMAGE_CONFIG_ID']
+
+assert 'options: [promote-preview, expand-035, application]' in workflow
+assert 'PREVIOUS_RUN: ${{ inputs.previous_run }}' in workflow
+assert 'RELEASE_OPERATION: ${{ inputs.operation }}' in workflow
+assert workflow.count("inputs.operation != 'expand-035'") == 3
+assert "inputs.application_only && inputs.operation == 'application'" in workflow
+assert 'closed-release-receipt-${{ github.sha }}-${{ inputs.operation }}-${{ needs.verify.outputs.image_artifact_id }}-${{ needs.publish.outputs.digest }}-${{ github.run_attempt }}' in workflow
+assert 'git worktree add --detach "$live" 02182e5faa2385971011cc2ad3b3f19047fce2e0' in ci
+assert 'test-booking-online.mjs "$previous" "$serving" "$deployed" "$current" "$live"' in ci
+
+scope = workflow.split('      - name: Check dispatch scope before promotion\n')[1].split('      - name: Admit successful CI',1)[0]
+assert 'inputs.serving && inputs.application_only && inputs.file_writes_live && !inputs.booking_expand_034' in scope
+valid = dict(FLAGS='true', PILOT='a'*64, HELPER='b'*64, LIFF='1234-test')
+for override in [{}, {'FLAGS':'false'}, {'PILOT':''}, {'HELPER':'bad'}, {'LIFF':'wrong'}]:
+    result = subprocess.run(['bash','-e','-c',scope.split('run: |\n',1)[1]], env=valid | override)
+    assert (result.returncode == 0) == (not override)
+before_push, after_push = workflow.split('docker push "$image"')
+assert 'commits/main' in before_push and 'commits/main' in after_push

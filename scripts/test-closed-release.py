@@ -82,12 +82,12 @@ class ReleaseTest(unittest.TestCase):
         serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1','EMBEDDING_CLIENT_ID':'11111111-1111-4111-8111-111111111111'}
         # Last fully deployed helper, source e0efc00, Release Harness run 46952102180.
         old = 'alive.azurecr.io/hhc-line-harness@sha256:bdf67103b46aaa28dd8957d497881fc3fb25fba8ddcf44edb292ae868fe51b92'
-        def check(mutation=None, application=False, target=None, previous=None):
+        def check(mutation=None, application=False, target=None, previous=None, strict=False, after=False):
             old_image = release.APPLICATION_BASE_IMAGE if application else old
             apps = {s:release.render(s,old_image,secrets,previous or serving)['resources'][0] for s in ['api','worker','embedding']}
             api = apps['api']['properties']
             api.update({'latestRevisionName':'ready','latestReadyRevisionName':'ready','runningStatus':'Running'})
-            revisions = [{'name':'ready','properties':{'active':True,'replicas':1,'healthState':'Healthy','template':api['template']}}]
+            revisions = [{'name':'ready','properties':{'active':True,'trafficWeight':100,'replicas':1,'healthState':'Healthy','template':api['template']}}]
             executions = {s:[{'properties':{'status':'Running','template':apps[s]['properties']['template']}}] for s in ['worker','embedding']}
             if mutation: mutation(apps,revisions,executions)
             for index,rev in enumerate(revisions):
@@ -107,7 +107,23 @@ class ReleaseTest(unittest.TestCase):
                 if 'execution' in args: return executions[args[args.index('-n')+1].split('-')[-1]]
                 raise AssertionError('unexpected write')
             with patch.object(release,'az',fake):
-                release.verify_serving_writers(IMAGE,secrets,target or serving, release.APPLICATION_BASE_IMAGE if application else release.BOOKING_BASE_IMAGE)
+                release.verify_serving_writers(IMAGE,secrets,target or serving, release.APPLICATION_BASE_IMAGE if application else release.BOOKING_BASE_IMAGE, incumbent_only=strict, candidate_api=after)
+        check(application=True, strict=True)
+        with self.assertRaises(ValueError): check(application=True, after=True)
+        def cutover(a,r,e):
+            a['api']['properties']['template']['containers'][0]['image'] = IMAGE
+        check(cutover, application=True, after=True)
+        def partial(a,r,e):
+            cutover(a,r,e)
+            r[0]['properties']['trafficWeight'] = 95
+        with self.assertRaises(ValueError): check(partial, application=True, after=True)
+        for mutate in [
+            lambda a,r,e: a['api']['properties']['template']['containers'][0].update(image=IMAGE),
+            lambda a,r,e: a['worker']['properties']['template']['containers'][0].update(image=IMAGE),
+            lambda a,r,e: r[0]['properties'].update(trafficWeight=90),
+            lambda a,r,e: r.append({'properties':dict(r[0]['properties'],active=False,trafficWeight=0)}),
+        ]:
+            with self.assertRaises(ValueError): check(mutate, application=True, strict=True)
         check()
         check(application=True)
         for slot in ['booking-vehicle-access-token','booking-vehicle-channel-secret']:
@@ -321,17 +337,16 @@ class ReleaseTest(unittest.TestCase):
             calls.append(args)
             if args == ('account','show'): return {'id':release.SUBSCRIPTION}
             if 'list' in args: return []
-            if 'what-if' in args:
-                manifest = json.loads(Path(args[args.index('--template-file')+1]).read_text())
-                command = manifest['resources'][0]['properties']['template']['containers'][0]['command']
-                self.assertEqual(command, ['node','dist/src/tools/migrate.js','verify-applied'])
-                raise ValueError('checked preview')
+            if 'show' in args:
+                incumbent = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
+                incumbent['properties']['template']['containers'][0]['command'].append('verify-applied')
+                return incumbent
             raise AssertionError(args)
         with patch.object(release,'az',fake_az), patch.object(release,'verify_schema_job') as schema_job, patch.object(release,'verify_serving_writers') as writers:
-            with self.assertRaisesRegex(ValueError,'checked preview'):
+            with self.assertRaisesRegex(ValueError,'runtime configuration'):
                 release.deploy('migrate', IMAGE, SECRETS, serving, application_only=True)
             schema_job.assert_called_once_with(IMAGE, SECRETS, serving)
-            writers.assert_called_once_with(IMAGE, SECRETS, serving, release.APPLICATION_BASE_IMAGE, False)
+            writers.assert_called_once_with(IMAGE, SECRETS, serving, release.APPLICATION_BASE_IMAGE, False, incumbent_only=True)
         self.assertFalse(any('create' in args or 'start' in args for args in calls))
 
     def test_failed_candidate_requires_old_revision_serving_all_traffic(self):
@@ -344,7 +359,7 @@ class ReleaseTest(unittest.TestCase):
         actual = resource(IMAGE)
         actual['properties'].update(latestReadyRevisionName='ready',latestRevisionName='failed')
         def revision(name,image,traffic):
-            return {'name':name,'properties':{'trafficWeight':traffic,'active':True,'healthState':'Healthy' if traffic else 'Unhealthy','replicas':1,
+            return {'name':name,'properties':{'trafficWeight':traffic,'active':bool(traffic),'healthState':'Healthy' if traffic else 'Unhealthy','replicas':int(bool(traffic)),
                 'provisioningState':'Provisioned' if traffic else 'Failed','template':resource(image)['properties']['template']}}
         revisions = [revision('ready',release.APPLICATION_BASE_IMAGE,100),revision('failed',IMAGE,0)]
         release.verify_failed_candidate(actual, revisions, IMAGE, secrets, serving)
@@ -353,12 +368,14 @@ class ReleaseTest(unittest.TestCase):
             lambda r: r[0]['properties'].update(healthState='Unhealthy'),
             lambda r: r[1]['properties'].update(provisioningState='Provisioning'),
             lambda r: r[1]['properties'].update(trafficWeight=1),
+            lambda r: r[1]['properties'].update(active=True),
+            lambda r: r[1]['properties'].update(replicas=1),
             lambda r: r[1]['properties']['template']['containers'][0].update(image=release.APPLICATION_BASE_IMAGE),
             lambda r: r[0]['properties']['template']['containers'][0]['env'].pop(),
             lambda r: r[0]['properties']['template']['containers'][0].update(command=['extra']),
             lambda r: r[1]['properties']['template']['containers'][0].update(args=['extra']),
             lambda r: r[0]['properties']['template'].update(initContainers=[{'name':'extra'}]),
-            lambda r: r.append(revision('unexpected',IMAGE,0)),
+            lambda r: r.append(dict(name='unexpected',properties=dict(trafficWeight=0,active=True,replicas=1))),
             lambda r: r.pop(0)
         ]:
             wrong=copy.deepcopy(revisions)
@@ -382,10 +399,10 @@ class ReleaseTest(unittest.TestCase):
         with patch.dict(release.os.environ,{'GITHUB_RUN_ID':'123456','GITHUB_RUN_ATTEMPT':'2'}), patch.object(release,'az',fake), patch.object(release,'verify_serving_writers',return_value=True) as writers:
             with self.assertRaisesRegex(ValueError,'scoped preview observed'):
                 release.deploy('api', IMAGE, secrets, serving, application_only=True)
-            writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True)
+            writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True, incumbent_only=True)
 
     def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
-        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:b79f26c4cc114f8342105d6fdd8f9216f62a920e148450307ba3beca46a4aca2')
+        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:768a20c4e849fb6025202592973048283a2e9781e70f637b834a125932decd03')
         expected = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
         expected['id'] = release.resource_id('migrate')
         expected['properties']['template']['containers'][0]['command'].append('verify-applied')
@@ -406,6 +423,74 @@ class ReleaseTest(unittest.TestCase):
         with patch.object(release, 'az', side_effect=ValueError('missing')), self.assertRaisesRegex(ValueError,'missing'):
             release.verify_schema_job(IMAGE, SECRETS, None)
 
+    def test_035_preview_and_execution(self):
+        import copy
+        serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1'}
+        def job(image):
+            resource = release.render('migrate', image, SECRETS, serving)['resources'][0]
+            resource['id'] = release.resource_id('migrate')
+            resource['properties']['template']['containers'][0]['command'].append('verify-applied')
+            return resource
+        old, new = job(release.APPLICATION_BASE_IMAGE), job(IMAGE)
+        calls = []
+        def fake(*args):
+            calls.append(args)
+            if args == ('account','show'): return {'id':release.SUBSCRIPTION}
+            if 'list' in args: return []
+            if 'what-if' in args:
+                return {'status':'Succeeded','changes':[{'resourceId':old['id'],'changeType':'Modify','before':old,'after':new}]}
+            if 'create' in args: return {}
+            if 'start' in args:
+                if '--yaml' in args:
+                    override = json.loads(Path(args[-1]).read_text())
+                    wanted = copy.deepcopy(new['properties']['template'])
+                    wanted['containers'][0]['command'][-1] = 'maintenance-expand-035'
+                    self.assertEqual(override, wanted)
+                    return {'name':'expand'}
+                return {'name':'verify'}
+            if 'execution' in args:
+                current = copy.deepcopy(new)
+                current['name'] = args[-1]
+                current['properties']['status'] = 'Succeeded'
+                start = [x for x in calls if 'start' in x][-1]
+                if '--yaml' in start and not ignore_override:
+                    current['properties']['template']['containers'][0]['command'][-1] = 'maintenance-expand-035'
+                if fail_verify and args[-1] == 'verify':
+                    current['properties']['status'] = 'Failed'
+                return current
+            if 'show' in args: return new if installed or any('create' in x for x in calls) else old
+            raise AssertionError(args)
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, patch.object(release,'az',fake), patch.object(release,'verify_serving_writers'), patch.dict(release.os.environ,{'GITHUB_WORKSPACE':directory}):
+            def run(mode):
+                calls.clear()
+                release.deploy('migrate',IMAGE,SECRETS,serving,application_only=True,operation=mode)
+                return [x for x in calls if 'start' in x]
+            installed = fail_verify = ignore_override = False
+            self.assertEqual(run('promote-preview'), [])
+            self.assertFalse(any('create' in x for x in calls))
+            expand, verify = run('expand-035')
+            self.assertIn('--yaml',expand)
+            self.assertNotIn('--yaml',verify)
+            installed = True
+            self.assertEqual(run('application'),[verify])
+            self.assertFalse(any('create' in x for x in calls))
+            installed = False
+            fail_verify = True
+            with self.assertRaises(ValueError): run('expand-035')
+            for run_id, status in [('expand','Succeeded'), ('verify','Failed')]:
+                receipt = json.loads((Path(directory)/(run_id+'-receipt.json')).read_text())
+                self.assertEqual((receipt['execution'],receipt['status']), (run_id,status))
+            fail_verify = False
+            ignore_override = True
+            with self.assertRaises(ValueError): run('expand-035')
+            with patch.object(release,'az',side_effect=OSError('lost response')), self.assertRaises(OSError):
+                release.run_migration(new, expand=True)
+            unknown = json.loads((Path(directory)/'expand-receipt.json').read_text())
+            self.assertEqual((unknown['execution'],unknown['status']), (None,'Unconfirmed'))
+            with self.assertRaises(ValueError):
+                release.deploy('api',IMAGE,SECRETS,serving,application_only=True,operation='expand-035')
+
     def test_schema_preview_is_image_and_command_only(self):
         def resource(image, mode):
             r=release.render('migrate', image, SECRETS)['resources'][0]
@@ -414,7 +499,7 @@ class ReleaseTest(unittest.TestCase):
         old = resource(release.APPLICATION_BASE_IMAGE, 'verify-applied')
         new = resource(IMAGE, 'verify-applied')
         def check(kind, before, after):
-            release.check_schema_preview({'changes':[{'resourceId':release.resource_id('migrate'),'changeType':kind,'before':before,'after':after}]}, IMAGE)
+            release.check_image_preview({'changes':[{'resourceId':release.resource_id('migrate'),'changeType':kind,'before':before,'after':after}]}, IMAGE, 'migrate')
         check('Modify', old, new)
         with self.assertRaises(ValueError):
             check('Modify', resource(release.APPLICATION_BASE_IMAGE, 'booking-expand-034'), new)
@@ -532,7 +617,7 @@ class ReleaseTest(unittest.TestCase):
                 env = candidate["properties"]["template"]["containers"][0]["env"]
                 self.assertEqual({e.get("secretRef") for e in env} & set(old|new),set(new))
                 candidate["properties"].update(latestRevisionName="failed",latestReadyRevisionName="ready")
-                revisions = [dict(name=name,properties=dict(trafficWeight=weight,active=True,replicas=1,healthState="Healthy",provisioningState="Failed" if not weight else "Provisioned",template=app(img,pair)["properties"]["template"])) for name,weight,img,pair in [("ready",100,base,old),("failed",0,IMAGE,new)]]
+                revisions = [dict(name=name,properties=dict(trafficWeight=weight,active=bool(weight),replicas=int(bool(weight)),healthState="Healthy",provisioningState="Failed" if not weight else "Provisioned",template=app(img,pair)["properties"]["template"])) for name,weight,img,pair in [("ready",100,base,old),("failed",0,IMAGE,new)]]
                 release.verify_failed_candidate(candidate,revisions,IMAGE,common|new,settings)
                 with patch.dict(release.os.environ, AI_BASE_BINDINGS=json.dumps({"image":base,"slots":new,"retained":old})):
                     previous = release.writer_bindings(base,IMAGE,common|old,base)
