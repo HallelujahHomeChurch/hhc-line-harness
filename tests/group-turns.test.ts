@@ -143,6 +143,7 @@ test(
       "小哈你好像說過",
       "小哈幫我查過了",
       "小哈幫我查一下就找到了，大家不用找了",
+      "小哈幫我查一下，就找到了，大家不用找了",
       "小哈幫我查一下就回覆了",
       "小哈幫我找一下都不肯",
       "小哈的回覆",
@@ -164,7 +165,7 @@ test(
     }
     await f.ask("小哈你好像說過", actor, false);
     await finish(f);
-    await f.ask("小哈你好，@阿明 你呢？", actor, false, undefined, true);
+    await f.ask("小哈請幫我查一下，@阿明 你呢？", actor, false, undefined, true);
     await finish(f);
     assert.deepEqual(modes, [...Array(5).fill("explicit"), "implicit"]);
     assert.equal(f.sent.length, 6);
