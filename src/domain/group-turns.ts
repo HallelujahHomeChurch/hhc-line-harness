@@ -153,7 +153,7 @@ const alias = (id: string) =>
 const directCall = (text: string, mentionsOthers = false) =>
   /^小哈(?:[，,:：！!？?\s]|$)/u.test(text) ||
   (!mentionsOthers &&
-    /^小哈(?:[你您]好(?:[，,。！!？?\s]|$)|(?:請)?幫我(?:查|找)一下)/u.test(
+    /^小哈(?:[你您]好(?:[，,。！!？?\s]|$)|(?:請)?幫我(?:查|找)一下(?!(?:就|便)(?:查|找|知道|有|看)))/u.test(
       text,
     ));
 const endTurn = (text: string) =>
