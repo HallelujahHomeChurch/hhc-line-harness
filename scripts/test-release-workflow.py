@@ -73,8 +73,9 @@ assert 'RELEASE_OPERATION: ${{ inputs.operation }}' in workflow
 assert workflow.count("inputs.operation != 'expand-035'") == 3
 assert "inputs.application_only && inputs.operation == 'application'" in workflow
 assert 'closed-release-receipt-${{ github.sha }}-${{ inputs.operation }}-${{ needs.verify.outputs.image_artifact_id }}-${{ needs.publish.outputs.digest }}-${{ github.run_attempt }}' in workflow
-assert 'git worktree add --detach "$live" 02182e5faa2385971011cc2ad3b3f19047fce2e0' in ci
-assert 'test-booking-online.mjs "$previous" "$serving" "$deployed" "$current" "$live"' in ci
+assert 'git worktree add --detach "$pre035" 02182e5faa2385971011cc2ad3b3f19047fce2e0' in ci
+assert 'git worktree add --detach "$live" c148e676583676d8ea73082ed673ff047956a272' in ci
+assert 'test-booking-online.mjs "$previous" "$serving" "$deployed" "$current" "$pre035" "$live"' in ci
 
 scope = workflow.split('      - name: Check dispatch scope before promotion\n')[1].split('      - name: Admit successful CI',1)[0]
 assert 'inputs.serving && inputs.application_only && inputs.file_writes_live && !inputs.booking_expand_034' in scope

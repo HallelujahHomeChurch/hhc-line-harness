@@ -402,7 +402,7 @@ class ReleaseTest(unittest.TestCase):
             writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True, incumbent_only=True)
 
     def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
-        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:768a20c4e849fb6025202592973048283a2e9781e70f637b834a125932decd03')
+        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:7b177c251ea0415154c1adac82b8e6d2cfed1d9a1cd6eb275fc126f8f4b36353')
         expected = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
         expected['id'] = release.resource_id('migrate')
         expected['properties']['template']['containers'][0]['command'].append('verify-applied')
@@ -501,6 +501,8 @@ class ReleaseTest(unittest.TestCase):
         def check(kind, before, after):
             release.check_image_preview({'changes':[{'resourceId':release.resource_id('migrate'),'changeType':kind,'before':before,'after':after}]}, IMAGE, 'migrate')
         check('Modify', old, new)
+        with self.assertRaisesRegex(ValueError, 'unexpected image baseline'):
+            check('Modify', resource('alive.azurecr.io/hhc-line-harness@sha256:768a20c4e849fb6025202592973048283a2e9781e70f637b834a125932decd03', 'verify-applied'), new)
         with self.assertRaises(ValueError):
             check('Modify', resource(release.APPLICATION_BASE_IMAGE, 'booking-expand-034'), new)
         with self.assertRaises(ValueError):
@@ -572,6 +574,9 @@ class ReleaseTest(unittest.TestCase):
         settings["EMBEDDING_CLIENT_ID"] = "11111111-1111-4111-8111-111111111111"
         previous = {"image":"alive.azurecr.io/hhc-line-harness@sha256:aacea30941d4195589c21dc07fafebe7181a87223edc3d43a84bd7105e37f332","slots":direct}
         with patch.dict(release.os.environ, RETAINED_AI_CATALOG=json.dumps(previous)):
+            worker = {k: "https://alive-vault.vault.azure.net/secrets/hhc-line-harness-"+k+"/"+"b"*32
+                      for k in ["worker-database-url", "download-token"]}
+            self.assert_rollback_receipts(common|private|worker, settings)
             for digest in (base, IMAGE):
                 app = release.render("api",digest,common|private,settings)["resources"][0]
                 cfg = app["properties"]["configuration"]
@@ -743,6 +748,23 @@ class ReleaseTest(unittest.TestCase):
             with patch.object(release, 'az', fake_az): release.deploy(stage, IMAGE, secrets, settings)
             self.assertTrue(any(c[:3] == ('deployment','group','create') for c in calls))
             self.assertEqual(calls[-1][:3], ('containerapp','job','show'))
+
+    def assert_rollback_receipts(self, secrets, settings):
+        for stage in ('api', 'worker', 'embedding'):
+            def fake(*args):
+                if args == ('account','show'): return {'id':release.SUBSCRIPTION}
+                if 'list' in args: return []
+                self.assertEqual(args[:3], ('deployment','group','what-if'))
+                def resource(image):
+                    return release.render(stage, image, secrets, settings)['resources'][0]
+                return {'status':'Succeeded','changes':[{'resourceId':release.resource_id(stage),
+                    'changeType':'Modify', 'before':resource(release.APPLICATION_BASE_IMAGE), 'after':resource(IMAGE)}]}
+            with patch.object(release,'az', fake), patch.object(release,'verify_serving_writers',return_value=False), patch('builtins.print') as output:
+                release.deploy(stage, IMAGE, secrets, settings, application_only=True, operation='promote-preview')
+                receipt = json.loads(output.call_args.args[0])
+                self.assertEqual(receipt['before'], release.APPLICATION_BASE_IMAGE)
+                self.assertEqual(receipt['rollback'], release.APPLICATION_BASE_IMAGE)
+                self.assertFalse(receipt['deployed'])
 
     def test_api_what_if_matches_incumbent_except_image(self):
         import copy

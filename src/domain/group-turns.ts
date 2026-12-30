@@ -150,8 +150,11 @@ export interface GroupContext {
 }
 const alias = (id: string) =>
   "member_" + createHash("sha256").update(id).digest("hex").slice(0, 10);
-const directCall = (text: string) =>
-  /^小哈(?:[，,:：！!？?\s]|$)/u.test(text.trim());
+const directCall = (text: string, mentionsOthers = false) =>
+  /^小哈(?:[，,:：！!？?\s]|$)/u.test(text) ||
+  (!mentionsOthers &&
+    (/^小哈(?:[你您]好|幫我(?:查|找)一下)[，,。！!？?\s]*$/u.test(text) ||
+      /^小哈請幫我(?:查|找)一下/u.test(text)));
 const endTurn = (text: string) =>
   /^(?:謝謝(?:你)?|感謝|不用了|先這樣|結束|thanks?|thank you)[。！!\s]*$/iu.test(
     text.trim(),
@@ -235,7 +238,7 @@ export class GroupTurns {
       return;
     const m = event.message,
       text = m.text ?? "",
-      explicit = m.mentionsBot || directCall(text);
+      explicit = m.mentionsBot || directCall(text.trim(), m.mentionsOthers);
     if (!explicit && closesConversation(m)) {
       await this.close(c, group.id, event.actorId, event.publishedAt, event.id);
       return;
