@@ -197,11 +197,12 @@ def render(stage, image, secrets, serving=None):
         config.update({'activeRevisionsMode': 'Single', 'maxInactiveRevisions': 2,
                        'ingress': {'external': False, 'allowInsecure': False, 'targetPort': 3000,
                                    'transport': 'http', 'traffic': [{'latestRevision': True, 'weight': 100}]}})
-        template['scale'] = {'minReplicas': 1, 'maxReplicas': 1}
+        # Match ACA's stored scale defaults and probe order for the exact image-only What-If.
+        template['scale'] = {'minReplicas': 1, 'maxReplicas': 1, 'cooldownPeriod': 300, 'pollingInterval': 30}
         container['probes'] = [
             {'type': kind, 'httpGet': {'path': path, 'port': 3000, 'scheme': 'HTTP'},
              'periodSeconds': period, 'timeoutSeconds': 3, 'failureThreshold': count}
-            for kind, path, period, count in [('Startup', '/healthz', 5, 30), ('Readiness', '/readyz', 10, 3), ('Liveness', '/healthz', 30, 3)]]
+            for kind, path, period, count in [('Liveness', '/healthz', 30, 3), ('Readiness', '/readyz', 10, 3), ('Startup', '/healthz', 5, 30)]]
     else:
         properties['environmentId'] = ENVIRONMENT
         config.update({'triggerType': 'Manual', 'replicaTimeout': 300, 'replicaRetryLimit': 0,

@@ -744,6 +744,29 @@ class ReleaseTest(unittest.TestCase):
             self.assertTrue(any(c[:3] == ('deployment','group','create') for c in calls))
             self.assertEqual(calls[-1][:3], ('containerapp','job','show'))
 
+    def test_api_what_if_matches_incumbent_except_image(self):
+        import copy
+        before = release.render('api', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
+        template = before['properties']['template']
+        template['scale'].update(cooldownPeriod=300, pollingInterval=30)
+        template['containers'][0]['probes'].sort(key=lambda probe: probe['type'])
+        after = release.render('api', IMAGE, SECRETS)['resources'][0]
+        def check(candidate):
+            change = {'resourceId':release.resource_id('api'), 'changeType':'Modify',
+                      'before':before, 'after':candidate}
+            return release.check_image_preview({'changes':[change]}, IMAGE, 'api')
+        self.assertEqual(check(after), release.APPLICATION_BASE_IMAGE)
+        for mutate in [
+            lambda t: t['scale'].pop('cooldownPeriod'),
+            lambda t: t['scale'].update(pollingInterval=31),
+            lambda t: t['containers'][0]['probes'].reverse(),
+            lambda t: t['containers'][0]['probes'][0].update(periodSeconds=31),
+        ]:
+            changed = copy.deepcopy(after)
+            mutate(changed['properties']['template'])
+            with self.assertRaisesRegex(ValueError, 'preview exceeds'):
+                check(changed)
+
     def test_api_provider_normalization_preserves_all_probe_and_ingress_checks(self):
         expected = release.render('api', IMAGE, SECRETS)['resources'][0]
         actual = json.loads(json.dumps(expected))
@@ -869,7 +892,7 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(job['name'], 'hhc-line-harness-migrate')
         self.assertFalse(api['properties']['configuration']['ingress']['external'])
         self.assertFalse(api['properties']['configuration']['ingress']['allowInsecure'])
-        self.assertEqual(api['properties']['template']['scale'], {'minReplicas': 1, 'maxReplicas': 1})
+        self.assertEqual(api['properties']['template']['scale'], {'minReplicas': 1, 'maxReplicas': 1, 'cooldownPeriod': 300, 'pollingInterval': 30})
         for resource in [api, job]:
             container = resource['properties']['template']['containers'][0]
             self.assertEqual(container['image'], IMAGE)
