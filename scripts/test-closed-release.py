@@ -385,7 +385,7 @@ class ReleaseTest(unittest.TestCase):
             writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True)
 
     def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
-        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:b79f26c4cc114f8342105d6fdd8f9216f62a920e148450307ba3beca46a4aca2')
+        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:768a20c4e849fb6025202592973048283a2e9781e70f637b834a125932decd03')
         expected = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
         expected['id'] = release.resource_id('migrate')
         expected['properties']['template']['containers'][0]['command'].append('verify-applied')
@@ -406,6 +406,51 @@ class ReleaseTest(unittest.TestCase):
         with patch.object(release, 'az', side_effect=ValueError('missing')), self.assertRaisesRegex(ValueError,'missing'):
             release.verify_schema_job(IMAGE, SECRETS, None)
 
+    def test_035_preview_and_execution(self):
+        import copy
+        serving = {'LINE_CHANNEL_ID':'U'+'a'*32,'LINE_BOT_ID':'U'+'a'*32,'LINE_LOGIN_CHANNEL_ID':'123456','HARNESS_RUNTIME_GENERATION':'1'}
+        def job(image):
+            resource = release.render('migrate', image, SECRETS, serving)['resources'][0]
+            resource['id'] = release.resource_id('migrate')
+            resource['properties']['template']['containers'][0]['command'].append('verify-applied')
+            return resource
+        old, new = job(release.APPLICATION_BASE_IMAGE), job(IMAGE)
+        calls = []
+        def fake(*args):
+            calls.append(args)
+            if args == ('account','show'): return {'id':release.SUBSCRIPTION}
+            if 'list' in args: return []
+            if 'what-if' in args:
+                return {'status':'Succeeded','changes':[{'resourceId':old['id'],'changeType':'Modify','before':old,'after':new}]}
+            if 'create' in args: return {}
+            if 'start' in args: return {'name':'run'}
+            if 'execution' in args:
+                current = copy.deepcopy(new)
+                current['name'] = 'run'
+                current['properties']['status'] = 'Succeeded'
+                start = [x for x in calls if 'start' in x][-1]
+                if '--command' in start and not ignore_override:
+                    current['properties']['template']['containers'][0]['command'][-1] = start[-1]
+                return current
+            if 'show' in args: return new if any('create' in x for x in calls) else old
+            raise AssertionError(args)
+        with patch.object(release,'az',fake), patch.object(release,'verify_serving_writers'):
+            def run(mode):
+                calls.clear()
+                release.deploy('migrate',IMAGE,SECRETS,serving,application_only=True,operation=mode)
+                return [x for x in calls if 'start' in x]
+            ignore_override = False
+            self.assertEqual(run('promote-preview'), [])
+            self.assertFalse(any('create' in x for x in calls))
+            expand, verify = run('expand-035')
+            self.assertEqual(expand[-4:], ('--command','node','dist/src/tools/migrate.js','maintenance-expand-035'))
+            self.assertNotIn('--command',verify)
+            self.assertEqual(run('application'),[verify])
+            ignore_override = True
+            with self.assertRaises(ValueError): run('expand-035')
+            with self.assertRaises(ValueError):
+                release.deploy('api',IMAGE,SECRETS,serving,application_only=True,operation='expand-035')
+
     def test_schema_preview_is_image_and_command_only(self):
         def resource(image, mode):
             r=release.render('migrate', image, SECRETS)['resources'][0]
@@ -414,7 +459,7 @@ class ReleaseTest(unittest.TestCase):
         old = resource(release.APPLICATION_BASE_IMAGE, 'verify-applied')
         new = resource(IMAGE, 'verify-applied')
         def check(kind, before, after):
-            release.check_schema_preview({'changes':[{'resourceId':release.resource_id('migrate'),'changeType':kind,'before':before,'after':after}]}, IMAGE)
+            release.check_image_preview({'changes':[{'resourceId':release.resource_id('migrate'),'changeType':kind,'before':before,'after':after}]}, IMAGE, 'migrate')
         check('Modify', old, new)
         with self.assertRaises(ValueError):
             check('Modify', resource(release.APPLICATION_BASE_IMAGE, 'booking-expand-034'), new)

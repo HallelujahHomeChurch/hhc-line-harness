@@ -2,6 +2,16 @@ name: Release Harness
 on:
   workflow_dispatch:
     inputs:
+      operation:
+        description: Promote to ACR and preview only, expand 035 only, or deploy the verified application.
+        type: choice
+        required: true
+        default: promote-preview
+        options: [promote-preview, expand-035, application]
+      previous_run:
+        description: Successful preview run ID for expansion, or successful expansion run ID for application.
+        type: string
+        default: ''
       serving:
         description: Configure the API and its isolated queue worker; database admission and webhook remain separate.
         type: boolean
@@ -48,6 +58,7 @@ jobs:
       actions: read
       pull-requests: read
     outputs:
+      previous_digest: ${{ steps.ci.outputs.previous_digest }}
       run_id: ${{ steps.ci.outputs.run_id }}
       tested_commit: ${{ steps.ci.outputs.tested_commit }}
       tested_ref: ${{ steps.ci.outputs.tested_ref }}
@@ -61,6 +72,8 @@ jobs:
         id: ci
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_OPERATION: ${{ inputs.operation }}
+          PREVIOUS_RUN: ${{ inputs.previous_run }}
         run: python3 scripts/resolve-release-ci.py
   publish:
     needs: verify
@@ -75,6 +88,7 @@ jobs:
     outputs:
       image: ${{ steps.publish.outputs.image }}
       config_id: ${{ steps.publish.outputs.config_id }}
+      digest: ${{ steps.publish.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -105,14 +119,21 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       - id: publish
         env:
+          PREVIOUS_DIGEST: ${{ needs.verify.outputs.previous_digest }}
+          OPERATION: ${{ inputs.operation }}
           TESTED_COMMIT: ${{ needs.verify.outputs.tested_commit }}
         shell: bash
         run: |
           set -euo pipefail
           image="alive.azurecr.io/hhc-line-harness:main-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           az acr login --name alive --only-show-errors
-          docker tag "line-harness:$TESTED_COMMIT" "$image"
-          docker push "$image"
+          if [[ "$OPERATION" == promote-preview ]]; then
+            docker tag "line-harness:$TESTED_COMMIT" "$image"
+            docker push "$image"
+          else
+            [[ "$PREVIOUS_DIGEST" =~ ^[a-f0-9]{64}$ ]]
+            image="alive.azurecr.io/hhc-line-harness@sha256:$PREVIOUS_DIGEST"
+          fi
           docker pull "$image"
           python3 - "$image" <<'PY'
           import importlib.util, json, os, subprocess, sys
@@ -125,8 +146,11 @@ jobs:
           refs = json.loads(subprocess.check_output(['docker','image','inspect',sys.argv[1]]))[0]['RepoDigests']
           refs = [ref for ref in refs if ref.startswith('alive.azurecr.io/hhc-line-harness@sha256:')]
           assert len(refs) == 1
+          if os.environ['OPERATION'] != 'promote-preview':
+              assert refs[0] == sys.argv[1]
           module.verify_registry_config(refs[0], expected['config_id'])
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write('digest='+refs[0].split('@sha256:')[1]+'\n')
               out.write('image='+refs[0]+'\nconfig_id='+expected['config_id']+'\n')
           PY
   deploy:
@@ -139,6 +163,7 @@ jobs:
       contents: read
       id-token: write
     env:
+      RELEASE_OPERATION: ${{ inputs.operation }}
       IMAGE: ${{ needs.publish.outputs.image }}
       SERVING: ${{ inputs.serving }}
       FILE_WRITES_LIVE: ${{ inputs.file_writes_live }}
@@ -182,30 +207,31 @@ jobs:
           LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}
         run: python3 scripts/closed-release.py migrate "$IMAGE" | tee migration-receipt.json
       - name: Deploy and verify private API
+        if: inputs.operation != 'expand-035'
         shell: bash
         env:
           LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}
         run: python3 scripts/closed-release.py api "$IMAGE" | tee api-receipt.json
       - name: Deploy and verify isolated queue worker
-        if: inputs.serving
+        if: inputs.serving && inputs.operation != 'expand-035'
         shell: bash
         env:
           LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}
         run: python3 scripts/closed-release.py worker "$IMAGE" | tee worker-receipt.json
       - name: Deploy and verify bounded embedding worker
-        if: inputs.serving
+        if: inputs.serving && inputs.operation != 'expand-035'
         shell: bash
         env:
           LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}
         run: python3 scripts/closed-release.py embedding "$IMAGE" | tee embedding-receipt.json
       - name: Verify the old API audit dispatcher has retired
-        if: inputs.application_only
+        if: inputs.application_only && inputs.operation == 'application'
         shell: bash
         run: python3 scripts/serving-cutover.py dispatchers-retired "$IMAGE" | tee dispatcher-receipt.json
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
-          name: closed-release-receipt-${{ github.sha }}-${{ github.run_attempt }}
+          name: closed-release-receipt-${{ github.sha }}-${{ inputs.operation }}-${{ needs.verify.outputs.image_artifact_id }}-${{ needs.publish.outputs.digest }}-${{ github.run_attempt }}
           path: '*-receipt.json'
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 30

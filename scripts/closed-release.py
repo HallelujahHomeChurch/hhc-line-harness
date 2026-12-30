@@ -326,8 +326,8 @@ PRE_TRANSFER_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:f7d6418d257d327a0
 PRE_VEHICLE_LIFF_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:0b9f081fa48a08a8c64ff40718a386b7add2da2da61d853f858655ede2b51c09'
 # Source 42ce341fd5d422db1ef7ee2d0ce02bb5ba0e1e86, attested by release 50246825429 attempt 1.
 DIRECT_AI_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:aacea30941d4195589c21dc07fafebe7181a87223edc3d43a84bd7105e37f332'
-# Source d954238c8bd766c32c047162b6a35f66f14ab06b, Release Harness 52027766357.
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:b79f26c4cc114f8342105d6fdd8f9216f62a920e148450307ba3beca46a4aca2'
+# Source 02182e5faa2385971011cc2ad3b3f19047fce2e0, Release Harness 52500268046.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:768a20c4e849fb6025202592973048283a2e9781e70f637b834a125932decd03'
 
 # The deployed API already serves the scoped pilot. Both prior and candidate
 # writers must match the exact same reviewed identities and group policy.
@@ -456,14 +456,14 @@ def verify_failed_candidate(actual, revisions, image, secrets, serving):
         raise ValueError('incomplete failed candidate evidence')
 
 
-def verify_serving_writers(image, secrets, serving, base_image, recover=False, *, pause=False):
+def verify_serving_writers(image, secrets, serving, base_image, recover=False, *, pause=False, incumbent_only=False):
     if not serving:
         raise ValueError('missing serving admission settings')
     require_vehicle_scope(serving, base_image == APPLICATION_BASE_IMAGE and image != base_image)
     if 'BOOKING_VEHICLE_CONFIG' in serving:
         render('api',image,secrets,serving)
     stranded = False
-    allowed = {base_image, image}
+    allowed = {base_image} if incumbent_only else {base_image, image}
     def check_template(stage, template, execution=False):
         containers = template['containers']
         if len(containers) != 1 or containers[0]['image'] not in allowed:
@@ -496,6 +496,9 @@ def verify_serving_writers(image, secrets, serving, base_image, recover=False, *
             if props['runningStatus'] != 'Running':
                 raise ValueError('serving revision not ready')
             active = [r for r in revisions if r['properties']['active']]
+            if incumbent_only and any(r['properties']['trafficWeight'] != (100 if r['properties']['active'] else 0) or
+                                       (not r['properties']['active'] and r['properties']['replicas']) for r in revisions):
+                raise ValueError('expected exclusive incumbent traffic')
             if (len(active) != 1 or active[0]['name'] != props['latestReadyRevisionName'] or
                     active[0]['properties']['healthState'] != 'Healthy' or active[0]['properties']['replicas'] < 1):
                 raise ValueError('single healthy serving revision required')
@@ -527,24 +530,28 @@ def verify_schema_job(image, secrets, serving):
     verify(actual, expected)
 
 
-def check_schema_preview(preview, image):
-    change = next(c for c in preview['changes'] if c['resourceId'].lower() == resource_id('migrate').lower())
+def check_image_preview(preview, image, stage, suffix=None):
+    change = next(c for c in preview['changes'] if c['resourceId'].lower() == resource_id(stage).lower())
     if change['changeType'] not in ('Modify','NoChange'):
-        raise ValueError('schema verifier must already exist')
+        raise ValueError('resource must already exist')
     # FullResourcePayloads normalizes ARM's nested Array/Create/Delete deltas.
     # Compare the complete provider resources after allowing only the exact image transition.
     before = json.loads(json.dumps(change.get('before')))
     after = change.get('after')
     if not before or not after:
-        raise ValueError('schema verifier requires before and after evidence')
+        raise ValueError('resource requires before and after evidence')
     containers = before['properties']['template']['containers']
     if len(containers) != 1 or containers[0]['image'] not in (APPLICATION_BASE_IMAGE,image):
-        raise ValueError('unexpected schema verifier baseline')
-    if containers[0]['command'] != ['node','dist/src/tools/migrate.js','verify-applied']:
+        raise ValueError('unexpected image baseline')
+    if stage == 'migrate' and containers[0]['command'] != ['node','dist/src/tools/migrate.js','verify-applied']:
         raise ValueError('unexpected schema verifier baseline command')
+    current = containers[0]['image']
     containers[0]['image'] = image
+    if suffix:
+        before['properties']['template']['revisionSuffix'] = suffix
     if before != after:
-        raise ValueError('schema verifier preview exceeds exact image and command')
+        raise ValueError('preview exceeds exact image and command')
+    return current
 
 
 
@@ -638,7 +645,38 @@ def check_writers_after_cutover(*args):
             time.sleep(15)
 
 
-def deploy(stage, image, secrets, serving=None, booking_online=False, application_only=False):
+def run_migration(expected, expand=False):
+    name = expected['name']
+    template = expected['properties']['template']
+    container = template['containers'][0]
+    command = container['command']
+    override = []
+    if expand:
+        command = ['node', 'dist/src/tools/migrate.js', 'maintenance-expand-035']
+        override = ['--container-name', container['name'], '--command', *command]
+    execution = az('containerapp','job','start','-g',GROUP,'-n',name,*override)['name']
+    for _ in range(72):
+        result = az('containerapp','job','execution','show','-g',GROUP,'-n',name,'--job-execution-name',execution)
+        status = result['properties']['status']
+        if status == 'Succeeded':
+            actual = result['properties']['template']
+            verify_entrypoint(actual, {'containers':[dict(container,command=command)]})
+            verify_writer_env(actual, template, 'migrate')
+            if result['name'] != execution or actual['containers'][0]['image'] != container['image']:
+                raise ValueError('unexpected migration execution')
+            return execution
+        if status in ['Failed', 'Stopped']:
+            raise ValueError('migration did not succeed')
+        time.sleep(5)
+    raise ValueError('migration timed out; reconcile execution before retry')
+
+
+def deploy(stage, image, secrets, serving=None, booking_online=False, application_only=False, *, operation='application'):
+    if operation not in ('promote-preview','expand-035','application'):
+        raise ValueError('unknown operation')
+    if operation != 'application' and (not application_only or (operation == 'expand-035' and stage != 'migrate')
+                                       or os.environ.get('AI_BASE_BINDINGS')):
+        raise ValueError('invalid schema operation')
     if booking_online and application_only:
         raise ValueError('release modes are mutually exclusive')
     if os.environ.get("AI_BASE_BINDINGS") and (not application_only or not serving or image==APPLICATION_BASE_IMAGE):
@@ -654,7 +692,9 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
         retry = os.environ.get('GITHUB_RUN_ATTEMPT', '')
         recover = application_only and stage in ('api','migrate') and retry.isdecimal() and int(retry) > 1
         check_writers = check_writers_after_cutover if application_only and stage == 'worker' else verify_serving_writers
-        if application_only and stage == 'migrate' and os.environ.get("AI_BASE_BINDINGS"):
+        if operation != 'application':
+            stranded = verify_serving_writers(image, secrets, serving, APPLICATION_BASE_IMAGE, incumbent_only=True)
+        elif application_only and stage == 'migrate' and os.environ.get("AI_BASE_BINDINGS"):
             # Check every new reference before modifying the incumbent schedule.
             for target in ("api","worker","embedding"):
                 render(target, image, secrets, serving)
@@ -706,8 +746,13 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
         path.write_text(json.dumps(manifest))
         preview = az('deployment', 'group', 'what-if', '-g', GROUP, '--template-file', str(path), '--result-format', 'FullResourcePayloads', '--no-pretty-print')
         check_preview(preview, stage)
-        if application_only and stage == 'migrate':
-            check_schema_preview(preview, image)
+        if application_only:
+            current = check_image_preview(preview, image, stage, expected['properties']['template'].get('revisionSuffix'))
+            if operation == 'promote-preview':
+                print(json.dumps({'stage':stage, 'before':current, 'after':image,
+                                  'rollback':image if stage == 'migrate' else APPLICATION_BASE_IMAGE,
+                                  'whatIf':'image-only', 'deployed':False}))
+                return
         if stage == "embedding" and (os.environ.get("AI_BASE_BINDINGS") or "RETAINED_AI_CATALOG" in os.environ):
             verify_serving_writers(image,secrets,serving,APPLICATION_BASE_IMAGE)
         az('deployment', 'group', 'create', '-g', GROUP, '-n', 'harness-closed-' + stage,
@@ -719,16 +764,13 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
     if stage in ['worker', 'embedding']:
         print(json.dumps({'job': name, 'image': image, 'trigger': 'own-queue-only' if stage == 'worker' else 'bounded-quarter-hour'})); return
     if stage == 'migrate':
-        execution = az(*command, 'start', '-g', GROUP, '-n', name)['name']
-        for _ in range(72):
-            result = az(*command, 'execution', 'show', '-g', GROUP, '-n', name, '--job-execution-name', execution)
-            status = result['properties']['status']
-            if status == 'Succeeded':
-                print(json.dumps({'migrationExecution': execution, 'status': status, 'image': image})); return
-            if status in ['Failed', 'Stopped']:
-                raise ValueError('migration did not succeed')
-            time.sleep(5)
-        raise ValueError('migration timed out; reconcile execution before retry')
+        receipt = {'image':image}
+        if operation == 'expand-035':
+            receipt['expansionExecution'] = run_migration(expected, expand=True)
+            verify(az(*command, 'show', '-g', GROUP, '-n', name), expected)
+        receipt.update(migrationExecution=run_migration(expected), status='Succeeded')
+        print(json.dumps(receipt))
+        return
     for _ in range(60):
         app = az('containerapp', 'show', '-g', GROUP, '-n', name)
         revision = app['properties']['latestRevisionName']
@@ -764,6 +806,6 @@ if __name__ == '__main__':
             secrets.update(json.loads(os.environ['RUNTIME_SECRET_URIS']))
             serving = read_identities()
         require_application_release(secrets, serving, sys.argv[2])
-        deploy(sys.argv[1], sys.argv[2], secrets, serving, os.environ.get('BOOKING_EXPAND_034') == 'true', os.environ.get('APPLICATION_ONLY') == 'true')
+        deploy(sys.argv[1], sys.argv[2], secrets, serving, os.environ.get('BOOKING_EXPAND_034') == 'true', os.environ.get('APPLICATION_ONLY') == 'true', operation=os.environ['RELEASE_OPERATION'])
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         sys.exit('Closed release failed: ' + type(error).__name__)

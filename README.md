@@ -153,9 +153,15 @@ LINE 只接受已確認 OpenAI 額度耗盡且未計費的續行通知。送 Azu
 
 索引工作在首次送出和 Azure 續行前重新查驗來源。送出前先將該批次 available_at 標為 infinity。若回應遺失或程序中斷，同一批次不會因租約到期而自動重送。核帳時檢查非 ready 且 available_at 非有限值的工作。確認對帳結果、原始來源仍有效、無執行中工作後，才可在另行核准的維護操作中依來源、版本、fence 與批次進度精確解除暫停。不得批次清除未知用量。
 
-### 共用 AI 切換後的應用程式更新
+### 035 維護入場與應用程式發布
 
-本次發布固定使用 Release Harness 52027766357 的映像作為現行基準。工作流程只允許 serving、application_only、file_writes_live 同時啟用，booking_expand_034 關閉，沿用該次審核的兩份車輛範圍摘要及小哈 LIFF。僅執行 verify-applied。再次核對 API 與各 Job 的映像、排程、工作身分與版本參照，舊版副本排空後才驗收。
+現行基準為 Release Harness 52500268046（02182e5）。只允許 serving、application_only、file_writes_live 同時啟用，booking_expand_034 關閉，沿用原有兩份車輛範圍摘要及小哈 LIFF。每階段獨立核准，只用已合併 main 的 Release Harness。三次必須是同一提交、CI artifact 與不可變映像。開始前確認備份、低流量時段、相容的 recovery 收據、034 ledger 與回復責任，禁止同時修改資源或操作維護 session。
+
+1. promote-preview 不填 previous_run。會寫入 ACR 並檢查 Gateway 檔案路由的未登入拒絕結果。對 migrate、API、worker、embedding 逐一執行 What-If，僅接受既有資源的映像變更。無部署、Job 啟動或資料庫操作。保存四份預覽、晉升收據及成功 run ID。
+2. expand-035 指定上一步的成功 run ID。只更新 Manual migrate Job 至新映像，常駐命令仍為 verify-applied。只對單次執行覆寫 maintenance-expand-035，核對執行內容，另跑 verify-applied。若鎖衝突或結果不明，停止，先確認執行記錄與 ledger。034 可保留原服務，已到 035 時保留擴充，核准後可同版重試。執行失敗時也不得將舊 verifier 用在 035。
+3. application 指定 expand-035 成功 run ID。先核對 035，才依序更換 API、worker、embedding，確認健康、流量、舊副本和 dispatcher 排空。此階段影響服務流量。上述步驟均不改 Webhook 或啟動維護。
+
+回復預覽的 rollback 欄是預定映像。保留 035 與新 verifier，三個服務端資源才以 52500268046 為相容回復目標。CI 以該版原始碼測試跨版事件去重、稽核和 recovery。未實際執行反向部署。已有維護 session 時先由相容工具完成或依 recovery 手冊處理。
 
 工作流程將現有 AI_BASE_BINDINGS 讀為 RETAINED_AI_CATALOG。原直接供應商映像僅用來辨識參照來源，不得作為執行基準。保留 API 目錄內的兩筆舊參照，容器只綁定共用服務，向量排程照常。此版不執行前節的切換、反向切換或清理，這些操作須另案審查。
 

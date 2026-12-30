@@ -80,6 +80,27 @@ def resolve(repo, commit, tree, parent, requested_run=None):
     raise ValueError('No complete CI image matches the merged tree. Run CI on main for this exact commit before releasing.')
 
 
+def previous_digest(repo, commit, artifact, operation, previous):
+    if operation == 'promote-preview' and not previous:
+        return ''
+    required = {'expand-035':'promote-preview', 'application':'expand-035'}.get(operation)
+    if not required or not re.fullmatch('[1-9][0-9]{0,19}', previous):
+        raise ValueError('Expected preceding release run')
+    path = f'actions/runs/{previous}'
+    run = api(repo,path)
+    if (run['path'] != '.github/workflows/release-closed.yml' or run['event'] != 'workflow_dispatch'
+            or run['head_branch'] != 'main' or run['head_sha'] != commit or run['conclusion'] != 'success'
+            or run['head_repository']['full_name'] != repo):
+        raise ValueError('Preceding release did not succeed on this exact main commit')
+    response = api(repo, path+'/artifacts?per_page=100')
+    pattern = re.compile(f"closed-release-receipt-{commit}-{required}-{artifact}-([a-f0-9]{{64}})-{run['run_attempt']}")
+    matches = [pattern.fullmatch(a['name']) for a in response['artifacts'] if not a['expired']]
+    matches = [m for m in matches if m]
+    if response['total_count'] != len(response['artifacts']) or len(matches) != 1:
+        raise ValueError('No unique preceding receipt for this CI artifact')
+    return matches[0][1]
+
+
 def main():
     repo, commit = os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_SHA']
     if os.environ['GITHUB_REF'] != 'refs/heads/main' or git('rev-parse', 'HEAD') != commit:
@@ -89,8 +110,9 @@ def main():
         raise ValueError('Invalid CI run ID')
     run, tested, artifact, source_ref = resolve(repo, commit, git('rev-parse', 'HEAD^{tree}'), git('rev-parse', 'HEAD^'),
                                     int(requested) if requested else None)
+    digest = previous_digest(repo, commit, artifact, os.environ['RELEASE_OPERATION'], os.environ['PREVIOUS_RUN'])
     with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-        output.write(f'run_id={run}\ntested_commit={tested}\nimage_artifact_id={artifact}\ntested_ref={source_ref}\n')
+        output.write(f'previous_digest={digest}\nrun_id={run}\ntested_commit={tested}\nimage_artifact_id={artifact}\ntested_ref={source_ref}\n')
     print(f'CI run {run} verified merged commit {commit} via {tested}')
 
 
