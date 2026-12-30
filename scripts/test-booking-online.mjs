@@ -34,12 +34,19 @@ assert.equal(
   }).trim(),
   "42ce341fd5d422db1ef7ee2d0ce02bb5ba0e1e86",
 );
-const live = resolve(process.argv[6]);
+const pre035 = resolve(process.argv[6]);
+assert.equal(
+  execFileSync("git", ["-C", pre035, "rev-parse", "HEAD"], {
+    encoding: "utf8",
+  }).trim(),
+  "02182e5faa2385971011cc2ad3b3f19047fce2e0",
+);
+const live = resolve(process.argv[7]);
 assert.equal(
   execFileSync("git", ["-C", live, "rev-parse", "HEAD"], {
     encoding: "utf8",
   }).trim(),
-  "02182e5faa2385971011cc2ad3b3f19047fce2e0",
+  "c148e676583676d8ea73082ed673ff047956a272",
 );
 const url = new URL(process.env.TEST_DATABASE_URL);
 assert.ok(
@@ -196,7 +203,7 @@ try {
       table,
     );
   }
-  // The serving helper already uses 034. Its writer and the candidate can share
+  // The historical serving helper uses 034. Its writer and the candidate can share
   // the database during replay, rollout and rollback, including duplicate events.
   const servingHelper = await endpoint(serving);
   const before = (
@@ -219,11 +226,11 @@ try {
       "8",
       table,
     );
-  const incumbent = await endpoint(live);
-  const { migrate: verifyIncumbent } = await import(
-    resolve(live, "dist/src/persistence/migrate.js")
+  const previousWriter = await endpoint(pre035);
+  const { migrate: verifyPre035 } = await import(
+    resolve(pre035, "dist/src/persistence/migrate.js")
   );
-  await verifyIncumbent(pool, resolve(live, "migrations"), "verify-applied");
+  await verifyPre035(pool, resolve(pre035, "migrations"), "verify-applied");
   // Apply only the independently approved additive maintenance schema to the 034 baseline.
   await migrate(pool, undefined, "maintenance-expand-035");
   const afterMaintenance = (
@@ -232,9 +239,16 @@ try {
   assert.equal(afterMaintenance.length, 35);
   assert.deepEqual(afterMaintenance.slice(0, 34), before);
   await assert.rejects(
-    verifyIncumbent(pool, resolve(live, "migrations"), "verify-applied"),
+    verifyPre035(pool, resolve(pre035, "migrations"), "verify-applied"),
     /applied_schema_mismatch/,
   );
+  const incumbent = await endpoint(live);
+  const { migrate: verifyIncumbent } = await import(
+    resolve(live, "dist/src/persistence/migrate.js")
+  );
+  await verifyIncumbent(pool, resolve(live, "migrations"), "verify-applied");
+  // The production ledger already contains 035. The release step must be a no-op.
+  await migrate(pool, undefined, "maintenance-expand-035");
   const deployedHelper = await endpoint(deployed);
   const servingFiles = await endpoint(current);
   await Promise.all([
@@ -244,6 +258,7 @@ try {
     next("after-check"),
     incumbent("live-035"),
   ]);
+  await previousWriter("after-check");
   await incumbent("after-check");
   await next("live-035");
   await servingFiles("after-check");
