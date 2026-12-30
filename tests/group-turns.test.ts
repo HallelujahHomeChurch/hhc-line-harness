@@ -165,7 +165,13 @@ test(
     }
     await f.ask("小哈你好像說過", actor, false);
     await finish(f);
-    await f.ask("小哈請幫我查一下，@阿明 你呢？", actor, false, undefined, true);
+    await f.ask(
+      "小哈請幫我查一下，@阿明 你呢？",
+      actor,
+      false,
+      undefined,
+      true,
+    );
     await finish(f);
     assert.deepEqual(modes, [...Array(5).fill("explicit"), "implicit"]);
     assert.equal(f.sent.length, 6);
