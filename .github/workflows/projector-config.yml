@@ -1,0 +1,84 @@
+name: Review projector configuration
+on:
+  workflow_dispatch:
+    inputs:
+      application_run:
+        description: Successful application release on this exact main commit
+        required: true
+        type: string
+      mode:
+        description: Enable or disable the dedicated projector MCP config
+        required: true
+        type: choice
+        options: [enable, disable]
+      reviewed:
+        description: Leave empty for preview; enter the independently reviewed digest to apply
+        type: string
+        default: ''
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: harness-production-release
+  cancel-in-progress: false
+jobs:
+  config:
+    if: github.repository_id == '1456180919' && github.ref == 'refs/heads/main'
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify successful application release
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.application_run }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN" =~ ^[1-9][0-9]+$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          attempt=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" | jq -er --arg sha "$GITHUB_SHA" 'select(.path==".github/workflows/release-closed.yml" and .head_sha==$sha and .head_branch=="main" and .event=="workflow_dispatch" and .conclusion=="success")|.run_attempt')
+          name=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts" | jq -er --arg sha "$GITHUB_SHA" --arg attempt "$attempt" '[.artifacts[]|select(.expired==false and (.name|test("^closed-release-receipt-"+$sha+"-application-[0-9]+-[0-9a-f]{64}-"+$attempt+"$")))|.name]|select(length==1)|.[0]')
+          gh run download "$RUN" -n "$name" -D receipt
+          image=$(jq -er --arg sha "$GITHUB_SHA" 'select(.sourceSha==$sha)|.image' receipt/promotion-receipt.json)
+          [[ "$image" =~ ^alive\.azurecr\.io/hhc-line-harness@sha256:[a-f0-9]{64}$ ]]
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          vehicle=$(jq -er --arg sha "$GITHUB_SHA" 'select(.sourceSha==$sha)|.vehicle' receipt/projector-scope-receipt.json)
+          helper=$(jq -er --arg sha "$GITHUB_SHA" 'select(.sourceSha==$sha)|.helper' receipt/projector-scope-receipt.json)
+          liff=$(jq -er --arg sha "$GITHUB_SHA" 'select(.sourceSha==$sha)|.liff' receipt/projector-scope-receipt.json)
+          [[ "$vehicle" =~ ^[a-f0-9]{64}$ && "$helper" =~ ^[a-f0-9]{64}$ && "$liff" =~ ^[1-9][0-9]{0,19}-[A-Za-z0-9]{4,32}$ ]]
+          echo "vehicle=$vehicle" >> "$GITHUB_OUTPUT"
+          echo "helper=$helper" >> "$GITHUB_OUTPUT"
+          echo "liff=$liff" >> "$GITHUB_OUTPUT"
+      - uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43
+        with:
+          client-id: ${{ vars.AZURE_DEPLOY_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Preview or apply only the projector configuration
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.candidate.outputs.image }}
+          MODE: ${{ inputs.mode }}
+          VEHICLE_PILOT_SHA256: ${{ steps.candidate.outputs.vehicle }}
+          HELPER_VEHICLE_SHA256: ${{ steps.candidate.outputs.helper }}
+          HELPER_VEHICLE_LIFF_ID: ${{ steps.candidate.outputs.liff }}
+          REVIEWED: ${{ inputs.reviewed }}
+          RETAINED_AI_CATALOG: ${{ vars.AI_BASE_BINDINGS }}
+          RUNTIME_SECRET_URIS: ${{ vars.RUNTIME_SECRET_URIS }}
+          API_DATABASE_SECRET_URI: ${{ vars.API_DATABASE_SECRET_URI }}
+          MIGRATE_DATABASE_SECRET_URI: ${{ vars.MIGRATE_DATABASE_SECRET_URI }}
+          LINE_CHANNEL_SECRET_URI: ${{ vars.LINE_CHANNEL_SECRET_URI }}
+          LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          unset GH_TOKEN
+          python3 scripts/projector-config-release.py "$IMAGE" "$MODE" "$REVIEWED"

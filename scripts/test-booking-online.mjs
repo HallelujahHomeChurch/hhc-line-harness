@@ -249,6 +249,18 @@ try {
   await verifyIncumbent(pool, resolve(live, "migrations"), "verify-applied");
   // The production ledger already contains 035. The release step must be a no-op.
   await migrate(pool, undefined, "maintenance-expand-035");
+  // The 036 expansion adds only projector policy tables; the 035 writer
+  // continues serving while the new ledger is independently verified.
+  await migrate(pool, undefined, "projector-expand-036");
+  await migrate(pool, undefined, "projector-expand-036");
+  assert.equal(
+    (await pool.query("SELECT count(*) FROM schema_migrations")).rows[0].count,
+    "36",
+  );
+  const afterProjector = (
+    await pool.query("SELECT * FROM schema_migrations ORDER BY name")
+  ).rows;
+  assert.deepEqual(afterProjector.slice(0, 35), afterMaintenance);
   const deployedHelper = await endpoint(deployed);
   const servingFiles = await endpoint(current);
   await Promise.all([
@@ -265,7 +277,7 @@ try {
   await deployedHelper("after-check"); // Candidate event replayed by the rollback image.
   assert.deepEqual(
     (await pool.query("SELECT * FROM schema_migrations ORDER BY name")).rows,
-    afterMaintenance,
+    afterProjector,
   );
   assert.equal(
     (await pool.query("SELECT mode FROM runtime_state")).rows[0].mode,

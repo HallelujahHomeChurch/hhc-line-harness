@@ -9,6 +9,7 @@ async function main() {
       ![
         "booking-expand-034",
         "maintenance-expand-035",
+        "projector-expand-036",
         "verify-applied",
       ].includes(mode[0] ?? ""))
   )
@@ -24,7 +25,9 @@ async function main() {
     await migrate(
       pool,
       undefined,
-      mode[0] === "verify-applied" || mode[0] === "maintenance-expand-035"
+      mode[0] === "verify-applied" ||
+        mode[0] === "maintenance-expand-035" ||
+        mode[0] === "projector-expand-036"
         ? mode[0]
         : online,
     );

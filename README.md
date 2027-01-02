@@ -166,3 +166,11 @@ LINE 只接受已確認 OpenAI 額度耗盡且未計費的續行通知。送 Azu
 工作流程將現有 AI_BASE_BINDINGS 讀為 RETAINED_AI_CATALOG。原直接供應商映像僅用來辨識參照來源，不得作為執行基準。保留 API 目錄內的兩筆舊參照，容器只綁定共用服務，向量排程照常。此版不執行前節的切換、反向切換或清理，這些操作須另案審查。
 
 失敗時先核對實際流量、所有副本及執行中的 Job。若候選 API 啟動失敗，須由健康基準承接全部流量，確認失敗版本已終止，僅重跑同一次發布的失敗步驟，沿用已發布的摘要。若已接流量或狀態不符，停止重試，依實際混合版本及最後健康的相容映像另提回復 PR，重新預演並核准。不得降級資料庫、改 admission、切換 webhook 或直接恢復舊供應商。
+
+## 共用投影機 MCP
+
+主 LINE Harness 可選擇接上已驗證的 HHC-Drive projector MCP。`HHC_PROJECTOR_CONFIG` 未配置時停用。設定由既有保管庫版本化的 `projector-config` 秘密注入，內容為固定 HTTPS `/mcp` endpoint、read/control 專用權杖及 TLS CA；禁止把正式值提交到 Git。其他 LINE 頻道、預約與 AI 推論繼續使用原有設定。
+
+全域管理員在既有 LINE 群組管理的「投影機操作權限」設定個別群組。群組開放後，未授權同工直接向小哈提出投影機要求會進入待授權名單，再由全域 Admin 授予或撤回該群組、該 LINE 身分的操作權。LINE 同工不需要 AI Chat 帳號。查詢可直接回覆，開關機、訊源或影音 mute 須由原發起人按確認；只讀當次狀態、不補送未知結果。例：「小哈，查詢兩台投影機狀態」、「小哈，請幫我關掉中投影機」、「小哈，將左投影機切換到 HDMI2」、「小哈，解除中投影機的 mute」。
+
+先以既有 `release-closed` 流程完成 036 additive 遷移及 application-only 上版，**首次映像上版保持 projector-config 不存在、PROJECTOR_CONFIG_ACTIVE 不開啟**。主線與投影機 MCP 驗收後才將專用設定引用加入既有 `RUNTIME_SECRET_URIS`，使用 `projector-config.yml` 的 exact application receipt 做 config-only 預覽，核准摘要後才 apply。回復只移除 env binding，排空舊 revision 後保留 app-wide secret，避免中途切斷舊副本認證。驗收成功後將受保護 `PROJECTOR_CONFIG_ACTIVE` 更新為實際啟停狀態，再進行未來 image-only 發布。沒有新增 Azure 計算資源或資料庫服務。

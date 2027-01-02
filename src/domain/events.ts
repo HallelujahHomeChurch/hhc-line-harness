@@ -29,6 +29,7 @@ export interface LineEvent {
   scope: "group" | "user" | "room";
   scopeId: string;
   actorId?: string;
+  memberIds?: string[];
   replyToken?: string;
   message?: Message;
   postback?: string;
@@ -128,6 +129,17 @@ export function parseEvents(payload: unknown, botId: string): LineEvent[] {
     if (source.userId !== undefined)
       result.actorId = identity(source.userId, "U");
     if (e.replyToken !== undefined) result.replyToken = string(e.replyToken);
+    if (result.type === "memberLeft" || result.type === "memberJoined") {
+      const raw = result.type === "memberLeft" ? e.left : e.joined;
+      if (raw !== undefined) {
+        const members = object(raw).members;
+        if (!Array.isArray(members) || members.length > 500)
+          throw Error("invalid_payload");
+        result.memberIds = members.map((member) =>
+          identity(object(member).userId, "U"),
+        );
+      }
+    }
     if (result.type === "message") {
       const m = object(e.message);
       const kind = string(m.type, 32);

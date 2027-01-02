@@ -402,7 +402,7 @@ class ReleaseTest(unittest.TestCase):
             writers.assert_called_once_with(IMAGE, secrets, serving, release.APPLICATION_BASE_IMAGE, True, incumbent_only=True)
 
     def test_schema_verifier_must_reuse_existing_reviewed_job_and_database(self):
-        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:7b177c251ea0415154c1adac82b8e6d2cfed1d9a1cd6eb275fc126f8f4b36353')
+        self.assertEqual(release.APPLICATION_BASE_IMAGE, 'alive.azurecr.io/hhc-line-harness@sha256:9e470527796785f42143a05a60522037ff9b99b260c06ffc74f43eefc7c9c413')
         expected = release.render('migrate', release.APPLICATION_BASE_IMAGE, SECRETS)['resources'][0]
         expected['id'] = release.resource_id('migrate')
         expected['properties']['template']['containers'][0]['command'].append('verify-applied')
@@ -444,7 +444,7 @@ class ReleaseTest(unittest.TestCase):
                 if '--yaml' in args:
                     override = json.loads(Path(args[-1]).read_text())
                     wanted = copy.deepcopy(new['properties']['template'])
-                    wanted['containers'][0]['command'][-1] = 'maintenance-expand-035'
+                    wanted['containers'][0]['command'][-1] = 'projector-expand-036'
                     self.assertEqual(override, wanted)
                     return {'name':'expand'}
                 return {'name':'verify'}
@@ -454,7 +454,7 @@ class ReleaseTest(unittest.TestCase):
                 current['properties']['status'] = 'Succeeded'
                 start = [x for x in calls if 'start' in x][-1]
                 if '--yaml' in start and not ignore_override:
-                    current['properties']['template']['containers'][0]['command'][-1] = 'maintenance-expand-035'
+                    current['properties']['template']['containers'][0]['command'][-1] = 'projector-expand-036'
                 if fail_verify and args[-1] == 'verify':
                     current['properties']['status'] = 'Failed'
                 return current
@@ -469,7 +469,7 @@ class ReleaseTest(unittest.TestCase):
             installed = fail_verify = ignore_override = False
             self.assertEqual(run('promote-preview'), [])
             self.assertFalse(any('create' in x for x in calls))
-            expand, verify = run('expand-035')
+            expand, verify = run('expand-036')
             self.assertIn('--yaml',expand)
             self.assertNotIn('--yaml',verify)
             installed = True
@@ -477,19 +477,19 @@ class ReleaseTest(unittest.TestCase):
             self.assertFalse(any('create' in x for x in calls))
             installed = False
             fail_verify = True
-            with self.assertRaises(ValueError): run('expand-035')
+            with self.assertRaises(ValueError): run('expand-036')
             for run_id, status in [('expand','Succeeded'), ('verify','Failed')]:
                 receipt = json.loads((Path(directory)/(run_id+'-receipt.json')).read_text())
                 self.assertEqual((receipt['execution'],receipt['status']), (run_id,status))
             fail_verify = False
             ignore_override = True
-            with self.assertRaises(ValueError): run('expand-035')
+            with self.assertRaises(ValueError): run('expand-036')
             with patch.object(release,'az',side_effect=OSError('lost response')), self.assertRaises(OSError):
                 release.run_migration(new, expand=True)
             unknown = json.loads((Path(directory)/'expand-receipt.json').read_text())
             self.assertEqual((unknown['execution'],unknown['status']), (None,'Unconfirmed'))
             with self.assertRaises(ValueError):
-                release.deploy('api',IMAGE,SECRETS,serving,application_only=True,operation='expand-035')
+                release.deploy('api',IMAGE,SECRETS,serving,application_only=True,operation='expand-036')
 
     def test_schema_preview_is_image_and_command_only(self):
         def resource(image, mode):

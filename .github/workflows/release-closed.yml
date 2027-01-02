@@ -3,11 +3,11 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Promote to ACR and preview only, expand 035 only, or deploy the verified application.
+        description: Promote to ACR and preview only, expand 036 only, or deploy the verified application.
         type: choice
         required: true
         default: promote-preview
-        options: [promote-preview, expand-035, application]
+        options: [promote-preview, expand-036, application]
       previous_run:
         description: Successful preview run ID for expansion, or successful expansion run ID for application.
         type: string
@@ -188,6 +188,7 @@ jobs:
       BOOKING_EXPAND_034: ${{ inputs.booking_expand_034 }}
       RETAINED_AI_CATALOG: ${{ vars.AI_BASE_BINDINGS }}
       RUNTIME_SECRET_URIS: ${{ vars.RUNTIME_SECRET_URIS }}
+      PROJECTOR_CONFIG_ACTIVE: ${{ vars.PROJECTOR_CONFIG_ACTIVE }}
       API_DATABASE_SECRET_URI: ${{ vars.API_DATABASE_SECRET_URI }}
       MIGRATE_DATABASE_SECRET_URI: ${{ vars.MIGRATE_DATABASE_SECRET_URI }}
       LINE_CHANNEL_SECRET_URI: ${{ vars.LINE_CHANNEL_SECRET_URI }}
@@ -211,6 +212,9 @@ jobs:
             --arg testedRef "$TESTED_REF" --arg ciRunId "$CI_RUN_ID" --arg ciArtifactId "$CI_ARTIFACT_ID" \
             --arg image "$IMAGE" --arg configDigest "$IMAGE_CONFIG_ID" \
             '{sourceSha:$sourceSha,testedCommit:$testedCommit,testedRef:$testedRef,ciRunId:$ciRunId,ciArtifactId:$ciArtifactId,image:$image,configDigest:$configDigest}' > promotion-receipt.json
+          jq -n --arg sourceSha "$GITHUB_SHA" --arg vehicle "$VEHICLE_PILOT_SHA256" \
+            --arg helper "$HELPER_VEHICLE_SHA256" --arg liff "$HELPER_VEHICLE_LIFF_ID" \
+            '{sourceSha:$sourceSha,vehicle:$vehicle,helper:$helper,liff:$liff}' > projector-scope-receipt.json
       - uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3.0.0
         with:
           client-id: ${{ vars.AZURE_DEPLOY_CLIENT_ID }}
@@ -225,19 +229,19 @@ jobs:
           LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}
         run: python3 scripts/closed-release.py migrate "$IMAGE" | tee migration-receipt.json
       - name: Deploy and verify private API
-        if: inputs.operation != 'expand-035'
+        if: inputs.operation != 'expand-036'
         shell: bash
         env:
           LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}
         run: python3 scripts/closed-release.py api "$IMAGE" | tee api-receipt.json
       - name: Deploy and verify isolated queue worker
-        if: inputs.serving && inputs.operation != 'expand-035'
+        if: inputs.serving && inputs.operation != 'expand-036'
         shell: bash
         env:
           LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}
         run: python3 scripts/closed-release.py worker "$IMAGE" | tee worker-receipt.json
       - name: Deploy and verify bounded embedding worker
-        if: inputs.serving && inputs.operation != 'expand-035'
+        if: inputs.serving && inputs.operation != 'expand-036'
         shell: bash
         env:
           LINE_RUNTIME_IDENTITIES_B64: ${{ secrets.LINE_RUNTIME_IDENTITIES_B64 }}

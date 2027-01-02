@@ -67,10 +67,10 @@ with tempfile.TemporaryDirectory() as directory:
     assert receipt['ciRunId'] == '101' and receipt['ciArtifactId'] == '201'
     assert receipt['configDigest'] == env['IMAGE_CONFIG_ID']
 
-assert 'options: [promote-preview, expand-035, application]' in workflow
+assert 'options: [promote-preview, expand-036, application]' in workflow
 assert 'PREVIOUS_RUN: ${{ inputs.previous_run }}' in workflow
 assert 'RELEASE_OPERATION: ${{ inputs.operation }}' in workflow
-assert workflow.count("inputs.operation != 'expand-035'") == 3
+assert workflow.count("inputs.operation != 'expand-036'") == 3
 assert "inputs.application_only && inputs.operation == 'application'" in workflow
 assert 'closed-release-receipt-${{ github.sha }}-${{ inputs.operation }}-${{ needs.verify.outputs.image_artifact_id }}-${{ needs.publish.outputs.digest }}-${{ github.run_attempt }}' in workflow
 assert 'git worktree add --detach "$pre035" 02182e5faa2385971011cc2ad3b3f19047fce2e0' in ci

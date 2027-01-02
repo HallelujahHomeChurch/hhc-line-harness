@@ -106,7 +106,7 @@ test(
   async (t) => {
     const pool = await database(t);
     await migrate(pool, undefined, "verify-applied");
-    await pool.query("DELETE FROM schema_migrations WHERE name LIKE '035_%'");
+    await pool.query("DELETE FROM schema_migrations WHERE name LIKE '036_%'");
     await assert.rejects(
       migrate(pool, undefined, "verify-applied"),
       /applied_schema_mismatch/,
@@ -114,7 +114,7 @@ test(
     assert.equal(
       (await pool.query("SELECT count(*) FROM schema_migrations")).rows[0]
         .count,
-      "34",
+      "35",
     );
   },
 );
@@ -128,7 +128,10 @@ test(
     t.after(() => rm(directory, { recursive: true, force: true }));
     await cp("migrations", directory, { recursive: true });
     await rm(join(directory, "035_maintenance_admission.sql"));
-    await pool.query("DELETE FROM schema_migrations WHERE name LIKE '035_%'");
+    await rm(join(directory, "036_projector_access.sql"));
+    await pool.query(
+      "DROP TABLE projector_confirmations,projector_members,projector_groups; DELETE FROM schema_migrations WHERE name LIKE '035_%' OR name LIKE '036_%'",
+    );
     await pool.query(
       "DROP TRIGGER invalidate_maintenance_on_close ON runtime_state; DROP FUNCTION invalidate_maintenance_on_close(); ALTER TABLE runtime_state DROP CONSTRAINT maintenance_session_closed,DROP COLUMN maintenance_revision,DROP COLUMN maintenance_id,DROP COLUMN maintenance_channel,DROP COLUMN maintenance_generation,DROP COLUMN maintenance_evidence,DROP COLUMN maintenance_receipt",
     );
@@ -161,6 +164,30 @@ test(
     );
     await migrate(pool, undefined, "maintenance-expand-035");
     await migrate(pool, undefined, "maintenance-expand-035");
+    await assert.rejects(
+      migrate(pool, undefined, "verify-applied"),
+      /applied_schema_mismatch/,
+    );
+    const projectorLock = await pool.connect();
+    try {
+      await projectorLock.query(
+        "BEGIN; LOCK TABLE groups IN ROW EXCLUSIVE MODE",
+      );
+      await assert.rejects(
+        migrate(pool, undefined, "projector-expand-036"),
+        (e: { code?: string }) => e.code === "55P03",
+      );
+    } finally {
+      await projectorLock.query("ROLLBACK");
+      projectorLock.release();
+    }
+    assert.equal(
+      (await pool.query("SELECT count(*) FROM schema_migrations")).rows[0]
+        .count,
+      "35",
+    );
+    await migrate(pool, undefined, "projector-expand-036");
+    await migrate(pool, undefined, "projector-expand-036");
     await migrate(pool, undefined, "verify-applied");
     assert.deepEqual(
       (
@@ -173,7 +200,7 @@ test(
     assert.equal(
       (await pool.query("SELECT count(*) FROM schema_migrations")).rows[0]
         .count,
-      "35",
+      "36",
     );
     await assert.rejects(
       migrate(pool, undefined, true),
