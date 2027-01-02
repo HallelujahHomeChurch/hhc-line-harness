@@ -27,6 +27,22 @@ export class Retention {
         "UPDATE deliveries SET turn_ciphertext=NULL,quote_token_ciphertext=NULL WHERE expires_at<=$1 AND (turn_ciphertext IS NOT NULL OR quote_token_ciphertext IS NOT NULL)",
         [this.store.now()],
       );
+      if (
+        (
+          await c.query(
+            "SELECT to_regclass('projector_confirmations') IS NOT NULL AS present",
+          )
+        ).rows[0]?.present
+      ) {
+        await c.query(
+          "DELETE FROM projector_confirmations WHERE ((state='pending' AND expires_at<$1) OR expires_at<$1::timestamptz-interval '7 days') AND id IN (SELECT id FROM projector_confirmations WHERE (state='pending' AND expires_at<$1) OR expires_at<$1::timestamptz-interval '7 days' ORDER BY expires_at LIMIT 100)",
+          [this.store.now()],
+        );
+        await c.query(
+          "DELETE FROM projector_members WHERE NOT allowed AND requested_at<$1::timestamptz-interval '7 days' AND (group_id,line_user_id) IN (SELECT group_id,line_user_id FROM projector_members WHERE NOT allowed AND requested_at<$1::timestamptz-interval '7 days' ORDER BY requested_at LIMIT 100)",
+          [this.store.now()],
+        );
+      }
       const now = this.store.now(),
         day = new Date(now.getTime() - DAY),
         idle = new Date(now.getTime() - 30 * 60000),

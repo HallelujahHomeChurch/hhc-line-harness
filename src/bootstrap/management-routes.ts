@@ -18,6 +18,8 @@ export function managementRoutes(
     ["GET", `${prefix}/groups`],
     ["POST", `${prefix}/groups/search`],
     ["POST", `${prefix}/groups/:id/setup`],
+    ["GET", `${prefix}/groups/:id/projectors`],
+    ["PUT", `${prefix}/groups/:id/projectors`],
     ["POST", `${prefix}/retained-groups/search`],
     ["POST", `${prefix}/retained-groups/revalidate`],
     ["GET", `${prefix}/groups/:id/readers`],
@@ -63,6 +65,15 @@ export function managementRoutes(
         let setupStage: SetupStage | undefined;
         const started = performance.now();
         try {
+          if (url === `${prefix}/groups/:id/projectors`) {
+            const projectors = management.ports.projectors;
+            if (!projectors)
+              return reply.code(503).send({ error: "projector_unavailable" });
+            if (method === "GET")
+              return await projectors.settings(actor, request.params.id!);
+            await projectors.configure(actor, request.params.id!, body);
+            return await projectors.settings(actor, request.params.id!);
+          }
           if (url === `${prefix}/files/search`)
             return await management.files.search(actor, body);
           if (
@@ -205,10 +216,12 @@ export function managementRoutes(
             code === "admin_required" ||
             code === "admin_binding_required" ||
             code === "group_membership_required" ||
-            code === "retained_membership_required"
+            code === "retained_membership_required" ||
+            code === "projector_forbidden"
               ? 403
               : code === "setup_expired_or_changed" ||
-                  code === "management_changed"
+                  code === "management_changed" ||
+                  code === "projector_conflict"
                 ? 409
                 : code === "invalid_management_request"
                   ? 400

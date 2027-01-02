@@ -83,7 +83,7 @@ def resolve(repo, commit, tree, parent, requested_run=None):
 def previous_digest(repo, commit, artifact, operation, previous):
     if operation == 'promote-preview' and not previous:
         return ''
-    required = {'expand-035':'promote-preview', 'application':'expand-035'}.get(operation)
+    required = {'expand-036':'promote-preview', 'application':'expand-036'}.get(operation)
     if not required or not re.fullmatch('[1-9][0-9]{0,19}', previous):
         raise ValueError('Expected preceding release run')
     path = f'actions/runs/{previous}'

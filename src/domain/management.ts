@@ -1,3 +1,4 @@
+import type { ProjectorAccess } from "./projectors.ts";
 import { ManagedFiles } from "./managed-files.ts";
 import { z } from "zod";
 import type { Pool, PoolClient } from "pg";
@@ -51,6 +52,7 @@ export class Management {
   readonly registration: Registration;
   readonly files: ManagedFiles;
   readonly ports: {
+    projectors?: ProjectorAccess;
     authority: (userId: string) => Promise<AdminAuthority>;
     collections?: (cursor: string) => Promise<{
       collections: { id: string; name: string }[];

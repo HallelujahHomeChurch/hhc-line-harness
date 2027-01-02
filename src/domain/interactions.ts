@@ -1,3 +1,10 @@
+import {
+  projectorCommand,
+  projectorDescription,
+  projectorResults,
+  type ProjectorAccess,
+  type ProjectorCommand,
+} from "./projectors.ts";
 import { vehicleAnswer, rememberPrompt } from "./vehicle-dialog.ts";
 import {
   bookingInteraction,
@@ -21,6 +28,8 @@ import { Registration } from "./registration.ts";
 import type { ReplyReceipt, ReplyAction } from "../providers/line.ts";
 import { Deliveries } from "../reply/deliveries.ts";
 interface Ports {
+  projectors?: ProjectorAccess;
+  projectorMemberLabel?: (group: string, actor: string) => Promise<string>;
   bookings?: Bookings;
   bookingProfile?: "vehicle" | "venue";
   groupTurns?: GroupTurns;
@@ -97,8 +106,40 @@ export class Interactions {
     if (!event.actorId || event.scope === "room") return;
     const bookingOnly =
       group && (group.booking_only || this.ports.bookings?.groups[group.id]);
+    const deviceCommand =
+      !bookingOnly &&
+      group?.state === "active" &&
+      event.scope === "group" &&
+      event.type === "message" &&
+      event.message?.type === "text" &&
+      !event.message.mentionsOthers
+        ? projectorCommand(event.message.text ?? "", event.message.mentionsBot)
+        : undefined;
+    const deviceConfirm =
+      !bookingOnly &&
+      group?.state === "active" &&
+      this.ports.projectors &&
+      event.scope === "group" &&
+      event.type === "postback" &&
+      /^projector:confirm:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(
+        event.postback ?? "",
+      );
+    const deviceEnabled =
+      group &&
+      this.ports.projectors &&
+      (deviceCommand || deviceConfirm) &&
+      (
+        await c.query(
+          "SELECT p.enabled AND p.runtime_generation=r.generation AND p.activation_at=g.active_from AS enabled FROM projector_groups p JOIN groups g ON g.id=p.group_id CROSS JOIN runtime_state r WHERE p.group_id=$1",
+          [group.id],
+        )
+      ).rows[0]?.enabled === true;
     const turnRequest =
-      !bookingOnly && group && event.type === "message"
+      !deviceCommand &&
+      !deviceEnabled &&
+      !bookingOnly &&
+      group &&
+      event.type === "message"
         ? await this.ports.groupTurns?.candidate(c, event, group)
         : undefined;
     let kind: string | undefined;
@@ -119,7 +160,19 @@ export class Interactions {
       group.state !== "paused"
     )
       return;
-    if (
+    if (deviceCommand) {
+      kind = deviceEnabled ? "projector-command" : "projector-unavailable";
+      payload = { projector: deviceCommand };
+    } else if (deviceEnabled && deviceConfirm) {
+      const id = event.postback!.split(":")[2];
+      const owner = await c.query(
+        "SELECT 1 FROM projector_confirmations WHERE id=$1 AND group_id=$2 AND line_user_id=$3 AND state='pending' AND expires_at>$4",
+        [id, group!.id, event.actorId, this.store.now()],
+      );
+      if (!owner.rowCount) return;
+      kind = "projector-confirm";
+      payload = { id };
+    } else if (
       this.ports.bookingProfile &&
       privateBooking &&
       group?.booking_only &&
@@ -436,6 +489,7 @@ export class Interactions {
         token?: string;
         nonce?: string;
         result?: "ok" | "failed";
+        projector?: ProjectorCommand;
       };
       mayReply =
         !payload.vehicleTurn &&
@@ -458,7 +512,57 @@ export class Interactions {
         return prompt;
       };
       let actions: ReplyAction[] | undefined;
-      if (
+      if (row.kind === "projector-unavailable") {
+        text = "本群組尚未開放投影機控制。";
+        replyKind = "answer";
+      } else if (
+        row.kind === "projector-command" ||
+        row.kind === "projector-confirm"
+      ) {
+        const projectors = this.ports.projectors;
+        if (!projectors || !row.group_id || !row.delivery_id)
+          throw Error("projector_forbidden");
+        if (row.kind === "projector-confirm") {
+          const results = await projectors.confirm(
+            row.group_id,
+            row.actor_id,
+            payload.id!,
+            row,
+          );
+          text = projectorResults(results);
+        } else {
+          if (!payload.projector) throw Error("projector_forbidden");
+          try {
+            const result = await projectors.prepare(
+              row.group_id,
+              row.actor_id,
+              payload.projector,
+              row,
+            );
+            text = projectorResults(result.results);
+            if (result.id) {
+              text += `\n\n執行 ${projectorDescription(payload.projector)}？僅本人可於兩分鐘內確認。`;
+              actions = [
+                { label: "確認操作", data: `projector:confirm:${result.id}` },
+              ];
+            }
+          } catch (error) {
+            if (
+              !(error instanceof Error) ||
+              error.message !== "projector_forbidden" ||
+              !this.ports.projectorMemberLabel
+            )
+              throw error;
+            const label = await this.ports.projectorMemberLabel(
+              row.scope_id,
+              row.actor_id,
+            );
+            await projectors.request(row.group_id, row.actor_id, label);
+            text = "目前你沒有此群組的投影機操作權限，已提供全域管理員確認。";
+          }
+        }
+        replyKind = "answer";
+      } else if (
         row.kind === "booking-otp-ready" ||
         row.kind === "booking-otp-failed"
       ) {
@@ -1058,20 +1162,22 @@ export class Interactions {
       if (row.delivery_id && mayReply) {
         await this.deliveries.prepare(
           row.delivery_id,
-          row.kind.startsWith("booking-")
-            ? bookingFailure
-            : row.kind === "preview" || row.kind === "confirm"
-              ? "無法完成群組設定。請由發起設定的管理員先查看後台狀態，若仍待確認，請回原群組 @小哈 設定。"
-              : [
-                    "search",
-                    "search-get",
-                    "search-list",
-                    "conversation-reset",
-                    "source-preview",
-                    "source-confirm",
-                  ].includes(row.kind)
-                ? "目前無法完成。請確認仍為原群組成員，或稍後重新查詢；資料異動請重新預覽。"
-                : "目前無法完成。請確認登入、綁定與管理員資格，再回原群組重新預覽。",
+          row.kind.startsWith("projector-")
+            ? "無法確認投影機操作。請重新查詢設備狀態與本人的群組授權，勿直接重送。"
+            : row.kind.startsWith("booking-")
+              ? bookingFailure
+              : row.kind === "preview" || row.kind === "confirm"
+                ? "無法完成群組設定。請由發起設定的管理員先查看後台狀態，若仍待確認，請回原群組 @小哈 設定。"
+                : [
+                      "search",
+                      "search-get",
+                      "search-list",
+                      "conversation-reset",
+                      "source-preview",
+                      "source-confirm",
+                    ].includes(row.kind)
+                  ? "目前無法完成。請確認仍為原群組成員，或稍後重新查詢；資料異動請重新預覽。"
+                  : "目前無法完成。請確認登入、綁定與管理員資格，再回原群組重新預覽。",
         );
         await this.deliveries.deliver(row.delivery_id, this.ports.send);
       }

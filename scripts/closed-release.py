@@ -99,6 +99,11 @@ def render(stage, image, secrets, serving=None):
             bindings["HHC_AI_LINE_TOKEN"] = "ai-line-token"
         if stage in ("api","embedding"):
             bindings["HHC_AI_EMBEDDING_TOKEN"] = "ai-embedding-token"
+    if stage == 'api' and serving is not None and 'projector-config' in secrets:
+        if os.environ.get('PROJECTOR_CONFIG_ACTIVE') == 'true':
+            bindings['HHC_PROJECTOR_CONFIG'] = 'projector-config'
+        else:
+            keys += ['projector-config']
     if booking and stage == 'api':
         bindings['OPERATIONS_BOOKING_TOKEN'] = 'operations-booking-token'
         for profile in booking:
@@ -327,8 +332,8 @@ PRE_TRANSFER_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:f7d6418d257d327a0
 PRE_VEHICLE_LIFF_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:0b9f081fa48a08a8c64ff40718a386b7add2da2da61d853f858655ede2b51c09'
 # Source 42ce341fd5d422db1ef7ee2d0ce02bb5ba0e1e86, attested by release 50246825429 attempt 1.
 DIRECT_AI_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:aacea30941d4195589c21dc07fafebe7181a87223edc3d43a84bd7105e37f332'
-# Source c148e676583676d8ea73082ed673ff047956a272, Release Harness 52677522752.
-APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:7b177c251ea0415154c1adac82b8e6d2cfed1d9a1cd6eb275fc126f8f4b36353'
+# Source ec2697ceced92faa9ae5d03971b9eacc42ff1c45, Release Harness 52768160897; verified serving revision 0000040.
+APPLICATION_BASE_IMAGE = 'alive.azurecr.io/hhc-line-harness@sha256:9e470527796785f42143a05a60522037ff9b99b260c06ffc74f43eefc7c9c413'
 
 # The deployed API already serves the scoped pilot. Both prior and candidate
 # writers must match the exact same reviewed identities and group policy.
@@ -663,7 +668,7 @@ def run_migration(expected, expand=False):
         receipt.write_text(json.dumps({'job':name,'execution':execution, 'image':container['image'], 'command':command, 'status':status}))
     if expand:
         # ACA replaces the execution template in full, including the database secretRef.
-        command = ['node', 'dist/src/tools/migrate.js', 'maintenance-expand-035']
+        command = ['node', 'dist/src/tools/migrate.js', 'projector-expand-036']
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'execution.yaml'
             path.write_text(json.dumps(dict(template, containers=[dict(container,command=command)])))
@@ -692,9 +697,9 @@ def run_migration(expected, expand=False):
 
 
 def deploy(stage, image, secrets, serving=None, booking_online=False, application_only=False, *, operation='application'):
-    if operation not in ('promote-preview','expand-035','application'):
+    if operation not in ('promote-preview','expand-036','application'):
         raise ValueError('unknown operation')
-    if operation != 'application' and (not application_only or (operation == 'expand-035' and stage != 'migrate')
+    if operation != 'application' and (not application_only or (operation == 'expand-036' and stage != 'migrate')
                                        or os.environ.get('AI_BASE_BINDINGS')):
         raise ValueError('invalid schema operation')
     if booking_online and application_only:
@@ -794,7 +799,7 @@ def deploy(stage, image, secrets, serving=None, booking_online=False, applicatio
         print(json.dumps({'job': name, 'image': image, 'trigger': 'own-queue-only' if stage == 'worker' else 'bounded-quarter-hour'})); return
     if stage == 'migrate':
         receipt = {'image':image}
-        if operation == 'expand-035':
+        if operation == 'expand-036':
             receipt['expansionExecution'] = run_migration(expected, expand=True)
             verify(az(*command, 'show', '-g', GROUP, '-n', name), expected)
         receipt.update(migrationExecution=run_migration(expected), status='Succeeded')

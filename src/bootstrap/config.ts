@@ -1,3 +1,4 @@
+import { projectorConfig } from "../providers/projector.ts";
 import { loadHelperVehicle } from "./helper-vehicle.ts";
 import { loadBookingProfiles } from "./booking-profiles.ts";
 import {
@@ -92,6 +93,13 @@ export function loadConfig(env: NodeJS.ProcessEnv) {
       ...shared(env),
       groupTurnsGroups,
       agent: loadAgentConfig(env),
+      ...(env.HHC_PROJECTOR_CONFIG
+        ? {
+            projectors: projectorConfig.parse(
+              JSON.parse(env.HHC_PROJECTOR_CONFIG),
+            ),
+          }
+        : {}),
       embeddings: loadEmbeddingConfig(env),
       botId: required(env, "LINE_BOT_ID"),
       lineProfile: required(env, "LINE_HARNESS_PROFILE"),

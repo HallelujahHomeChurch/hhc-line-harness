@@ -371,6 +371,24 @@ export class LineClient {
     }
     return result.userId === user;
   }
+  async memberLabel(group: string, user: string): Promise<string> {
+    if (!/^C[0-9a-f]{32}$/.test(group) || !/^U[0-9a-f]{32}$/.test(user))
+      throw Error("invalid_line_identity");
+    const result = await this.http.json(
+      `/v2/bot/group/${group}/member/${user}`,
+      "GET",
+    );
+    const label = result.displayName;
+    if (
+      result.userId !== user ||
+      typeof label !== "string" ||
+      !label.trim() ||
+      [...label].length > 80 ||
+      /[\p{Cc}]/u.test(label)
+    )
+      throw Error("invalid_line_identity");
+    return label.trim();
+  }
   private async officialAccount(expectedBotId: string) {
     const info = await this.http.json("/v2/bot/info", "GET");
     if (

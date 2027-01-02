@@ -144,6 +144,38 @@ export async function applyLifecycle(
       await c.query("UPDATE groups SET revision=revision+1 WHERE id=$1", [
         group.id,
       ]);
+    if (
+      (
+        await c.query(
+          "SELECT to_regclass('projector_groups') IS NOT NULL AS present",
+        )
+      ).rows[0]?.present
+    ) {
+      if (event.type === "leave") {
+        await c.query(
+          "UPDATE projector_groups SET enabled=false,revision=revision+1 WHERE group_id=$1",
+          [group.id],
+        );
+        await c.query(
+          "UPDATE projector_members SET allowed=false WHERE group_id=$1",
+          [group.id],
+        );
+      } else if (event.type === "memberLeft" || event.type === "memberJoined") {
+        const members =
+          event.memberIds ?? (event.actorId ? [event.actorId] : []);
+        if (members.length || event.type === "memberLeft") {
+          const revoked = await c.query(
+            "UPDATE projector_members SET allowed=false WHERE group_id=$1 AND allowed AND ($2::text[]='{}' OR line_user_id=ANY($2::text[]))",
+            [group.id, members],
+          );
+          if (revoked.rowCount)
+            await c.query(
+              "UPDATE projector_groups SET revision=revision+1 WHERE group_id=$1",
+              [group.id],
+            );
+        }
+      }
+    }
     await c.query(
       "UPDATE deliveries SET state='cancelled',token_ciphertext=NULL,body=NULL,actions=NULL WHERE group_id=$1 AND state='pending'",
       [group.id],

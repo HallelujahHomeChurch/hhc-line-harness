@@ -1,3 +1,8 @@
+import { ProjectorAccess } from "../domain/projectors.ts";
+import {
+  ProjectorClient,
+  type ProjectorConfig,
+} from "../providers/projector.ts";
 import { BookingLiff } from "./booking-liff.ts";
 import {
   helperVehicle,
@@ -40,6 +45,7 @@ import { AssetClient } from "../providers/asset.ts";
 import { LineClient } from "../providers/line.ts";
 import type { LineEvent } from "../domain/events.ts";
 export interface RuntimeConfig {
+  projectors?: ProjectorConfig;
   booking?: {
     helperVehicle?: HelperVehicle;
     profiles: BookingProfileConfig[];
@@ -109,7 +115,36 @@ export function createRuntime(
       await line.reply(token, text);
     },
   });
+  const projectors = config.projectors
+    ? new ProjectorAccess(store, new ProjectorClient(config.projectors), {
+        member: (group, actor) => line.member(group, actor),
+        authority: async (actor) => {
+          const a = await account.authority(actor);
+          return a.allowed &&
+            a.bound &&
+            a.lineUserId === actor &&
+            a.actorUserId &&
+            a.bindingGeneration &&
+            a.adminAuthorizationRevision
+            ? JSON.stringify([
+                a.actorUserId,
+                a.bindingGeneration,
+                a.adminAuthorizationRevision,
+              ])
+            : null;
+        },
+        admin: async (actor) => {
+          const a = await account.subjectAuthority(actor);
+          return (
+            a.allowed &&
+            a.actorUserId === actor &&
+            (a.adminAuthorizationRevision ?? 0) > 0
+          );
+        },
+      })
+    : undefined;
   const management = new Management(store, registration, {
+    projectors,
     authority: (id) => account.subjectAuthority(id),
     revokeReader: (collection, acl, expected, operation, actor) =>
       asset.revokeReader(collection, acl, expected, operation, actor),
@@ -203,6 +238,8 @@ export function createRuntime(
     });
   }
   const interactions = new Interactions(store, registration, {
+    projectors,
+    projectorMemberLabel: (group, actor) => line.memberLabel(group, actor),
     bookings,
     management,
     adminQueries,

@@ -33,6 +33,8 @@ const bookingExpanded =
   "5f92e725a17472ee120e95259143060789c04107072690d25dd368308b39021d";
 const maintenanceExpanded =
   "982ff1e79f9670698ed8c30deb312d9e243cae6c6e33c4998a57b65fadb9ad9b";
+const projectorExpanded =
+  "2da4cf3652e1b82221b5a19d2ca6d9966eb5b6237cc02b1366e9b0d6fb355aaf";
 function fingerprint(rows: ReadonlyMap<string, string>) {
   const hash = createHash("sha256");
   for (const [name, checksum] of rows)
@@ -43,11 +45,16 @@ function fingerprint(rows: ReadonlyMap<string, string>) {
 export async function migrate(
   pool: Pool,
   directory = resolve("migrations"),
-  mode: boolean | "verify-applied" | "maintenance-expand-035" = false,
+  mode:
+    | boolean
+    | "verify-applied"
+    | "maintenance-expand-035"
+    | "projector-expand-036" = false,
 ) {
   const bookingOnline = mode === true;
   const verifyOnly = mode === "verify-applied";
   const maintenanceOnline = mode === "maintenance-expand-035";
+  const projectorOnline = mode === "projector-expand-036";
   const files = (await readdir(directory))
     .filter((name) => /^\d{3}_[a-z0-9_]+\.sql$/.test(name))
     .sort();
@@ -68,19 +75,27 @@ export async function migrate(
   if (
     (bookingOnline &&
       packaged !== bookingExpanded &&
-      packaged !== maintenanceExpanded) ||
-    ((maintenanceOnline || verifyOnly) && packaged !== maintenanceExpanded)
+      packaged !== maintenanceExpanded &&
+      packaged !== projectorExpanded) ||
+    ((maintenanceOnline || verifyOnly) &&
+      packaged !== maintenanceExpanded &&
+      packaged !== projectorExpanded) ||
+    (projectorOnline && packaged !== projectorExpanded)
   )
     throw new Error("unreviewed_online_schema");
   // The historical expansion may only apply its originally reviewed 001–034 prefix.
-  const selected = bookingOnline ? scripts.slice(0, 34) : scripts;
+  const selected = bookingOnline
+    ? scripts.slice(0, 34)
+    : maintenanceOnline
+      ? scripts.slice(0, 35)
+      : scripts;
   const client = await pool.connect();
   let discard = false;
   try {
     await client.query(
       verifyOnly
         ? "BEGIN READ ONLY; SET LOCAL transaction_timeout='750ms'; SET LOCAL lock_timeout='50ms'; SET LOCAL statement_timeout='500ms'"
-        : bookingOnline || maintenanceOnline
+        : bookingOnline || maintenanceOnline || projectorOnline
           ? "BEGIN; SET LOCAL transaction_timeout='750ms'; SET LOCAL lock_timeout='50ms'; SET LOCAL statement_timeout='500ms'"
           : "BEGIN",
     );
@@ -99,7 +114,7 @@ export async function migrate(
       ).rows.map((row) => [row.name, row.checksum]),
     );
     if (verifyOnly) {
-      if (fingerprint(applied) !== maintenanceExpanded)
+      if (fingerprint(applied) !== packaged)
         throw new Error("applied_schema_mismatch");
       await client.query("COMMIT");
       return;
@@ -122,6 +137,15 @@ export async function migrate(
       if (ledger === bookingExpanded)
         await client.query(
           "LOCK TABLE runtime_state IN ACCESS EXCLUSIVE MODE NOWAIT",
+        );
+    }
+    if (projectorOnline) {
+      const ledger = fingerprint(applied);
+      if (ledger !== maintenanceExpanded && ledger !== projectorExpanded)
+        throw new Error("unreviewed_online_baseline");
+      if (ledger === maintenanceExpanded)
+        await client.query(
+          "LOCK TABLE groups IN SHARE ROW EXCLUSIVE MODE NOWAIT",
         );
     }
     for (const { name, sql, checksum } of selected) {
